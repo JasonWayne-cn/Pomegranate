@@ -169,12 +169,18 @@ enum Layout {
     Summary,
     Chart,
     Content,
+    ImageHero,
+    ImageSplit,
+    ImageGrid,
 }
 
 impl Layout {
     fn as_str(self) -> &'static str {
         match self {
             Layout::Cover => "cover",
+            Layout::ImageHero => "image-hero",
+            Layout::ImageSplit => "image-split",
+            Layout::ImageGrid => "image-grid",
             Layout::EditorialSplit => "editorial-split",
             Layout::Cards => "cards",
             Layout::Timeline => "timeline",
@@ -247,9 +253,38 @@ fn rhythm_factor(slide: &PptSlide) -> f32 {
     }
 }
 
+/// 只接受安全的本地图片文件名，防止渲染阶段引入路径穿越。
+fn safe_images(slide: &PptSlide) -> Vec<&str> {
+    slide
+        .images
+        .iter()
+        .filter_map(|raw| {
+            let name = std::path::Path::new(raw).file_name()?.to_str()?;
+            (name == raw && !raw.contains("..")).then_some(name)
+        })
+        .collect()
+}
+
 fn choose_layout(slide: &PptSlide, index: usize, total: usize) -> Layout {
+    let images = safe_images(slide);
     if index == 0 {
-        return Layout::Cover;
+        return if images.is_empty() {
+            Layout::Cover
+        } else {
+            Layout::ImageHero
+        };
+    }
+    // 用户显式绑定的配图优先于图表，保证上传的图片一定出现在页面上。
+    if !images.is_empty() {
+        if images.len() >= 3 {
+            return Layout::ImageGrid;
+        }
+        if slide.density.eq_ignore_ascii_case("breathing")
+            || slide.density.eq_ignore_ascii_case("anchor")
+        {
+            return Layout::ImageHero;
+        }
+        return Layout::ImageSplit;
     }
     // 有图表数据时优先图表布局，避免末页被 Summary 覆盖。
     if chart_data(slide).is_some() {
@@ -325,6 +360,9 @@ fn motifs_for(layout: Layout) -> [&'static str; 3] {
         Layout::Summary => ["numbered-list", "takeaway", "checklist"],
         Layout::Chart => ["chart-column", "chart-line", "chart-pie"],
         Layout::Content => ["bullets", "editorial", "split"],
+        Layout::ImageHero => ["full-bleed", "left-frame", "bottom-band"],
+        Layout::ImageSplit => ["left-image", "right-image", "band-image"],
+        Layout::ImageGrid => ["two-up", "four-grid", "mosaic"],
     }
 }
 
@@ -342,6 +380,9 @@ fn motif_allowed(slide: &PptSlide, motif: &str) -> bool {
         "split-panel" | "editorial" | "two-column" | "evidence-strip" | "right-list" => {
             blocks >= 2
         }
+        "two-up" => safe_images(slide).len() >= 2,
+        "four-grid" => safe_images(slide).len() >= 4,
+        "mosaic" => safe_images(slide).len() >= 2,
         _ => true,
     }
 }
@@ -515,6 +556,30 @@ fn qa_svg(svg: &str, slide: &PptSlide) -> Vec<String> {
         || svg.contains("<use")
     {
         issues.push("包含不兼容 SVG 属性".to_string());
+    }
+    let allowed: std::collections::HashSet<&str> = safe_images(slide).into_iter().collect();
+    let mut used = 0usize;
+    if let Ok(re) = regex::Regex::new(r#"<image\b[^>]*?href="([^"]*)""#) {
+        for capture in re.captures_iter(svg) {
+            let href = capture.get(1).map(|value| value.as_str()).unwrap_or("");
+            let Some(name) = href.strip_prefix("../images/") else {
+                issues.push("配图路径不在 images 目录".to_string());
+                continue;
+            };
+            let safe = std::path::Path::new(name)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(|value| value == name && !name.contains(".."))
+                .unwrap_or(false);
+            if !safe || !allowed.contains(name) {
+                issues.push(format!("引用了未分配的配图：{name}"));
+                continue;
+            }
+            used += 1;
+        }
+    }
+    if !allowed.is_empty() && used == 0 {
+        issues.push("未使用本页配图".to_string());
     }
     issues
 }
@@ -758,7 +823,172 @@ fn render_layout(
         Layout::Summary => render_summary(slide, motif),
         Layout::Chart => render_chart(slide, motif),
         Layout::Content => render_content(slide, motif),
+        Layout::ImageHero => render_image_hero(plan, slide, motif),
+        Layout::ImageSplit => render_image_split(slide, motif),
+        Layout::ImageGrid => render_image_grid(slide, motif),
     }
+}
+
+fn image_tag(name: &str, x: f32, y: f32, w: f32, h: f32, fit: &str) -> String {
+    format!(
+        "<image href=\"../images/{}\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" preserveAspectRatio=\"xMidYMid {fit}\"/>",
+        escape_xml(name)
+    )
+}
+
+fn scrim(x: f32, y: f32, w: f32, h: f32, color: &str, opacity: f32) -> String {
+    format!(
+        "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" fill=\"{color}\" opacity=\"{opacity}\"/>"
+    )
+}
+
+fn render_image_hero(plan: &PptPlan, slide: &PptSlide, motif: &str) -> String {
+    let __palette = current_palette();
+    let PRIMARY = __palette.primary.as_str();
+    let BLUE = __palette.secondary.as_str();
+    let BG = __palette.bg.as_str();
+    let WHITE = __palette.white.as_str();
+    let MUTED = __palette.muted.as_str();
+    let images = safe_images(slide);
+    let title = if slide.title.trim().is_empty() {
+        plan.title.as_str()
+    } else {
+        slide.title.as_str()
+    };
+    let core = if slide.core_message.trim().is_empty() {
+        slide.page_theme.as_str()
+    } else {
+        slide.core_message.as_str()
+    };
+    let mut body = String::new();
+    body.push_str(&rect(0.0, 0.0, 1280.0, 720.0, BG, 0.0));
+    if let Some(image) = images.first() {
+        match motif {
+            "left-frame" => {
+                body.push_str(&rect(0.0, 0.0, 560.0, 720.0, BG, 0.0));
+                body.push_str(&image_tag(image, 560.0, 0.0, 720.0, 720.0, "slice"));
+                body.push_str(&rect(48.0, 150.0, 8.0, 64.0, BLUE, 2.0));
+                body.push_str(&text_block(72.0, 200.0, 440.0, 38.0, 48.0, PRIMARY, "bold", title, 3));
+                if !core.trim().is_empty() {
+                    body.push_str(&text_block(72.0, 360.0, 440.0, 18.0, 28.0, MUTED, "normal", core, 4));
+                }
+            }
+            "bottom-band" => {
+                body.push_str(&rect(0.0, 0.0, 1280.0, 400.0, BG, 0.0));
+                body.push_str(&image_tag(image, 0.0, 400.0, 1280.0, 320.0, "slice"));
+                body.push_str(&rect(72.0, 120.0, 8.0, 56.0, BLUE, 2.0));
+                body.push_str(&text_block(96.0, 168.0, 1080.0, 40.0, 50.0, PRIMARY, "bold", title, 2));
+                if !core.trim().is_empty() {
+                    body.push_str(&text_block(96.0, 280.0, 1080.0, 18.0, 28.0, MUTED, "normal", core, 3));
+                }
+            }
+            _ => {
+                body.push_str(&image_tag(image, 0.0, 0.0, 1280.0, 720.0, "slice"));
+                body.push_str(&scrim(0.0, 320.0, 1280.0, 400.0, PRIMARY, 0.62));
+                body.push_str(&rect(72.0, 420.0, 8.0, 56.0, BLUE, 2.0));
+                body.push_str(&text_block(96.0, 466.0, 1100.0, 42.0, 52.0, WHITE, "bold", title, 2));
+                if !core.trim().is_empty() {
+                    body.push_str(&text_block(96.0, 574.0, 1100.0, 18.0, 28.0, WHITE, "normal", core, 2));
+                }
+            }
+        }
+    } else {
+        body.push_str(&rect(72.0, 220.0, 8.0, 64.0, BLUE, 2.0));
+        body.push_str(&text_block(96.0, 268.0, 1080.0, 42.0, 52.0, PRIMARY, "bold", title, 2));
+        body.push_str(&text_block(96.0, 380.0, 1080.0, 18.0, 28.0, MUTED, "normal", core, 3));
+    }
+    body.push_str(&format!(
+        "<text x=\"1200\" y=\"640\" font-size=\"14\" fill=\"{MUTED}\" text-anchor=\"end\">P{:02}</text>",
+        slide.page
+    ));
+    wrap_svg(&body)
+}
+
+fn render_image_split(slide: &PptSlide, motif: &str) -> String {
+    let __palette = current_palette();
+    let PRIMARY = __palette.primary.as_str();
+    let BLUE = __palette.secondary.as_str();
+    let MUTED = __palette.muted.as_str();
+    let BORDER = __palette.border.as_str();
+    let images = safe_images(slide);
+    let image = images.first().copied().unwrap_or("");
+    let mut body = String::new();
+    body.push_str(&header(&slide.title, slide.page, 0));
+    let (img_x, img_y, img_w, img_h, text_x, text_y, text_w) = match motif {
+        "right-image" => (672.0, 144.0, 560.0, 500.0, 48.0, 160.0, 580.0),
+        "band-image" => (48.0, 144.0, 1184.0, 240.0, 48.0, 424.0, 1184.0),
+        _ => (48.0, 144.0, 560.0, 500.0, 648.0, 160.0, 560.0),
+    };
+    if !image.is_empty() {
+        body.push_str(&image_tag(image, img_x, img_y, img_w, img_h, "slice"));
+        body.push_str(&rect(img_x, img_y, 4.0, img_h, BLUE, 0.0));
+    }
+    let mut y = text_y;
+    if !slide.core_message.trim().is_empty() {
+        body.push_str(&text_block(text_x, y, text_w, 20.0, 30.0, PRIMARY, "bold", &slide.core_message, 2));
+        y += 66.0;
+    }
+    for (label, text, detail) in blocks(slide).into_iter().take(4) {
+        let heading = if label.trim().is_empty() { text.as_str() } else { label.as_str() };
+        body.push_str(&circle(text_x + 6.0, y - 5.0, 4.0, BLUE));
+        body.push_str(&text_block(text_x + 20.0, y, text_w - 20.0, 16.0, 24.0, PRIMARY, "bold", heading, 1));
+        y += 30.0;
+        let content = if detail.trim().is_empty() { text.as_str() } else { detail.as_str() };
+        if !content.trim().is_empty() {
+            body.push_str(&text_block(text_x + 20.0, y, text_w - 20.0, 14.0, 22.0, MUTED, "normal", content, 2));
+            y += 52.0;
+        }
+        if y > 600.0 {
+            break;
+        }
+    }
+    body.push_str(&line(48.0, 660.0, 1232.0, 660.0, BORDER, 1.0));
+    body.push_str(&footer(&slide.speaker_note));
+    wrap_svg(&body)
+}
+
+fn render_image_grid(slide: &PptSlide, motif: &str) -> String {
+    let __palette = current_palette();
+    let PRIMARY = __palette.primary.as_str();
+    let MUTED = __palette.muted.as_str();
+    let BLUE = __palette.secondary.as_str();
+    let images = safe_images(slide);
+    let captions: Vec<String> = blocks(slide)
+        .into_iter()
+        .map(|(label, text, _)| if label.trim().is_empty() { text } else { label })
+        .collect();
+    let mut body = String::new();
+    body.push_str(&header(&slide.title, slide.page, 0));
+    let slots: Vec<(f32, f32, f32, f32)> = match motif {
+        "four-grid" => vec![
+            (48.0, 140.0, 560.0, 200.0),
+            (672.0, 140.0, 560.0, 200.0),
+            (48.0, 380.0, 560.0, 200.0),
+            (672.0, 380.0, 560.0, 200.0),
+        ],
+        "mosaic" => vec![
+            (48.0, 140.0, 720.0, 460.0),
+            (792.0, 140.0, 464.0, 220.0),
+            (792.0, 380.0, 464.0, 220.0),
+        ],
+        _ => vec![(48.0, 150.0, 576.0, 400.0), (656.0, 150.0, 576.0, 400.0)],
+    };
+    for (index, (x, y, w, h)) in slots.iter().enumerate() {
+        let Some(image) = images.get(index) else {
+            break;
+        };
+        body.push_str(&image_tag(image, *x, *y, *w, *h, "slice"));
+        if let Some(caption) = captions.get(index) {
+            if !caption.trim().is_empty() {
+                body.push_str(&rect(*x, *y + *h - 34.0, *w, 34.0, PRIMARY, 0.0));
+                body.push_str(&text_block(*x + 12.0, *y + *h - 12.0, *w - 24.0, 14.0, 20.0, "#FFFFFF", "bold", caption, 1));
+            }
+        }
+    }
+    body.push_str(&rect(48.0, 630.0, 4.0, 24.0, BLUE, 0.0));
+    body.push_str(&text_block(62.0, 648.0, 1100.0, 12.0, 18.0, MUTED, "normal", &slide.core_message, 1));
+    body.push_str(&footer(&slide.speaker_note));
+    wrap_svg(&body)
 }
 
 fn render_cover(plan: &PptPlan, slide: &PptSlide, motif: &str) -> String {
@@ -2289,6 +2519,42 @@ mod tests {
         let score =
             score_candidate(&slide, "top-band", Some("top-band"), "<svg></svg>", 0, &counts);
         assert!(score < 80);
+    }
+
+    #[test]
+    fn image_layouts_render_local_images() {
+        let make = |page: u32, images: Vec<&str>| PptSlide {
+            page,
+            title: format!("配图页 {page}"),
+            core_message: "图片说明".into(),
+            bullets: vec!["要点一".into(), "要点二".into()],
+            images: images.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        };
+        let plan = PptPlan {
+            title: "配图".into(),
+            slides: vec![
+                make(1, vec!["a.png"]),
+                make(2, vec!["b.png"]),
+                make(3, vec!["c.png", "d.png", "e.png"]),
+            ],
+        };
+        let cover = render_programmatic_page(&plan, &plan.slides[0], 0, None);
+        assert_eq!(cover.layout, "image-hero");
+        assert!(cover.svg.contains("../images/a.png"));
+        let split = render_programmatic_page(&plan, &plan.slides[1], 1, None);
+        assert_eq!(split.layout, "image-split");
+        assert!(split.svg.contains("../images/b.png"));
+        let grid = render_programmatic_page(&plan, &plan.slides[2], 2, None);
+        assert_eq!(grid.layout, "image-grid");
+        assert!(grid.svg.contains("../images/c.png"));
+        for page in [cover, split, grid] {
+            assert!(
+                page.issues.iter().all(|issue| !issue.contains("配图")),
+                "unexpected issues: {:?}",
+                page.issues
+            );
+        }
     }
 
     #[test]

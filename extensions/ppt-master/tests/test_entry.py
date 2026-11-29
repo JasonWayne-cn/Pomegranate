@@ -83,6 +83,42 @@ class EntryTests(unittest.TestCase):
         self.assertIn("translate(140.0,200.0)", result)
         self.assertNotIn("data-pptx-placeholder=\"chart\"", result)
 
+    def test_normalize_plan_preserves_safe_images(self):
+        plan = entry.normalize_plan(
+            {
+                "slides": [
+                    {
+                        "page": 1,
+                        "title": "配图页",
+                        "images": ["a.png", "../escape.png", "b.jpg", "a.png"],
+                    }
+                ]
+            },
+            "",
+            {},
+        )
+        self.assertEqual(plan["slides"][0]["images"], ["a.png", "b.jpg"])
+
+    def test_fill_structured_layout_picture_slot_uses_image(self):
+        svg = """<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">
+  <text x="80" y="120" font-size="44" data-pptx-placeholder="title">标题</text>
+  <rect x="700" y="160" width="480" height="420" data-pptx-placeholder="picture"/>
+</svg>"""
+        slide = {
+            "page": 2,
+            "title": "配图页",
+            "coreMessage": "",
+            "bullets": [],
+            "images": ["abcd1234.jpg"],
+        }
+        plan = {"title": "演示", "slides": [slide]}
+        result = entry.fill_structured_layout(
+            svg, slide, 1, plan, {"options": {}}, "章节"
+        )
+        self.assertIn("../images/abcd1234.jpg", result)
+        self.assertIn("<image", result)
+        self.assertNotIn('data-pptx-placeholder="picture"', result)
+
     def test_entry_parses_as_python38(self):
         source = (ROOT / "entry.py").read_text(encoding="utf-8")
         ast.parse(source, filename="entry.py", feature_version=(3, 8))

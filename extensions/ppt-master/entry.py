@@ -154,6 +154,38 @@ def copy_layout_assets(pages: dict[str, Path], project: Path, layout_id: str) ->
         shutil.copytree(child, project / child.name, dirs_exist_ok=True)
 
 
+def copy_job_images(project: Path) -> None:
+    """把作业 input/images 同步到 project/images，供 SVG 相对路径引用。"""
+    source = JOB_DIR / "input" / "images"
+    if not source.is_dir():
+        return
+    dest = project / "images"
+    dest.mkdir(parents=True, exist_ok=True)
+    for file in source.iterdir():
+        if file.is_file():
+            try:
+                shutil.copy2(file, dest / file.name)
+            except OSError as exc:
+                log(f"配图复制失败: {file.name} ({exc})", "warn")
+
+
+def safe_slide_images(slide: dict) -> list[str]:
+    """只接受 images 目录下的裸文件名，防止路径穿越。"""
+    names: list[str] = []
+    raw = slide.get("images")
+    if not isinstance(raw, list):
+        return names
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = Path(item).name
+        if name != item or ".." in item or not name:
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def normalize_chart(chart: object) -> dict | None:
     if not isinstance(chart, dict):
         return None
@@ -1638,6 +1670,46 @@ def _replace_with_native_placeholder(
     return True
 
 
+def _replace_with_picture(
+    root: ET.Element,
+    parents: dict[ET.Element, ET.Element],
+    element: ET.Element,
+    name: str,
+    bounds: tuple[float, float, float, float] | None = None,
+) -> bool:
+    """把 picture 占位槽替换为用户配图，保留槽位几何。"""
+    parent = parents.get(element)
+    if parent is None or not name:
+        return False
+    if bounds:
+        x, y, width, height = bounds
+    else:
+        try:
+            x = float(element.get("x") or 0)
+            y = float(element.get("y") or 0)
+            width = float(element.get("width") or 1280)
+            height = float(element.get("height") or 720)
+        except (TypeError, ValueError):
+            x, y, width, height = 0.0, 0.0, 1280.0, 720.0
+    image = ET.Element(f"{{{SVG_NS}}}image")
+    image.set("x", f"{x:.1f}")
+    image.set("y", f"{y:.1f}")
+    image.set("width", f"{width:.1f}")
+    image.set("height", f"{height:.1f}")
+    image.set("preserveAspectRatio", "xMidYMid slice")
+    image.set("href", f"../images/{name}")
+    try:
+        position = list(parent).index(element)
+    except ValueError:
+        position = len(parent)
+    try:
+        parent.remove(element)
+        parent.insert(position, image)
+    except ValueError:
+        return False
+    return True
+
+
 def fill_structured_layout(
     svg: str,
     slide: dict,
@@ -1722,8 +1794,13 @@ def fill_structured_layout(
             continue
 
         if key in PICTURE_PLACEHOLDER_KEYS:
-            # 图片槽位常与标题/文字槽位重叠（出血图）。flat 模式下删除其
-            # bounds，避免质量检查把设计上的叠压误判为模块冲突。
+            images = safe_slide_images(slide)
+            if images and _replace_with_picture(
+                root, parents, element, images[0], bounds
+            ):
+                continue
+            # 无可用配图时保留模板原图槽：图片槽位常与标题/文字槽位重叠
+            # （出血图），flat 模式下删除 bounds，避免叠压被误判为模块冲突。
             element.attrib.pop("data-pptx-bounds", None)
             continue
 
@@ -1928,6 +2005,9 @@ def normalize_plan(plan: dict, source: str, job: dict) -> dict:
         chart = normalize_chart(slide.get("chart"))
         if chart:
             entry["chart"] = chart
+        images = safe_slide_images(slide)
+        if images:
+            entry["images"] = images[:4]
         normalized.append(entry)
     if not normalized:
         normalized = [{"page": 1, "title": title, "coreMessage": "", "bullets": []}]
@@ -2116,6 +2196,110 @@ def render_svg(slide: dict, total: int, layout: str) -> str:
   <text x="{X(1140)}" y="{Y(672)}" font-size="{F(24)}" fill="{ink}" opacity="0.6">{slide["page"]} / {total}</text>
 </svg>
 '''
+
+
+def render_image_svg(slide: dict, total: int, layout: str) -> str:
+    """内置图片版式：模板没有可用图片槽时保证用户配图一定出现。"""
+    images = safe_slide_images(slide)
+    if not images:
+        return render_svg(slide, total, layout)
+    ink, accent, bg, surface = PALETTES.get(layout, PALETTES["default"])
+    _, _, canvas_w, canvas_h = _detect_canvas(layout)
+    sx = canvas_w / 1280.0
+    sy = canvas_h / 720.0
+    scale = min(sx, sy)
+
+    def X(value: float) -> str:
+        return _fmt(value * sx)
+
+    def Y(value: float) -> str:
+        return _fmt(value * sy)
+
+    def F(value: float) -> int:
+        return max(10, int(round(value * scale)))
+
+    def image_tag(name: str, x: float, y: float, w: float, h: float) -> str:
+        safe = escape(name)
+        return (
+            f'<image x="{X(x)}" y="{Y(y)}" width="{X(w)}" height="{Y(h)}" '
+            f'preserveAspectRatio="xMidYMid slice" '
+            f'href="../images/{safe}"/>'
+        )
+
+    title = escape(str(slide.get("title") or ""))
+    core = escape(str(slide.get("coreMessage") or ""))
+    page = int(slide.get("page") or 1)
+    bullets = [str(item).strip() for item in (slide.get("bullets") or []) if str(item).strip()]
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'width="{canvas_w}" height="{canvas_h}" viewBox="0 0 {canvas_w} {canvas_h}" '
+        f'font-family="Microsoft YaHei, PingFang SC, sans-serif">',
+        f'<rect width="{canvas_w}" height="{canvas_h}" fill="{bg}"/>',
+    ]
+
+    if page == 1 or len(images) == 1:
+        if page == 1:
+            parts.append(image_tag(images[0], 0, 0, 1280, 720))
+            parts.append(f'<rect x="0" y="{Y(360)}" width="{canvas_w}" height="{Y(360)}" fill="{ink}" opacity="0.62"/>')
+            parts.append(f'<rect x="{X(72)}" y="{Y(420)}" width="{X(8)}" height="{Y(56)}" fill="{accent}"/>')
+            parts.append(
+                f'<text x="{X(96)}" y="{Y(466)}" font-size="{F(42)}" font-weight="700" fill="#FFFFFF">{title}</text>'
+            )
+            if core:
+                parts.append(
+                    f'<text x="{X(96)}" y="{Y(560)}" font-size="{F(20)}" fill="#FFFFFF">{core}</text>'
+                )
+        else:
+            parts.append(image_tag(images[0], 0, 0, 620, 720))
+            parts.append(f'<rect x="0" y="0" width="{X(8)}" height="{canvas_h}" fill="{accent}"/>')
+            parts.append(
+                f'<text x="{X(660)}" y="{Y(170)}" font-size="{F(36)}" font-weight="700" fill="{ink}">{title}</text>'
+            )
+            y = 240.0
+            if core:
+                parts.append(
+                    f'<text x="{X(660)}" y="{Y(y)}" font-size="{F(20)}" fill="{ink}" opacity="0.8">{core}</text>'
+                )
+                y += 60
+            for bullet in bullets[:5]:
+                wrapped = wrap_text(bullet, 30, 2)
+                if not wrapped:
+                    continue
+                parts.append(
+                    f'<text x="{X(660)}" y="{Y(y)}" font-size="{F(20)}" fill="{ink}">• {escape(wrapped[0])}</text>'
+                )
+                y += 36
+                for extra in wrapped[1:]:
+                    parts.append(
+                        f'<text x="{X(684)}" y="{Y(y)}" font-size="{F(20)}" fill="{ink}">{escape(extra)}</text>'
+                    )
+                    y += 30
+                if y > 640:
+                    break
+    else:
+        parts.append(
+            f'<text x="{X(60)}" y="{Y(100)}" font-size="{F(36)}" font-weight="700" fill="{ink}">{title}</text>'
+        )
+        parts.append(f'<rect x="{X(60)}" y="{Y(120)}" width="{X(1160)}" height="{F(2)}" fill="{surface}"/>')
+        grid = [
+            (60.0, 160.0, 560.0, 200.0),
+            (660.0, 160.0, 560.0, 200.0),
+            (60.0, 390.0, 560.0, 200.0),
+            (660.0, 390.0, 560.0, 200.0),
+        ]
+        for name, (x, y, w, h) in zip(images[:4], grid):
+            parts.append(image_tag(name, x, y, w, h))
+        if core:
+            parts.append(
+                f'<text x="{X(60)}" y="{Y(642)}" font-size="{F(16)}" fill="{ink}" opacity="0.75">{core}</text>'
+            )
+
+    parts.append(
+        f'<text x="{X(1180)}" y="{Y(690)}" font-size="{F(16)}" fill="{ink}" opacity="0.6" '
+        f'text-anchor="end">{page} / {total}</text>'
+    )
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 def find_script(name: str) -> Path | None:
@@ -2678,6 +2862,7 @@ def main() -> int:
     (project / "notes").mkdir(parents=True, exist_ok=True)
     (project / "exports").mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
+    copy_job_images(project)
 
     source_path = JOB_DIR / job.get("source", {}).get("markdownPath", "input/understanding.md")
     if not source_path.is_file():
@@ -2894,11 +3079,20 @@ def main() -> int:
         if svg is None:
             svg = render_svg(slide, len(plan["slides"]), layout)
             log(f"P{slide['page']:02d} 使用内置渲染器")
+        images = safe_slide_images(slide)
+        if images:
+            if svg is None or "<image" not in svg:
+                svg = render_image_svg(slide, len(plan["slides"]), layout)
+                log(f"P{slide['page']:02d} 使用内置图片版式（{len(images)} 张）")
+            else:
+                log(f"P{slide['page']:02d} 已填充模板图片槽")
         (svg_dir / filename).write_text(
             strip_pptx_structure_attrs(svg), encoding="utf-8"
         )
         if native_charts:
             native_svg = svg_native if svg_native is not None else svg
+            if images and "<image" not in native_svg:
+                native_svg = svg
             (native_dir / filename).write_text(
                 strip_pptx_structure_attrs(native_svg), encoding="utf-8"
             )

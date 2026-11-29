@@ -7,6 +7,7 @@
 //! - `.pptx` / `.pptm` 同样是 zip：按 `presentation.xml` 的幻灯片顺序抽
 //!   `a:t` 文本，并附带备注页、图表/图示数据里的文字。
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -14,6 +15,14 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::error::AppError;
+
+/// Word 内嵌图片及其上下文图注。
+#[derive(Debug, Clone)]
+pub struct DocxImage {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub caption: String,
+}
 
 pub struct DocExtractService;
 
@@ -43,6 +52,88 @@ impl DocExtractService {
                 path.display()
             ))),
         }
+    }
+
+    /// 抽取 Word 内嵌图片（按 document.xml 中的引用顺序，附最近段落图注）。
+    pub fn extract_word_images(path: &Path) -> Result<Vec<DocxImage>, AppError> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "docx" | "docm" => Self::extract_docx_images(path),
+            "doc" => {
+                let temp_dir =
+                    std::env::temp_dir().join(format!("kb_mount_doc_img_{}", std::process::id()));
+                std::fs::create_dir_all(&temp_dir)?;
+                let docx = crate::services::converter::convert_doc_to_docx(path, &temp_dir)?;
+                let result = Self::extract_docx_images(&docx);
+                let _ = std::fs::remove_file(&docx);
+                let _ = std::fs::remove_dir(&temp_dir);
+                result
+            }
+            _ => Err(AppError::InvalidInput(format!(
+                "不是 Word 文件: {}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn extract_docx_images(path: &Path) -> Result<Vec<DocxImage>, AppError> {
+        let mut zip = open_zip(path)?;
+        let Some(document) = read_zip_part(&mut zip, "word/document.xml")? else {
+            return Ok(Vec::new());
+        };
+        let rels = read_zip_part(&mut zip, "word/_rels/document.xml.rels")?
+            .map(|xml| docx_image_rels(&xml))
+            .unwrap_or_default();
+        if rels.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs = docx_image_refs(&document);
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (rid, caption) in refs {
+            let Some(target) = rels.get(&rid) else {
+                continue;
+            };
+            let ext = target
+                .rsplit('.')
+                .next()
+                .map(|value| value.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                continue;
+            }
+            let Some(bytes) = read_zip_bytes(&mut zip, target)? else {
+                continue;
+            };
+            if bytes.len() < 1024 {
+                continue;
+            }
+            let Ok(image) = image::load_from_memory(&bytes) else {
+                continue;
+            };
+            if image.width() < 64 || image.height() < 64 {
+                continue;
+            }
+            let hash = crate::services::hash::sha256_hex_bytes(&bytes);
+            if !seen.insert(hash) {
+                continue;
+            }
+            let name = target
+                .rsplit('/')
+                .next()
+                .unwrap_or("image")
+                .to_string();
+            out.push(DocxImage {
+                name,
+                bytes,
+                caption: caption.chars().take(120).collect(),
+            });
+        }
+        Ok(out)
     }
 
     /// 抽取 PowerPoint 文件正文（幻灯片按放映顺序，备注与图表文字追加在末尾）
@@ -148,6 +239,164 @@ impl DocExtractService {
 
         Ok(clean_text(&sections.join("\n\n")))
     }
+}
+
+fn read_zip_bytes(
+    zip: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let mut entry = match zip.by_name(name) {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(AppError::Custom(format!("读取 {name} 失败: {e}"))),
+    };
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn attr_value(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+    event
+        .attributes()
+        .flatten()
+        .find(|attr| attr.key.local_name().as_ref() == name)
+        .map(|attr| String::from_utf8_lossy(&attr.value).into_owned())
+}
+
+fn docx_image_rels(xml: &str) -> HashMap<String, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut out = HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) | Ok(Event::Empty(event)) => {
+                if event.local_name().as_ref() != b"Relationship" {
+                    continue;
+                }
+                let kind = attr_value(&event, b"Type").unwrap_or_default();
+                if !kind.ends_with("/image") {
+                    continue;
+                }
+                let Some(id) = attr_value(&event, b"Id") else {
+                    continue;
+                };
+                let Some(target) = attr_value(&event, b"Target") else {
+                    continue;
+                };
+                let target = target.trim().trim_start_matches('/');
+                if target.is_empty() || target.starts_with("http") {
+                    continue;
+                }
+                let zip_name = if target.starts_with("word/") {
+                    target.to_string()
+                } else {
+                    format!("word/{target}")
+                };
+                out.insert(id, zip_name);
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_caption(value: &str) -> String {
+    let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    text.chars().take(120).collect()
+}
+
+/// 按 document.xml 顺序返回 (rId, 图注候选)。
+fn docx_image_refs(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let mut paragraph = String::new();
+    let mut last_paragraph = String::new();
+    let mut alt_text = String::new();
+    let mut in_paragraph = false;
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => match event.local_name().as_ref() {
+                b"p" => {
+                    in_paragraph = true;
+                    paragraph.clear();
+                }
+                b"docPr" => {
+                    if let Some(value) = attr_value(&event, b"descr")
+                        .or_else(|| attr_value(&event, b"name"))
+                    {
+                        alt_text = value;
+                    }
+                }
+                b"blip" => push_docx_image_ref(
+                    &event,
+                    &paragraph,
+                    &last_paragraph,
+                    &alt_text,
+                    &mut out,
+                ),
+                _ => {}
+            },
+            Ok(Event::Empty(event)) => match event.local_name().as_ref() {
+                b"docPr" => {
+                    if let Some(value) = attr_value(&event, b"descr")
+                        .or_else(|| attr_value(&event, b"name"))
+                    {
+                        alt_text = value;
+                    }
+                }
+                b"blip" => push_docx_image_ref(
+                    &event,
+                    &paragraph,
+                    &last_paragraph,
+                    &alt_text,
+                    &mut out,
+                ),
+                _ => {}
+            },
+            Ok(Event::Text(text)) => {
+                if in_paragraph {
+                    if let Ok(value) = text.unescape() {
+                        paragraph.push_str(&value);
+                    }
+                }
+            }
+            Ok(Event::End(event)) => {
+                if event.local_name().as_ref() == b"p" {
+                    let value = paragraph.trim();
+                    if !value.is_empty() {
+                        last_paragraph = value.to_string();
+                    }
+                    in_paragraph = false;
+                    paragraph.clear();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn push_docx_image_ref(
+    event: &quick_xml::events::BytesStart<'_>,
+    paragraph: &str,
+    last_paragraph: &str,
+    alt_text: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let Some(rid) = attr_value(event, b"embed") else {
+        return;
+    };
+    let context = if !paragraph.trim().is_empty() {
+        paragraph
+    } else if !alt_text.trim().is_empty() {
+        alt_text
+    } else {
+        last_paragraph
+    };
+    out.push((rid, clean_caption(context)));
 }
 
 fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, AppError> {
@@ -549,5 +798,59 @@ mod tests {
     fn extract_presentation_rejects_docx() {
         let r = DocExtractService::extract_presentation_text(Path::new("Z:/a.docx"));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn extract_docx_images_reads_reference_and_caption() {
+        let dir = std::env::temp_dir().join(format!("kb_docx_img_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("images.docx");
+        let mut png = Vec::new();
+        image::RgbImage::from_fn(100, 100, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 256) as u8])
+        })
+        .write_to(
+            &mut std::io::Cursor::new(&mut png),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opt = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+              xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
+              <w:body><w:p><w:r><w:t>产品架构图说明</w:t></w:r>
+                <w:r><w:drawing><wp:inline><wp:docPr id="1" name="图 1" descr="产品架构"/>
+                  <a:graphic><a:graphicData><a:blip r:embed="rId5"/></a:graphicData></a:graphic>
+                </wp:inline></w:drawing></w:r></w:p></w:body>
+            </w:document>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("word/_rels/document.xml.rels", opt).unwrap();
+        zip.write_all(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image1.png"/>
+            </Relationships>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("word/media/image1.png", opt).unwrap();
+        zip.write_all(&png).unwrap();
+        zip.finish().unwrap();
+
+        let images = DocExtractService::extract_word_images(&path).unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(images[0].caption.contains("产品架构"));
+        assert_eq!(images[0].name, "image1.png");
+        assert!(!images[0].bytes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

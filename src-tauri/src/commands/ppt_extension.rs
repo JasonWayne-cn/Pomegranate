@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, State};
 
 use crate::models::extension::{
-    PptDraftPage, PptJob, PptJobInput, PptLocalFileSource, PptMetaSource, PptMetaSuggestion,
-    PptPlan,
+    PptDraftPage, PptImageAsset, PptImagePreview, PptJob, PptJobInput, PptLocalFileSource,
+    PptMetaSource, PptMetaSuggestion, PptPlan, PptSearchResponse,
 };
 use crate::services::extension::ExtensionService;
 use crate::services::ppt_extension::PptExtensionService;
@@ -205,7 +205,7 @@ pub fn ppt_extension_job_sources(
     PptExtensionService::job_sources(&state.db, &job_id).map_err(Into::into)
 }
 
-/// 移除历史作业的一项素材，并同步 source.md 与素材清单。
+/// 移除历史作业的一项素材，并同步 input/sources/ 与素材清单。
 #[tauri::command]
 pub fn ppt_extension_remove_job_source(
     state: State<'_, AppState>,
@@ -214,6 +214,175 @@ pub fn ppt_extension_remove_job_source(
     path: Option<String>,
 ) -> Result<Vec<crate::models::extension::PptSourceMeta>, String> {
     PptExtensionService::remove_job_source(&state.db, &job_id, source_id, path)
+        .map_err(Into::into)
+}
+
+/// 上传前图片预览（缩略图 data URL）。
+#[tauri::command]
+pub fn ppt_extension_image_preview(path: String) -> Result<PptImagePreview, String> {
+    PptExtensionService::image_preview(&path).map_err(Into::into)
+}
+
+/// 导入图片到作业。
+#[tauri::command]
+pub fn ppt_extension_import_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::import_images(&state.db, &job_id, paths).map_err(Into::into)
+}
+
+/// 从 Word 文档抽取内嵌图片到作业配图清单。
+#[tauri::command]
+pub fn ppt_extension_extract_docx_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    path: String,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::extract_docx_images(&state.db, &job_id, &path).map_err(Into::into)
+}
+
+/// 列出作业配图（含缩略图）。
+#[tauri::command]
+pub fn ppt_extension_list_images(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::list_images(&state.db, &job_id).map_err(Into::into)
+}
+
+/// 删除作业配图。
+#[tauri::command]
+pub fn ppt_extension_remove_image(
+    state: State<'_, AppState>,
+    job_id: String,
+    image_id: String,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::remove_image(&state.db, &job_id, &image_id).map_err(Into::into)
+}
+
+/// 绑定/取消绑定图片到指定页。
+#[tauri::command]
+pub fn ppt_extension_assign_image(
+    state: State<'_, AppState>,
+    job_id: String,
+    image_id: String,
+    page: Option<u32>,
+) -> Result<PptImageAsset, String> {
+    PptExtensionService::assign_image(&state.db, &job_id, &image_id, page).map_err(Into::into)
+}
+
+/// 直接设置某页的配图列表。
+#[tauri::command]
+pub fn ppt_extension_set_slide_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    page: u32,
+    images: Vec<String>,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::set_slide_images(&state.db, &job_id, page, images).map_err(Into::into)
+}
+
+/// 更新配图图注（自动分配与 AI 判断依据）。
+#[tauri::command]
+pub fn ppt_extension_update_image_caption(
+    state: State<'_, AppState>,
+    job_id: String,
+    image_id: String,
+    caption: String,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::set_image_caption(&state.db, &job_id, &image_id, &caption)
+        .map_err(Into::into)
+}
+
+/// 视觉读图：为指定配图（空表示全部）生成图注、标签与建议页。
+#[tauri::command]
+pub async fn ppt_extension_analyze_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    image_ids: Vec<String>,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::analyze_images(&state.db, &job_id, image_ids)
+        .await
+        .map_err(Into::into)
+}
+
+/// AI 生图并导入配图清单。
+#[tauri::command]
+pub async fn ppt_extension_generate_image(
+    state: State<'_, AppState>,
+    job_id: String,
+    prompt: Option<String>,
+    page: Option<u32>,
+    backend: Option<String>,
+    aspect_ratio: Option<String>,
+    image_size: Option<String>,
+) -> Result<PptImageAsset, String> {
+    PptExtensionService::generate_image(
+        &state.db,
+        &job_id,
+        prompt,
+        page,
+        backend,
+        aspect_ratio,
+        image_size,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+/// 网络搜图，返回候选缩略图与许可信息。
+#[tauri::command]
+pub async fn ppt_extension_search_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    query: String,
+    orientation: Option<String>,
+    max_candidates: Option<usize>,
+    provider: Option<String>,
+) -> Result<PptSearchResponse, String> {
+    PptExtensionService::search_images(
+        &state.db,
+        &job_id,
+        query,
+        orientation,
+        max_candidates,
+        provider,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+/// 下载选中的网络图片并导入配图清单。
+#[tauri::command]
+pub async fn ppt_extension_import_search_image(
+    state: State<'_, AppState>,
+    job_id: String,
+    search_id: String,
+    candidate_filename: String,
+    page: Option<u32>,
+) -> Result<PptImageAsset, String> {
+    PptExtensionService::import_search_image(
+        &state.db,
+        &job_id,
+        &search_id,
+        &candidate_filename,
+        page,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+/// 自动分配未绑定配图到页面；use_ai 为 true 时优先使用 AI 判断。
+#[tauri::command]
+pub async fn ppt_extension_auto_assign_images(
+    state: State<'_, AppState>,
+    job_id: String,
+    use_ai: Option<bool>,
+) -> Result<Vec<PptImageAsset>, String> {
+    PptExtensionService::auto_assign_images(&state.db, &job_id, use_ai.unwrap_or(true))
+        .await
         .map_err(Into::into)
 }
 
@@ -589,13 +758,22 @@ pub fn ppt_extension_job_options(
     PptExtensionService::job_options(&state.db, &job_id).map_err(Into::into)
 }
 
-/// 返回作业固化素材 source.md 的绝对路径。
+/// 返回作业素材目录（input/sources/）的绝对路径。
 #[tauri::command]
 pub fn ppt_extension_source_file(
     state: State<'_, AppState>,
     job_id: String,
 ) -> Result<String, String> {
     PptExtensionService::source_file(&state.db, &job_id).map_err(Into::into)
+}
+
+/// 返回素材/理解阶段的截断与降级提示。
+#[tauri::command]
+pub fn ppt_extension_job_warnings(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<Value, String> {
+    PptExtensionService::job_warnings(&state.db, &job_id).map_err(Into::into)
 }
 
 /// 读取逐页候选与评分。

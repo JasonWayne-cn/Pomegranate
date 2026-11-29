@@ -24,8 +24,20 @@ use crate::models::extension::ExtensionInfo;
 #[serde(rename_all = "camelCase")]
 struct LogPayload {
     job_id: String,
+    /// 一次引擎运行的唯一标识，前端按它归档到对应步骤。
+    run_id: String,
+    /// 运行类别：preview / formal / export，用于步骤级日志分流。
+    run_kind: String,
+    /// 单页运行时关联的页号；整册运行时为 None。
+    page: Option<u32>,
     stream: String,
     line: String,
+}
+
+/// 日志同时写入合并日志（engine.log，兼容旧读取）与单次运行日志（runs/<runId>.log）。
+struct RunLogSink {
+    engine: std::fs::File,
+    run: std::fs::File,
 }
 
 #[derive(Debug, Default)]
@@ -36,9 +48,13 @@ pub struct RunOutcome {
     pub log_tail: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     app: AppHandle,
     job_id: &str,
+    run_id: &str,
+    run_kind: &str,
+    page: Option<u32>,
     extension: &ExtensionInfo,
     job_dir: &Path,
     timeout: Duration,
@@ -83,12 +99,20 @@ pub fn run(
         .env("PPT_JOB_DIR", job_dir);
 
     let logs_dir = job_dir.join("logs");
-    std::fs::create_dir_all(&logs_dir)?;
+    let runs_dir = logs_dir.join("runs");
+    std::fs::create_dir_all(&runs_dir)?;
     let log_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(logs_dir.join("engine.log"))?;
-    let log_sink = Arc::new(Mutex::new(log_file));
+    let run_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(runs_dir.join(format!("{run_id}.log")))?;
+    let log_sink = Arc::new(Mutex::new(RunLogSink {
+        engine: log_file,
+        run: run_file,
+    }));
 
     #[cfg(target_os = "windows")]
     {
@@ -113,6 +137,9 @@ pub fn run(
         spawn_reader(
             app.clone(),
             job_id.to_string(),
+            run_id.to_string(),
+            run_kind.to_string(),
+            page,
             "stdout",
             stream,
             tail.clone(),
@@ -123,6 +150,9 @@ pub fn run(
         spawn_reader(
             app.clone(),
             job_id.to_string(),
+            run_id.to_string(),
+            run_kind.to_string(),
+            page,
             "stderr",
             stream,
             tail.clone(),
@@ -251,13 +281,17 @@ fn allowed_env_keys() -> &'static [&'static str] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_reader<R: std::io::Read + Send + 'static>(
     app: AppHandle,
     job_id: String,
+    run_id: String,
+    run_kind: String,
+    page: Option<u32>,
     stream: &'static str,
     input: R,
     tail: Arc<std::sync::Mutex<Vec<String>>>,
-    log_sink: Arc<Mutex<std::fs::File>>,
+    log_sink: Arc<Mutex<RunLogSink>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let reader = BufReader::new(input);
@@ -270,12 +304,17 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
                     buf.drain(0..drain);
                 }
             }
-            if let Ok(mut file) = log_sink.lock() {
-                let _ = writeln!(file, "[{stream}] {line}");
-                let _ = file.flush();
+            if let Ok(mut sink) = log_sink.lock() {
+                let _ = writeln!(sink.engine, "[{stream}] {line}");
+                let _ = sink.engine.flush();
+                let _ = writeln!(sink.run, "[{stream}] {line}");
+                let _ = sink.run.flush();
             }
             let payload = LogPayload {
                 job_id: job_id.clone(),
+                run_id: run_id.clone(),
+                run_kind: run_kind.clone(),
+                page,
                 stream: stream.to_string(),
                 line,
             };

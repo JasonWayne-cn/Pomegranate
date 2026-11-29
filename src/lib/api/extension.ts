@@ -8,14 +8,19 @@ import type {
   PptDraftPage,
   PptDraftStatus,
   PptExtensionStatus,
+  PptImageAsset,
+  PptImagePreview,
   PptJob,
   PptJobInput,
+  PptJobWarnings,
   PptLocalFileSource,
   PptMetaSource,
   PptMetaSuggestion,
   PptPageCandidatesResponse,
   PptPageSelection,
   PptPlan,
+  PptRunRecord,
+  PptSearchResponse,
   PptSlide,
   PptSourceMeta,
 } from "@/types/extension";
@@ -99,15 +104,118 @@ export const pptExtensionApi = {
     }),
   getJobOptions: (jobId: string) =>
     invoke<Record<string, unknown>>("ppt_extension_job_options", { jobId }),
+  /** 素材/理解阶段的截断与降级提示（无提示时为空数组）。 */
+  jobWarnings: (jobId: string) =>
+    invoke<PptJobWarnings>("ppt_extension_job_warnings", { jobId }),
   /** 历史作业的素材清单（恢复“素材来源”列表） */
   jobSources: (jobId: string) =>
     invoke<PptSourceMeta[]>("ppt_extension_job_sources", { jobId }),
-  /** 移除历史作业的一项素材，同步 source.md 与清单 */
+  /** 移除历史作业的一项素材，同步 input/sources/ 与清单 */
   removeJobSource: (jobId: string, sourceId: number, path?: string | null) =>
     invoke<PptSourceMeta[]>("ppt_extension_remove_job_source", {
       jobId,
       sourceId,
       path: path ?? null,
+    }),
+  /** 上传前图片预览（缩略图 data URL）。 */
+  imagePreview: (path: string) =>
+    invoke<PptImagePreview>("ppt_extension_image_preview", { path }),
+  /** 导入图片到作业。 */
+  importImages: (jobId: string, paths: string[]) =>
+    invoke<PptImageAsset[]>("ppt_extension_import_images", { jobId, paths }),
+  /** 从 Word 文档抽取内嵌图片。 */
+  extractDocxImages: (jobId: string, path: string) =>
+    invoke<PptImageAsset[]>("ppt_extension_extract_docx_images", {
+      jobId,
+      path,
+    }),
+  /** 列出作业配图（含缩略图）。 */
+  listImages: (jobId: string) =>
+    invoke<PptImageAsset[]>("ppt_extension_list_images", { jobId }),
+  /** 删除作业配图。 */
+  removeImage: (jobId: string, imageId: string) =>
+    invoke<PptImageAsset[]>("ppt_extension_remove_image", { jobId, imageId }),
+  /** 绑定/取消绑定图片到指定页。 */
+  assignImage: (jobId: string, imageId: string, page?: number | null) =>
+    invoke<PptImageAsset>("ppt_extension_assign_image", {
+      jobId,
+      imageId,
+      page: page ?? null,
+    }),
+  /** 直接设置某页的配图列表。 */
+  setSlideImages: (jobId: string, page: number, images: string[]) =>
+    invoke<PptImageAsset[]>("ppt_extension_set_slide_images", {
+      jobId,
+      page,
+      images,
+    }),
+  /** 更新配图图注。 */
+  updateImageCaption: (jobId: string, imageId: string, caption: string) =>
+    invoke<PptImageAsset[]>("ppt_extension_update_image_caption", {
+      jobId,
+      imageId,
+      caption,
+    }),
+  /** 视觉读图：生成图注、标签与建议页。 */
+  analyzeImages: (jobId: string, imageIds: string[] = []) =>
+    invoke<PptImageAsset[]>("ppt_extension_analyze_images", {
+      jobId,
+      imageIds,
+    }),
+  /** AI 生图并导入配图清单。 */
+  generateImage: (
+    jobId: string,
+    options: {
+      prompt?: string | null;
+      page?: number | null;
+      backend?: string | null;
+      aspectRatio?: string | null;
+      imageSize?: string | null;
+    } = {},
+  ) =>
+    invoke<PptImageAsset>("ppt_extension_generate_image", {
+      jobId,
+      prompt: options.prompt ?? null,
+      page: options.page ?? null,
+      backend: options.backend ?? null,
+      aspectRatio: options.aspectRatio ?? null,
+      imageSize: options.imageSize ?? null,
+    }),
+  /** 网络搜图候选。 */
+  searchImages: (
+    jobId: string,
+    query: string,
+    options: {
+      orientation?: string | null;
+      maxCandidates?: number | null;
+      provider?: string | null;
+    } = {},
+  ) =>
+    invoke<PptSearchResponse>("ppt_extension_search_images", {
+      jobId,
+      query,
+      orientation: options.orientation ?? null,
+      maxCandidates: options.maxCandidates ?? null,
+      provider: options.provider ?? null,
+    }),
+  /** 下载选中网络图片并导入。 */
+  importSearchImage: (
+    jobId: string,
+    searchId: string,
+    candidateFilename: string,
+    page?: number | null,
+  ) =>
+    invoke<PptImageAsset>("ppt_extension_import_search_image", {
+      jobId,
+      searchId,
+      candidateFilename,
+      page: page ?? null,
+    }),
+  /** 自动分配未绑定配图到页面。 */
+  autoAssignImages: (jobId: string, useAi = true) =>
+    invoke<PptImageAsset[]>("ppt_extension_auto_assign_images", {
+      jobId,
+      useAi,
     }),
   /** 读取素材理解（understanding.md），不存在时返回空串 */
   readUnderstanding: (jobId: string) =>
@@ -118,7 +226,18 @@ export const pptExtensionApi = {
       material: string[];
       understanding: string[];
       planning: string[];
+      /** 合并引擎日志（旧作业兼容） */
       engine: string[];
+      /** 模板生成预览运行日志 */
+      preview: string[];
+      /** 正式草稿运行日志 */
+      formal: string[];
+      /** 导出运行日志 */
+      export: string[];
+      /** 单页重生成日志：页号 → 行 */
+      pageRegen: Record<string, string[]>;
+      /** 运行清单 */
+      runs: PptRunRecord[];
     }>("ppt_extension_read_step_logs", { jobId }),
   /** 素材理解文件路径 */
   understandingFile: (jobId: string) =>

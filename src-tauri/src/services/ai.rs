@@ -726,6 +726,52 @@ impl AiService {
         Self::complete_once_with_progress(db, prompt, model_id, |_| {}).await
     }
 
+    /// 一次性多模态生成：prompt + 图片 data URI（仅支持视觉模型）。
+    pub async fn complete_once_multimodal(
+        db: &Database,
+        prompt: &str,
+        images: &[String],
+        model_id: Option<i64>,
+    ) -> Result<String, AppError> {
+        if images.is_empty() {
+            return Self::complete_once(db, prompt, model_id).await;
+        }
+        let model = match model_id {
+            Some(id) => db.get_ai_model(id)?,
+            None => db.get_default_ai_model()?,
+        };
+        if !model.supports_vision {
+            return Err(AppError::InvalidInput(
+                "当前模型未启用视觉能力，请换用支持读图的模型".into(),
+            ));
+        }
+        let mut parts = vec![json!({ "type": "text", "text": prompt })];
+        for uri in images.iter().take(4) {
+            if !uri.starts_with("data:image/") {
+                continue;
+            }
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": uri }
+            }));
+        }
+        if parts.len() == 1 {
+            return Err(AppError::InvalidInput("没有可发送的图片数据".into()));
+        }
+        let provider = Self::provider_for_model(&model)?;
+        provider
+            .complete(
+                vec![json!({ "role": "user", "content": parts })],
+                CompletionOptions {
+                    max_tokens: Some(1024),
+                    temperature: Some(0.2),
+                    seed: None,
+                    json_mode: true,
+                },
+            )
+            .await
+    }
+
     /// 一次性生成，并把每个流式 token 交给 `on_token` 回调。
     ///
     /// 供 PPT 规划这类"结果要等全部生成完才可用、但希望显示增量进度"的场景使用。

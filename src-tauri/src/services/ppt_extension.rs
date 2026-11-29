@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -19,8 +22,9 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::models::AiModel;
 use crate::models::extension::{
-    ExtensionInfo, PptDraftPage, PptJob, PptJobInput, PptLocalFileInput, PptLocalFileSource,
-    PptMetaSource, PptMetaSuggestion, PptPlan, PptSlide, PptSourceMeta,
+    ExtensionInfo, PptDraftPage, PptImageAsset, PptImagePreview, PptJob, PptJobInput,
+    PptLocalFileInput, PptLocalFileSource, PptMetaSource, PptMetaSuggestion, PptPlan,
+    PptSearchCandidate, PptSearchResponse, PptSlide, PptSourceMeta,
 };
 use crate::services::ai::AiService;
 use crate::services::doc_extract::DocExtractService;
@@ -31,8 +35,10 @@ use crate::services::import::read_text_auto_encoding;
 use crate::services::note::NoteService;
 use crate::services::pdf::PdfService;
 use crate::services::ppt_draft_manifest;
+use crate::services::ppt_images::PptImagesService;
 use crate::services::ppt_programmatic_renderer;
 use crate::services::ppt_plan;
+use crate::services::ppt_python;
 use crate::services::ppt_template::PptTemplateService;
 use crate::services::safe_filename;
 
@@ -147,12 +153,13 @@ impl DraftGenerationMode {
 
 pub struct PptExtensionService;
 
-fn emit_system_log(app: Option<&AppHandle>, message: &str) {
+/// 系统级日志统一带作业 id，前端据此过滤掉其他作业的事件。
+fn emit_system_log(app: Option<&AppHandle>, job_id: &str, message: &str) {
     if let Some(app) = app {
         let _ = app.emit(
             "ppt-extension://log",
             json!({
-                "jobId": "",
+                "jobId": job_id,
                 "stream": "system",
                 "channel": "system",
                 "line": message,
@@ -163,15 +170,19 @@ fn emit_system_log(app: Option<&AppHandle>, message: &str) {
 
 /// 素材/大纲阶段的独立日志通道：前端按 phase 分流到「素材处理日志」「大纲生成日志」。
 fn emit_plan_log(app: Option<&AppHandle>, message: &str) {
-    emit_plan_log_with_phase(app, message, "material");
+    emit_plan_log_with_phase(app, "", message, "material");
 }
 
-fn emit_plan_log_with_phase(app: Option<&AppHandle>, message: &str, phase: &str) {
+fn emit_plan_log_for(app: Option<&AppHandle>, job_id: &str, message: &str) {
+    emit_plan_log_with_phase(app, job_id, message, "material");
+}
+
+fn emit_plan_log_with_phase(app: Option<&AppHandle>, job_id: &str, message: &str, phase: &str) {
     if let Some(app) = app {
         let _ = app.emit(
             "ppt-extension://plan-log",
             json!({
-                "jobId": "",
+                "jobId": job_id,
                 "stream": "plan",
                 "channel": "plan",
                 "phase": phase,
@@ -280,6 +291,190 @@ fn emit_plan_progress(
     }
 }
 
+/// 一次引擎/单页运行在 `logs/index.json` 中的记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PptRunRecord {
+    id: String,
+    kind: String,
+    step: u32,
+    #[serde(default)]
+    page: Option<u32>,
+    status: String,
+    started_at: String,
+    #[serde(default)]
+    finished_at: Option<String>,
+    log_file: String,
+    #[serde(default)]
+    artifacts: Vec<String>,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+/// 运行类别归属的工作流步骤：0 素材、1 大纲、2 模板预览、3 正式草稿、4 导出。
+fn run_step_of(kind: &str) -> u32 {
+    match kind {
+        "material" | "understanding" => 0,
+        "planning" => 1,
+        "preview" => 2,
+        "export" => 4,
+        _ => 3,
+    }
+}
+
+fn run_kind_for(stage: PptRunStage, draft_kind: PptDraftKind) -> &'static str {
+    match stage {
+        PptRunStage::Export => "export",
+        PptRunStage::Render if draft_kind == PptDraftKind::Preview => "preview",
+        _ => "formal",
+    }
+}
+
+fn new_run_id(kind: &str) -> String {
+    format!("{}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f"), kind)
+}
+
+fn run_index_path(job_dir: &Path) -> PathBuf {
+    job_dir.join("logs").join("index.json")
+}
+
+fn read_run_index(job_dir: &Path) -> Value {
+    fs::read_to_string(run_index_path(job_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|value| value.get("runs").map(Value::is_array).unwrap_or(false))
+        .unwrap_or_else(|| json!({ "version": 1, "runs": [] }))
+}
+
+/// 只允许清单中的相对日志路径，拒绝绝对路径与 `..`，避免越权读取。
+fn relative_log_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn write_run_index(job_dir: &Path, mut value: Value) -> Result<(), AppError> {
+    value["version"] = json!(1);
+    if !value.get("runs").map(Value::is_array).unwrap_or(false) {
+        value["runs"] = json!([]);
+    }
+    let path = run_index_path(job_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_json_atomic(&path, &value)
+}
+
+/// 开始一次运行并写入清单；返回 runId（写清单失败时返回 None，不阻断渲染）。
+fn begin_run(job_dir: &Path, kind: &str, page: Option<u32>) -> Option<String> {
+    let id = new_run_id(kind);
+    let record = PptRunRecord {
+        id: id.clone(),
+        kind: kind.to_string(),
+        step: run_step_of(kind),
+        page,
+        status: "running".into(),
+        started_at: chrono::Local::now().to_rfc3339(),
+        finished_at: None,
+        log_file: format!("logs/runs/{id}.log"),
+        artifacts: Vec::new(),
+        summary: None,
+    };
+    let mut index = read_run_index(job_dir);
+    if let Some(runs) = index.get_mut("runs").and_then(Value::as_array_mut) {
+        if let Ok(value) = serde_json::to_value(&record) {
+            runs.push(value);
+        }
+        // 只保留最近 60 条运行记录，避免清单无限增长。
+        if runs.len() > 60 {
+            let drain = runs.len() - 60;
+            runs.drain(0..drain);
+        }
+    }
+    write_run_index(job_dir, index).ok()?;
+    Some(id)
+}
+
+/// 结束一次运行并回写状态、产物与摘要。
+fn finish_run(
+    job_dir: &Path,
+    run_id: &str,
+    status: &str,
+    artifacts: Vec<String>,
+    summary: Option<String>,
+) {
+    let mut index = read_run_index(job_dir);
+    let Some(runs) = index.get_mut("runs").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in runs.iter_mut() {
+        if item.get("id").and_then(Value::as_str) != Some(run_id) {
+            continue;
+        }
+        item["status"] = json!(status);
+        item["finishedAt"] = json!(chrono::Local::now().to_rfc3339());
+        item["artifacts"] = json!(artifacts);
+        if let Some(summary) = summary {
+            item["summary"] = json!(summary);
+        }
+        break;
+    }
+    let _ = write_run_index(job_dir, index);
+}
+
+/// 向某次运行的日志文件追加一行（不存在时创建）。
+fn append_run_log(path: &Path, message: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            file,
+            "[{}] {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            message
+        );
+        let _ = file.flush();
+    }
+}
+
+/// 列出某个产物目录下的相对文件路径（按文件名排序）。
+fn draft_page_artifacts(job_dir: &Path, kind: PptDraftKind) -> Vec<String> {
+    let dir_name = kind.dir_name();
+    let dir = job_dir.join("project").join(dir_name);
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+                files.push(format!(
+                    "project/{dir_name}/{}",
+                    entry.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 /// 大纲阶段日志同时落盘到 `<作业>/logs/plan.log`。
 ///
 /// 之前 `emit_system_log` 只往前端发事件，窗口关掉或页面切换后日志就丢了，
@@ -287,6 +482,7 @@ fn emit_plan_progress(
 struct PlanLog {
     file: Mutex<Option<fs::File>>,
     phase: std::sync::atomic::AtomicU8,
+    job_id: String,
 }
 
 const LOG_PHASE_MATERIAL: u8 = 0;
@@ -294,7 +490,7 @@ const LOG_PHASE_UNDERSTANDING: u8 = 1;
 const LOG_PHASE_PLANNING: u8 = 2;
 
 impl PlanLog {
-    fn for_job(job_dir: &Path) -> Self {
+    fn for_job(job_dir: &Path, job_id: &str) -> Self {
         let logs_dir = job_dir.join("logs");
         let _ = fs::create_dir_all(&logs_dir);
         let path = logs_dir.join("plan.log");
@@ -306,6 +502,7 @@ impl PlanLog {
         let log = Self {
             file: Mutex::new(file),
             phase: std::sync::atomic::AtomicU8::new(LOG_PHASE_MATERIAL),
+            job_id: job_id.to_string(),
         };
         log.write(&format!(
             "=== 新一轮处理开始 {} ===",
@@ -349,7 +546,7 @@ impl PlanLog {
     }
 
     fn emit(&self, app: Option<&AppHandle>, message: &str) {
-        emit_plan_log_with_phase(app, message, self.phase_name());
+        emit_plan_log_with_phase(app, &self.job_id, message, self.phase_name());
         self.write(&format!("[{}] {}", self.phase_name(), message));
     }
 
@@ -761,7 +958,41 @@ impl PptExtensionService {
             fs::create_dir_all(dir)?;
         }
 
-        let plan_log = PlanLog::for_job(&workspace);
+        let mut images = if input.image_paths.is_empty() && input.image_assignments.is_empty() {
+            Vec::new()
+        } else {
+            PptImagesService::import(&workspace, &input.image_paths, &input.image_assignments, "user")?
+        };
+        let docx_paths: Vec<String> = input
+            .local_files
+            .iter()
+            .filter(|file| {
+                let ext = Path::new(&file.path)
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .map(|value| value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                matches!(ext.as_str(), "docx" | "docm" | "doc")
+            })
+            .map(|file| file.path.clone())
+            .collect();
+        let docx_added = PptImagesService::import_docx_sources(&workspace, &docx_paths)
+            .unwrap_or(0);
+        if docx_added > 0 {
+            images = PptImagesService::read_manifest(&workspace)?;
+        }
+        PptImagesService::prepare_project_images(&workspace)?;
+
+        let plan_log = PlanLog::for_job(&workspace, &job_id);
+        if !images.is_empty() {
+            plan_log.emit(app.as_ref(), &format!("已导入 {} 张配图", images.len()));
+        }
+        if docx_added > 0 {
+            plan_log.emit(
+                app.as_ref(),
+                &format!("从 Word 文档抽取 {docx_added} 张配图"),
+            );
+        }
         plan_log.emit(
             app.as_ref(),
             &format!(
@@ -782,7 +1013,7 @@ impl PptExtensionService {
         plan_log.set_phase("understanding");
         plan_log.emit(app.as_ref(), "AI 正在分块理解素材...");
         plan_pause_gate(&pause, &cancel, &plan_log, app.as_ref()).await?;
-        let understanding = build_understanding_with_ai(
+        let (understanding, mut understanding_meta) = build_understanding_with_ai(
             db,
             &input,
             &source_md,
@@ -793,7 +1024,19 @@ impl PptExtensionService {
             &plan_log,
         )
         .await?;
+        understanding_meta.sources_total = sources.len();
+        understanding_meta.sources_truncated = truncated_count;
+        if truncated_count > 0 {
+            understanding_meta.truncated = true;
+            understanding_meta.warnings.push(format!(
+                "有 {truncated_count} 个素材超过单源/总素材上限，已截断；完整原文仍保留在本地"
+            ));
+        }
         fs::write(input_dir.join("understanding.md"), &understanding)?;
+        fs::write(
+            input_dir.join("understanding_meta.json"),
+            serde_json::to_vec_pretty(&understanding_meta)?,
+        )?;
         plan_log.emit(
             app.as_ref(),
             &format!(
@@ -805,7 +1048,7 @@ impl PptExtensionService {
         plan_log.set_phase("planning");
         plan_log.emit(app.as_ref(), "AI 正在规划大纲...");
         plan_pause_gate(&pause, &cancel, &plan_log, app.as_ref()).await?;
-        let plan = build_plan_with_ai(
+        let mut plan = build_plan_with_ai(
             db,
             &input,
             &source_md,
@@ -819,6 +1062,11 @@ impl PptExtensionService {
             &plan_log,
         )
         .await?;
+        // 图片页绑定由用户手动决定，规划结果只补齐文案，不覆盖绑定。
+        PptImagesService::apply_assignments(&mut plan, &images);
+        if PptImagesService::sync_plan_bindings(&plan, &mut images) {
+            PptImagesService::write_manifest(&workspace, &images)?;
+        }
         let slide_count = plan.slides.len();
         plan_log.emit(app.as_ref(), &format!("大纲已生成：{} 页", slide_count));
 
@@ -878,7 +1126,7 @@ impl PptExtensionService {
         };
         db.insert_ppt_job(&job)?;
         plan_log.finish(&format!("作业已就绪：{} 页", slide_count));
-        emit_plan_log(app.as_ref(), "作业已就绪，准备启动引擎");
+        emit_plan_log_for(app.as_ref(), &job.id, "作业已就绪，准备启动引擎");
         Ok(job)
     }
 
@@ -921,6 +1169,7 @@ impl PptExtensionService {
             return Err(AppError::InvalidInput("PPT 扩展包已禁用".into()));
         }
         let job_dir = PathBuf::from(&job.workspace_path);
+        PptImagesService::prepare_project_images(&job_dir)?;
         let plan_path = job_dir.join("plan.json");
         if !plan_path.is_file() {
             return Err(AppError::NotFound(
@@ -956,6 +1205,7 @@ impl PptExtensionService {
         );
         emit_system_log(
             Some(&app),
+            &job.id,
             match stage {
                 PptRunStage::Render => "正在启动扩展引擎，生成草稿页面...",
                 PptRunStage::Export => "正在启动扩展引擎，导出已确认草稿...",
@@ -979,9 +1229,15 @@ impl PptExtensionService {
             let mut job = job_clone;
             let job_dir = PathBuf::from(&job.workspace_path);
             let timeout_secs = job_timeout_secs(&job_dir);
+            let run_kind = run_kind_for(stage, draft_kind);
+            let run_id =
+                begin_run(&job_dir, run_kind, None).unwrap_or_else(|| new_run_id(run_kind));
             let outcome = extension_runner::run(
                 app.clone(),
                 &job.id,
+                &run_id,
+                run_kind,
+                None,
                 &extension,
                 &job_dir,
                 Duration::from_secs(timeout_secs),
@@ -1100,6 +1356,31 @@ impl PptExtensionService {
 
             job.finished_at = Some(chrono::Local::now().to_rfc3339());
             let _ = db_clone.update_ppt_job(&job);
+
+            let (run_artifacts, run_summary) = match stage {
+                PptRunStage::Export => {
+                    let mut artifacts = Vec::new();
+                    if let Some(path) = job.final_pptx_path.clone() {
+                        artifacts.push(path);
+                    }
+                    if let Some(path) = job.pptx_path.clone() {
+                        artifacts.push(path);
+                    }
+                    (artifacts, None)
+                }
+                _ => {
+                    let artifacts = draft_page_artifacts(&job_dir, draft_kind);
+                    let summary = Some(format!("{} 页", artifacts.len()));
+                    (artifacts, summary)
+                }
+            };
+            finish_run(
+                &job_dir,
+                &run_id,
+                job.status.as_str(),
+                run_artifacts,
+                run_summary,
+            );
 
             let payload = json!({
                 "jobId": job.id,
@@ -1263,6 +1544,599 @@ impl PptExtensionService {
         Ok(())
     }
 
+    // ── 用户配图 ──
+
+    fn image_job(db: &Database, job_id: &str) -> Result<(PptJob, PathBuf), AppError> {
+        let job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        if job.status == "running" {
+            return Err(AppError::InvalidInput("作业正在运行，不能修改配图".into()));
+        }
+        let job_dir = PathBuf::from(&job.workspace_path);
+        Ok((job, job_dir))
+    }
+
+    /// 导入图片到作业（已存在作业时调用）。
+    pub fn import_images(
+        db: &Database,
+        job_id: &str,
+        paths: Vec<String>,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (_job, job_dir) = Self::image_job(db, job_id)?;
+        PptImagesService::import(&job_dir, &paths, &[], "user")?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 从 Word 文档抽取内嵌图片到作业清单。
+    pub fn extract_docx_images(
+        db: &Database,
+        job_id: &str,
+        path: &str,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (_job, job_dir) = Self::image_job(db, job_id)?;
+        PptImagesService::import_docx_sources(&job_dir, &[path.to_string()])?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 列出作业配图（含缩略图）；生成中也可读。
+    pub fn list_images(db: &Database, job_id: &str) -> Result<Vec<PptImageAsset>, AppError> {
+        let job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        PptImagesService::list(&PathBuf::from(&job.workspace_path))
+    }
+
+    /// 删除配图并同步大纲。
+    pub fn remove_image(
+        db: &Database,
+        job_id: &str,
+        image_id: &str,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let mut plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        PptImagesService::remove(&job_dir, &mut plan, image_id)?;
+        ppt_plan::write_plan(&job_dir, &plan)?;
+        update_job_json_plan(&job_dir, &plan)?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 把图片绑定到页（None 取消绑定）并同步大纲/草稿状态。
+    pub fn assign_image(
+        db: &Database,
+        job_id: &str,
+        image_id: &str,
+        page: Option<u32>,
+    ) -> Result<PptImageAsset, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let mut plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        let asset = PptImagesService::assign(&job_dir, &mut plan, image_id, page)?;
+        ppt_plan::write_plan(&job_dir, &plan)?;
+        update_job_json_plan(&job_dir, &plan)?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        let mut result = asset;
+        result.preview_data_url = PptImagesService::list(&job_dir)
+            .ok()
+            .and_then(|items| {
+                items
+                    .into_iter()
+                    .find(|item| item.id == image_id)
+                    .and_then(|item| item.preview_data_url)
+            });
+        Ok(result)
+    }
+
+    /// 直接设置某页配图列表（大纲编辑器）。
+    pub fn set_slide_images(
+        db: &Database,
+        job_id: &str,
+        page: u32,
+        images: Vec<String>,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let mut plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        PptImagesService::set_slide_images(&job_dir, &mut plan, page, &images)?;
+        ppt_plan::write_plan(&job_dir, &plan)?;
+        update_job_json_plan(&job_dir, &plan)?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 视觉读图：为指定配图（空表示全部）生成图注、标签与建议页。
+    pub async fn analyze_images(
+        db: &Database,
+        job_id: &str,
+        image_ids: Vec<String>,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        let spec = load_job_spec(&job_dir);
+        let model_id = job_model_id(&spec);
+        let assets = PptImagesService::read_manifest(&job_dir)?;
+        let targets: Vec<PptImageAsset> = if image_ids.is_empty() {
+            assets
+        } else {
+            assets
+                .into_iter()
+                .filter(|asset| image_ids.iter().any(|id| id == &asset.id))
+                .collect()
+        };
+        if targets.is_empty() {
+            return PptImagesService::list(&job_dir);
+        }
+        let mut first_error: Option<AppError> = None;
+        let mut success = 0usize;
+        for asset in targets.iter().take(12) {
+            let data = match PptImagesService::thumbnail_data_url(&job_dir, asset) {
+                Ok(data) => data,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            let prompt = image_analyze_prompt(&plan, asset);
+            match AiService::complete_once_multimodal(db, &prompt, &[data], model_id).await {
+                Ok(text) => {
+                    if let Some((caption, tags, page)) = parse_image_analysis(&text) {
+                        let _ = PptImagesService::update_analysis(
+                            &job_dir,
+                            &asset.id,
+                            Some(caption),
+                            tags,
+                            page,
+                        );
+                        success += 1;
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if success == 0 {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+        PptImagesService::list(&job_dir)
+    }
+
+    /// AI 生图：调用扩展内 image_gen.py 生成图片并导入配图清单。
+    pub async fn generate_image(
+        db: &Database,
+        job_id: &str,
+        prompt: Option<String>,
+        page: Option<u32>,
+        backend: Option<String>,
+        aspect_ratio: Option<String>,
+        image_size: Option<String>,
+    ) -> Result<PptImageAsset, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        let prompt = prompt
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                let slide = page.and_then(|page| {
+                    plan.slides.iter().find(|slide| slide.page == page)
+                });
+                match slide {
+                    Some(slide) => format!(
+                        "为 PPT 页面生成配图：{}。核心信息：{}。风格简洁专业，不含文字、水印和品牌标识。",
+                        slide.title, slide.core_message
+                    ),
+                    None => "为 PPT 生成一张简洁专业的配图，不含文字、水印和品牌标识。".to_string(),
+                }
+            });
+        let extension = ExtensionService::get(db, &job.extension_id)?;
+        let scripts = ppt_python::scripts_dir(Path::new(&extension.path)).ok_or_else(|| {
+            AppError::InvalidInput("当前扩展包缺少 AI 生图脚本，请升级扩展".into())
+        })?;
+        let script = scripts.join("image_gen.py");
+        if !script.is_file() {
+            return Err(AppError::InvalidInput(
+                "扩展包未包含 image_gen.py".into(),
+            ));
+        }
+        let request_id = Uuid::new_v4().to_string();
+        let staging = job_dir.join("input").join("ai_images").join(&request_id);
+        fs::create_dir_all(&staging)?;
+        let filename = format!("ai_{}", &request_id[..8]);
+        let mut args = vec![
+            prompt.clone(),
+            "--aspect_ratio".into(),
+            aspect_ratio.unwrap_or_else(|| "16:9".into()),
+            "--image_size".into(),
+            image_size.unwrap_or_else(|| "1K".into()),
+            "-f".into(),
+            filename.clone(),
+            "-o".into(),
+            staging.to_string_lossy().to_string(),
+        ];
+        if let Some(backend) = backend.filter(|value| !value.trim().is_empty()) {
+            args.push("-b".into());
+            args.push(backend);
+        }
+        let (code, stdout, stderr) =
+            ppt_python::run_script(&script, &args, Duration::from_secs(300)).await?;
+        if code != 0 {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(AppError::Custom(format!(
+                "AI 生图失败：{}",
+                ppt_python::failure_message(&stdout, &stderr, code)
+            )));
+        }
+        let Some(path) = find_generated_image(&staging, &filename) else {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(AppError::Custom(
+                "AI 生图完成但未找到输出文件".into(),
+            ));
+        };
+        let bytes = fs::read(&path)?;
+        let extension_name = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("png");
+        let original = format!("{filename}.{extension_name}");
+        let caption: String = prompt.chars().take(80).collect();
+        let asset = PptImagesService::import_bytes(
+            &job_dir,
+            &bytes,
+            &original,
+            &caption,
+            "ai",
+        )?;
+        let _ = fs::remove_dir_all(&staging);
+        Self::bind_asset_to_page(&job, &job_dir, &asset, page)
+    }
+
+    /// 网络搜图：调用扩展内 image_search.py 返回候选缩略图。
+    pub async fn search_images(
+        db: &Database,
+        job_id: &str,
+        query: String,
+        orientation: Option<String>,
+        max_candidates: Option<usize>,
+        provider: Option<String>,
+    ) -> Result<PptSearchResponse, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return Err(AppError::InvalidInput("搜索词不能为空".into()));
+        }
+        let extension = ExtensionService::get(db, &job.extension_id)?;
+        let scripts = ppt_python::scripts_dir(Path::new(&extension.path)).ok_or_else(|| {
+            AppError::InvalidInput("当前扩展包缺少网络搜图脚本，请升级扩展".into())
+        })?;
+        let script = scripts.join("image_search.py");
+        if !script.is_file() {
+            return Err(AppError::InvalidInput(
+                "扩展包未包含 image_search.py".into(),
+            ));
+        }
+        let search_id = Uuid::new_v4().to_string();
+        let staging = job_dir
+            .join("input")
+            .join("search_staging")
+            .join(&search_id);
+        fs::create_dir_all(&staging)?;
+        let target_filename = format!("search_{}.jpg", &search_id[..8]);
+        let mut args = vec![
+            query,
+            "--filename".into(),
+            target_filename.clone(),
+            "--save-candidates".into(),
+            "-o".into(),
+            staging.to_string_lossy().to_string(),
+            "--max-candidates".into(),
+            max_candidates.unwrap_or(8).clamp(1, 20).to_string(),
+        ];
+        if let Some(orientation) = orientation.filter(|value| !value.trim().is_empty()) {
+            args.push("--orientation".into());
+            args.push(orientation);
+        }
+        if let Some(provider) = provider.filter(|value| !value.trim().is_empty()) {
+            args.push("--provider".into());
+            args.push(provider);
+        }
+        let (code, stdout, stderr) =
+            ppt_python::run_script(&script, &args, Duration::from_secs(180)).await?;
+        let stem = Path::new(&target_filename)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("search");
+        let candidates_dir = staging.join("candidates").join(stem);
+        let meta_path = candidates_dir.join("candidates.json");
+        if !meta_path.is_file() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(AppError::Custom(format!(
+                "网络搜图失败：{}",
+                ppt_python::failure_message(&stdout, &stderr, code)
+            )));
+        }
+        let value: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        let mut candidates = Vec::new();
+        if let Some(items) = value.get("candidates").and_then(Value::as_array) {
+            for item in items {
+                let filename = item
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if filename.is_empty() {
+                    continue;
+                }
+                let license_tier = item
+                    .get("license_tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual")
+                    .to_string();
+                if !matches!(
+                    license_tier.as_str(),
+                    "no-attribution" | "attribution-required"
+                ) {
+                    continue;
+                }
+                let preview_data_url = item
+                    .get("review")
+                    .and_then(Value::as_str)
+                    .and_then(|relative| read_preview_data_url(&candidates_dir, relative));
+                candidates.push(PptSearchCandidate {
+                    filename,
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    author: item
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    provider: item
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    source_page_url: item
+                        .get("source_page_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    license_name: item
+                        .get("license_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    license_url: item
+                        .get("license_url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    license_tier,
+                    attribution_text: item
+                        .get("attribution_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    width: item.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    height: item.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    preview_data_url,
+                });
+            }
+        }
+        candidates.truncate(20);
+        Ok(PptSearchResponse {
+            search_id,
+            target_filename,
+            candidates,
+        })
+    }
+
+    /// 下载选中的网络图片并导入配图清单。
+    pub async fn import_search_image(
+        db: &Database,
+        job_id: &str,
+        search_id: &str,
+        candidate_filename: &str,
+        page: Option<u32>,
+    ) -> Result<PptImageAsset, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        if !is_simple_id(search_id) || !is_bare_filename(candidate_filename) {
+            return Err(AppError::InvalidInput("搜图参数非法".into()));
+        }
+        let staging = job_dir
+            .join("input")
+            .join("search_staging")
+            .join(search_id);
+        let meta_path = {
+            let mut found = None;
+            if let Ok(entries) = fs::read_dir(staging.join("candidates")) {
+                for entry in entries.flatten() {
+                    let path = entry.path().join("candidates.json");
+                    if path.is_file() {
+                        found = Some(path);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| AppError::NotFound("搜图候选已失效，请重新搜索".into()))?
+        };
+        let value: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        let target_filename = value
+            .get("target_filename")
+            .and_then(Value::as_str)
+            .filter(|value| is_bare_filename(value))
+            .ok_or_else(|| AppError::NotFound("搜图候选缺少目标文件名".into()))?
+            .to_string();
+        let candidate = value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items.iter().find(|item| {
+                    item.get("filename").and_then(Value::as_str)
+                        == Some(candidate_filename)
+                })
+            })
+            .ok_or_else(|| AppError::NotFound("候选图片不存在".into()))?;
+        let license_tier = candidate
+            .get("license_tier")
+            .and_then(Value::as_str)
+            .unwrap_or("manual");
+        if !matches!(license_tier, "no-attribution" | "attribution-required") {
+            return Err(AppError::InvalidInput(
+                "该图片许可不明确，不能自动插入".into(),
+            ));
+        }
+        let extension = ExtensionService::get(db, &job.extension_id)?;
+        let scripts = ppt_python::scripts_dir(Path::new(&extension.path)).ok_or_else(|| {
+            AppError::InvalidInput("当前扩展包缺少网络搜图脚本，请升级扩展".into())
+        })?;
+        let script = scripts.join("image_search.py");
+        let args = vec![
+            "--promote".into(),
+            candidate_filename.to_string(),
+            "--filename".into(),
+            target_filename.clone(),
+            "-o".into(),
+            staging.to_string_lossy().to_string(),
+        ];
+        let (code, stdout, stderr) =
+            ppt_python::run_script(&script, &args, Duration::from_secs(180)).await?;
+        if code != 0 {
+            return Err(AppError::Custom(format!(
+                "下载候选图片失败：{}",
+                ppt_python::failure_message(&stdout, &stderr, code)
+            )));
+        }
+        let path = staging.join(&target_filename);
+        if !path.is_file() {
+            return Err(AppError::Custom("下载完成但未找到图片文件".into()));
+        }
+        let bytes = fs::read(&path)?;
+        let title = candidate
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("网络图片");
+        let asset = PptImagesService::import_bytes(
+            &job_dir,
+            &bytes,
+            &target_filename,
+            title,
+            "web",
+        )?;
+        PptImagesService::update_source_meta(
+            &job_dir,
+            &asset.id,
+            candidate
+                .get("source_page_url")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            candidate
+                .get("author")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            candidate
+                .get("license_name")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            candidate
+                .get("attribution_text")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        )?;
+        Self::bind_asset_to_page(&job, &job_dir, &asset, page)
+    }
+
+    /// 把刚导入的配图绑定到页并返回带缩略图的资产。
+    fn bind_asset_to_page(
+        job: &PptJob,
+        job_dir: &Path,
+        asset: &PptImageAsset,
+        page: Option<u32>,
+    ) -> Result<PptImageAsset, AppError> {
+        if let Some(page) = page {
+            let mut plan = ppt_plan::read_plan(job_dir, &job.title)?;
+            PptImagesService::assign(job_dir, &mut plan, &asset.id, Some(page))?;
+            ppt_plan::write_plan(job_dir, &plan)?;
+            update_job_json_plan(job_dir, &plan)?;
+        }
+        PptImagesService::prepare_project_images(job_dir)?;
+        PptImagesService::list(job_dir)?
+            .into_iter()
+            .find(|item| item.id == asset.id)
+            .ok_or_else(|| AppError::NotFound("配图导入后未找到".into()))
+    }
+
+    /// 更新配图图注。
+    pub fn set_image_caption(
+        db: &Database,
+        job_id: &str,
+        image_id: &str,
+        caption: &str,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (_job, job_dir) = Self::image_job(db, job_id)?;
+        PptImagesService::set_caption(&job_dir, image_id, caption)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 自动把未绑定配图分配到页面：优先让 AI 根据文件名/图注/页内容判断，
+    /// 失败或无结果时回退到启发式匹配。已有手动绑定不会被覆盖。
+    pub async fn auto_assign_images(
+        db: &Database,
+        job_id: &str,
+        use_ai: bool,
+    ) -> Result<Vec<PptImageAsset>, AppError> {
+        let (job, job_dir) = Self::image_job(db, job_id)?;
+        let mut plan = ppt_plan::read_plan(&job_dir, &job.title)?;
+        let mut assets = PptImagesService::read_manifest(&job_dir)?;
+        if !assets.iter().any(|asset| asset.page.is_none()) {
+            return PptImagesService::list(&job_dir);
+        }
+        let mut mappings = Vec::new();
+        if use_ai {
+            let spec = load_job_spec(&job_dir);
+            let model_id = job_model_id(&spec);
+            let prompt = image_assign_prompt(&plan, &assets);
+            if let Ok(text) = AiService::complete_once(db, &prompt, model_id).await {
+                mappings = parse_image_assignments(&text);
+                // 与 prompt 约束一致：封面最多 1 张，普通页最多 2 张。
+                let mut counts = std::collections::HashMap::new();
+                mappings.retain(|(_, page)| {
+                    let max = if *page == 1 { 1 } else { 2 };
+                    let count = counts.entry(*page).or_insert(0usize);
+                    if *count >= max {
+                        false
+                    } else {
+                        *count += 1;
+                        true
+                    }
+                });
+            }
+        }
+        if mappings.is_empty() {
+            mappings = PptImagesService::heuristic_assignments(&plan, &assets);
+        }
+        if mappings.is_empty() {
+            return PptImagesService::list(&job_dir);
+        }
+        let changed = PptImagesService::apply_assignments_map(&mut plan, &mut assets, &mappings);
+        PptImagesService::write_manifest(&job_dir, &assets)?;
+        ppt_plan::write_plan(&job_dir, &plan)?;
+        update_job_json_plan(&job_dir, &plan)?;
+        crate::services::ppt_images::invalidate_pages(&job_dir, &changed)?;
+        PptImagesService::prepare_project_images(&job_dir)?;
+        PptImagesService::list(&job_dir)
+    }
+
+    /// 上传前图片预览（缩略图 data URL）。
+    pub fn image_preview(path: &str) -> Result<PptImagePreview, AppError> {
+        PptImagesService::preview_for_path(path)
+    }
+
     /// 列出草稿页，标题来自 plan.json。
     pub fn list_draft_pages(
         db: &Database,
@@ -1356,7 +2230,9 @@ impl PptExtensionService {
         if metadata.len() > MAX_DRAFT_PAGE_BYTES {
             return Err(AppError::InvalidInput("草稿页文件过大".into()));
         }
-        Ok(fs::read_to_string(target)?)
+        let svg = fs::read_to_string(target)?;
+        // 前端以 data URL 渲染 SVG，相对路径图片无法加载；仅预览时内联降采样副本。
+        Ok(PptImagesService::inline_for_preview(&job_dir, &svg))
     }
 
     /// 读取作业大纲。
@@ -1432,6 +2308,7 @@ impl PptExtensionService {
         if understanding.is_file() {
             let _ = fs::remove_file(&understanding);
         }
+        let _ = fs::remove_file(understanding_meta_path(&job_dir));
         clear_all_draft_pages(&job_dir)?;
         job.stage = STAGE_OUTLINE_READY.into();
         job.status = "ready".into();
@@ -1463,7 +2340,8 @@ impl PptExtensionService {
         let job = db
             .get_ppt_job(job_id)?
             .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
-        let logs_dir = PathBuf::from(&job.workspace_path).join("logs");
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let logs_dir = job_dir.join("logs");
         let mut material: Vec<String> = Vec::new();
         let mut understanding: Vec<String> = Vec::new();
         let mut planning: Vec<String> = Vec::new();
@@ -1496,11 +2374,62 @@ impl PptExtensionService {
             }
             items
         };
+
+        // 按运行清单把引擎日志拆到各步骤，并按页归档单页重生成日志。
+        let index = read_run_index(&job_dir);
+        let runs_value = index
+            .get("runs")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut preview: Vec<String> = Vec::new();
+        let mut formal: Vec<String> = Vec::new();
+        let mut export: Vec<String> = Vec::new();
+        let mut page_regens: std::collections::BTreeMap<u32, Vec<String>> =
+            std::collections::BTreeMap::new();
+        if let Some(runs) = runs_value.as_array() {
+            for run in runs {
+                let kind = run.get("kind").and_then(Value::as_str).unwrap_or("");
+                if !matches!(kind, "preview" | "formal" | "export" | "page-regen") {
+                    continue;
+                }
+                let Some(rel) = run
+                    .get("logFile")
+                    .and_then(Value::as_str)
+                    .and_then(relative_log_path)
+                else {
+                    continue;
+                };
+                let text = fs::read_to_string(job_dir.join(rel)).unwrap_or_default();
+                let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                if lines.is_empty() {
+                    continue;
+                }
+                match kind {
+                    "preview" => preview.extend(lines),
+                    "formal" => formal.extend(lines),
+                    "export" => export.extend(lines),
+                    _ => {
+                        let page = run.get("page").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        page_regens.entry(page).or_default().extend(lines);
+                    }
+                }
+            }
+        }
+        let mut page_regen = serde_json::Map::new();
+        for (page, lines) in page_regens {
+            page_regen.insert(page.to_string(), json!(cap(lines)));
+        }
+
         Ok(json!({
             "material": cap(material),
             "understanding": cap(understanding),
             "planning": cap(planning),
             "engine": cap(engine),
+            "preview": cap(preview),
+            "formal": cap(formal),
+            "export": cap(export),
+            "pageRegen": Value::Object(page_regen),
+            "runs": runs_value,
         }))
     }
 
@@ -1587,6 +2516,7 @@ impl PptExtensionService {
         if understanding.is_file() {
             let _ = fs::remove_file(&understanding);
         }
+        let _ = fs::remove_file(understanding_meta_path(&job_dir));
         clear_all_draft_pages(&job_dir)?;
         job.stage = STAGE_OUTLINE_READY.into();
         job.status = "ready".into();
@@ -1662,16 +2592,18 @@ impl PptExtensionService {
             planning_id: None,
             timeout_secs: None,
             native_charts: None,
+            image_paths: Vec::new(),
+            image_assignments: Vec::new(),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let pause = Arc::new(AtomicBool::new(false));
-        let plan_log = PlanLog::for_job(&job_dir);
+        let plan_log = PlanLog::for_job(&job_dir, &job.id);
         plan_log.set_phase("understanding");
         plan_log.emit(
             app.as_ref(),
             if force { "正在重新理解素材..." } else { "正在理解素材..." },
         );
-        let text = build_understanding_with_ai(
+        let (text, mut meta) = build_understanding_with_ai(
             db,
             &input,
             &source,
@@ -1685,7 +2617,17 @@ impl PptExtensionService {
         if text.trim().is_empty() {
             return Err(AppError::InvalidInput("素材理解结果为空".into()));
         }
+        if let Ok(manifest) = fs::read_to_string(job_dir.join("input").join("source_manifest.json")) {
+            if let Ok(sources) = serde_json::from_str::<Vec<PptSourceMeta>>(&manifest) {
+                meta.sources_total = sources.len();
+                meta.sources_truncated = sources.iter().filter(|source| source.truncated).count();
+            }
+        }
         fs::write(&understanding_path, &text)?;
+        fs::write(
+            understanding_meta_path(&job_dir),
+            serde_json::to_vec_pretty(&meta)?,
+        )?;
         plan_log.emit(app.as_ref(), "素材理解已更新");
         Ok(text)
     }
@@ -1749,6 +2691,8 @@ impl PptExtensionService {
             planning_id: None,
             timeout_secs: None,
             native_charts: None,
+            image_paths: Vec::new(),
+            image_assignments: Vec::new(),
         };
         let (new_items, manual_block) = Self::collect_source_items(db, &input)?;
         write_source_items(&job_dir, &new_items, manual_block.as_deref())?;
@@ -1764,6 +2708,7 @@ impl PptExtensionService {
         if understanding.is_file() {
             let _ = fs::remove_file(&understanding);
         }
+        let _ = fs::remove_file(understanding_meta_path(&job_dir));
         clear_all_draft_pages(&job_dir)?;
         job.stage = STAGE_OUTLINE_READY.into();
         job.status = "ready".into();
@@ -1813,7 +2758,12 @@ impl PptExtensionService {
                 slides: Vec::new(),
             }
         };
-        let normalized = ppt_plan::normalize_plan(plan, &job.title, &source, None);
+        let mut normalized = ppt_plan::normalize_plan(plan, &job.title, &source, None);
+        let mut assets = PptImagesService::read_manifest(&job_dir).unwrap_or_default();
+        PptImagesService::sanitize_plan_images(&mut normalized, &assets);
+        if PptImagesService::sync_plan_bindings(&normalized, &mut assets) {
+            PptImagesService::write_manifest(&job_dir, &assets)?;
+        }
         // 逐页 diff：只清理内容变化/被删除页面的草稿，保留未变页。
         // 「加页后又删回」的最终 plan 与旧 plan 指纹一致，因此草稿仍然有效。
         // 注意：page_selection.json 只按页清理条目，不能整份删除——导出前需要靠它
@@ -1906,7 +2856,7 @@ impl PptExtensionService {
         }
 
         let job_dir = PathBuf::from(&job.workspace_path);
-        let plan_log = PlanLog::for_job(&job_dir);
+        let plan_log = PlanLog::for_job(&job_dir, &job.id);
         let started = Instant::now();
 
         job.status = "running".into();
@@ -2030,6 +2980,8 @@ impl PptExtensionService {
             planning_id: None,
             timeout_secs: None,
             native_charts: None,
+            image_paths: Vec::new(),
+            image_assignments: Vec::new(),
         };
 
         let understanding_path = job_dir.join("input").join("understanding.md");
@@ -2052,8 +3004,21 @@ impl PptExtensionService {
             )
             .await
             {
-                Ok(value) => {
+                Ok((value, mut meta)) => {
+                    if let Ok(manifest) =
+                        fs::read_to_string(job_dir.join("input").join("source_manifest.json"))
+                    {
+                        if let Ok(sources) = serde_json::from_str::<Vec<PptSourceMeta>>(&manifest) {
+                            meta.sources_total = sources.len();
+                            meta.sources_truncated =
+                                sources.iter().filter(|source| source.truncated).count();
+                        }
+                    }
                     let _ = fs::write(&understanding_path, &value);
+                    let _ = fs::write(
+                        understanding_meta_path(job_dir),
+                        serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+                    );
                     value
                 }
                 Err(error) => {
@@ -2084,6 +3049,13 @@ impl PptExtensionService {
         )
         .await?;
 
+        // 重新规划不破坏用户已绑定的配图页。
+        let mut assets = PptImagesService::read_manifest(job_dir).unwrap_or_default();
+        let mut plan = plan;
+        PptImagesService::apply_assignments(&mut plan, &assets);
+        if PptImagesService::sync_plan_bindings(&plan, &mut assets) {
+            PptImagesService::write_manifest(job_dir, &assets)?;
+        }
         ppt_plan::write_plan(job_dir, &plan)?;
         update_job_json_plan(job_dir, &plan)?;
         update_job_json_plan_options(job_dir, slide_count, model_id)?;
@@ -2291,6 +3263,15 @@ impl PptExtensionService {
         if old_understanding.is_file() {
             fs::copy(&old_understanding, input_dir.join("understanding.md"))?;
         }
+        let old_images = PptImagesService::input_images_dir(&old_dir);
+        if old_images.is_dir() {
+            copy_dir_all(&old_images, &PptImagesService::input_images_dir(&workspace))?;
+        }
+        let old_images_manifest = old_dir.join("input").join("images_manifest.json");
+        if old_images_manifest.is_file() {
+            fs::copy(&old_images_manifest, input_dir.join("images_manifest.json"))?;
+        }
+        PptImagesService::prepare_project_images(&workspace)?;
         ppt_plan::write_plan(&workspace, &plan)?;
 
         if !spec.is_object() {
@@ -2537,10 +3518,109 @@ const UNDERSTANDING_CHUNK_TIMEOUT_SECS: u64 = 120;
 /// 理解阶段总时长上限：超过后使用已完成的部分继续规划。
 const UNDERSTANDING_TOTAL_TIMEOUT_SECS: u64 = 300;
 /// 规划阶段只取素材理解（已是素材的提炼），避免再塞一份原始素材。
+/// 这是旧作业的兜底下限；新作业在理解阶段按模型上下文确定预算。
 const PLANNING_CONTEXT_CHARS: usize = 30_000;
 /// 理解结果过短时补一小段原始素材，避免信息不足。
 const PLANNING_SOURCE_FALLBACK_CHARS: usize = 15_000;
 const PLAN_CONTENT_REPAIR_ATTEMPTS: usize = 1;
+
+/// 中文场景下 1 token ≈ 1.5 字符（与 `services::ai` 的估算保持一致）。
+const CHARS_PER_TOKEN_CJK: f64 = 1.5;
+/// 预留给系统提示、指令与页面结构的 token。
+const UNDERSTANDING_PROMPT_OVERHEAD_TOKENS: i64 = 2_000;
+/// 理解正文占可用上下文的份额，剩余留给输出与其它消息。
+const UNDERSTANDING_CONTEXT_SHARE: f64 = 0.6;
+const UNDERSTANDING_MIN_BUDGET_CHARS: usize = 12_000;
+const UNDERSTANDING_MAX_BUDGET_CHARS: usize = 120_000;
+
+/// 素材理解阶段的容量与降级记录，落盘到 `input/understanding_meta.json`。
+///
+/// 设计目标：理解产物在规划/草稿阶段**全量可用**，不再被 30k/8k 硬截断；
+/// 一旦因为素材过长、分块上限或 AI 失败发生内容损失，把原因记录在这里，
+/// 前端通过 `ppt_extension_job_warnings` 明确提示使用者。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UnderstandingMeta {
+    /// 理解产物实际字符数。
+    chars: usize,
+    /// 按模型上下文推导出的字符预算。
+    budget_chars: usize,
+    /// 素材条数与其中被截断的条数。
+    sources_total: usize,
+    sources_truncated: usize,
+    /// 原始素材字符数、实际参与理解分块的字符数。
+    source_chars: usize,
+    covered_chars: usize,
+    /// 分块总数 / 成功产出 / 被跳过。
+    chunks_total: usize,
+    chunks_used: usize,
+    chunks_skipped: usize,
+    /// 是否发生任何内容损失。
+    truncated: bool,
+    /// 面向用户的提示（去重前由写入方追加）。
+    warnings: Vec<String>,
+}
+
+fn understanding_meta_path(job_dir: &Path) -> PathBuf {
+    job_dir.join("input").join("understanding_meta.json")
+}
+
+fn read_understanding_meta(job_dir: &Path) -> Option<UnderstandingMeta> {
+    let text = fs::read_to_string(understanding_meta_path(job_dir)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 依据规划所用模型的上下文窗口确定理解字符预算。
+///
+/// 预算 = (max_context - max_output - 提示开销) × 1.5 字符/token × 60%，
+/// 并夹在 [12k, 120k]：小模型不至于把理解压得过薄，大模型也不会无限膨胀。
+fn understanding_budget_chars(db: &Database, model_id: Option<i64>) -> usize {
+    let model = match model_id {
+        Some(id) => db.get_ai_model(id).ok(),
+        None => db.get_default_ai_model().ok(),
+    };
+    let Some(model) = model else {
+        return PLANNING_CONTEXT_CHARS;
+    };
+    let max_context = model.max_context.max(4_000);
+    let output_reserve = model
+        .max_output_tokens
+        .unwrap_or(4_096)
+        .clamp(512, (max_context / 2).max(512));
+    let usable_tokens =
+        (max_context - output_reserve - UNDERSTANDING_PROMPT_OVERHEAD_TOKENS).max(2_000);
+    let chars = (usable_tokens as f64 * CHARS_PER_TOKEN_CJK * UNDERSTANDING_CONTEXT_SHARE) as usize;
+    chars.clamp(UNDERSTANDING_MIN_BUDGET_CHARS, UNDERSTANDING_MAX_BUDGET_CHARS)
+}
+
+/// 下游（规划/草稿）可用的理解字符上限：预算、落盘记录与实际长度取大者。
+///
+/// 取大者是为了**不截断**已经生成的理解；旧作业没有 meta 时保底 30k，
+/// 与原行为一致。
+fn understanding_context_limit(db: &Database, model_id: Option<i64>, job_dir: &Path) -> usize {
+    let budget = understanding_budget_chars(db, model_id);
+    match read_understanding_meta(job_dir) {
+        // 新作业：理解已按预算定容，按实际长度全量放行，不再二次截断。
+        Some(meta) => budget.max(meta.chars),
+        // 旧作业没有 meta：保底 30k，与原行为一致。
+        None => budget.max(PLANNING_CONTEXT_CHARS),
+    }
+}
+
+/// 仅在超过上下文上限时截断理解文本；新作业理论上不会触发。
+fn limit_understanding(
+    db: &Database,
+    model_id: Option<i64>,
+    job_dir: &Path,
+    text: &str,
+) -> String {
+    let limit = understanding_context_limit(db, model_id, job_dir);
+    if text.chars().count() <= limit {
+        text.to_string()
+    } else {
+        text.chars().take(limit).collect()
+    }
+}
 
 const PLAN_PLACEHOLDER_PHRASES: &[&str] = &[
     "提炼用户材料中的关键信息",
@@ -2687,7 +3767,13 @@ fn join_with_limit(items: &[String], limit: usize) -> String {
     out
 }
 
-fn understanding_chunk_prompt(title: &str, chunk: &str, index: usize, total: usize) -> String {
+fn understanding_chunk_prompt(
+    title: &str,
+    chunk: &str,
+    index: usize,
+    total: usize,
+    output_limit: usize,
+) -> String {
     format!(
         "你是 PPT 素材分析助手。主题：{title}。\n\
          下面是一份完整素材的第 {index}/{total} 块。只提炼本块中可直接用于 PPT 的信息，输出简洁中文 Markdown：\n\
@@ -2696,7 +3782,8 @@ fn understanding_chunk_prompt(title: &str, chunk: &str, index: usize, total: usi
          3. 概念、方法、流程、关系\n\
          4. 适合的页面组织方式（时间线/分类/对比/因果/流程）\n\
          5. 不确定或缺失的信息\n\
-         不要编造，不要大段复述原文。\n\n素材分块：\n{chunk}"
+         不要编造，不要大段复述原文。\n\
+         输出总长度控制在约 {output_limit} 字以内，删除重复与套话，保留事实与数字。\n\n素材分块：\n{chunk}"
     )
 }
 
@@ -2704,6 +3791,7 @@ fn merge_understanding_prompt(
     title: &str,
     audience: &str,
     drafts: &str,
+    output_limit: usize,
 ) -> String {
     format!(
         "你是 PPT 策划助手。把下列分块理解合并成一份可直接用于制作 PPT 的完整理解，输出中文 Markdown：\n\
@@ -2716,6 +3804,7 @@ fn merge_understanding_prompt(
          7. 关键证据清单\n\
          8. 仍需补充的信息\n\
          要求去重、合并冲突、不要编造、不要大段复述原文。\n\
+         输出总长度控制在约 {output_limit} 字以内，确保后续规划与逐页生成能完整读取。\n\
          主题：{title}\n受众：{audience}\n\n分块理解：\n{drafts}"
     )
 }
@@ -2729,16 +3818,47 @@ async fn build_understanding_with_ai(
     cancel: &Arc<AtomicBool>,
     pause: &Arc<AtomicBool>,
     plan_log: &PlanLog,
-) -> Result<String, AppError> {
-    let chunks = split_source_chunks(source, UNDERSTANDING_CHUNK_CHARS, UNDERSTANDING_MAX_CHUNKS);
-    if chunks.is_empty() {
-        return Ok(String::new());
-    }
-
+) -> Result<(String, UnderstandingMeta), AppError> {
     // 理解是"提炼"任务，不需要推理模型的思考开销。
     let model_id = fast_model_id(db, input.model_id);
+    // 预算按规划/草稿所用模型的上下文窗口确定，而不是快模型，避免下游再截断。
+    let budget_chars = understanding_budget_chars(db, input.model_id);
+    let source_chars = source.chars().count();
+    // 分块大小按素材长度动态放大，保证 ≤ MAX_CHUNKS 块覆盖全部素材（素材上限 200k）。
+    let chunk_chars = if source_chars == 0 {
+        UNDERSTANDING_CHUNK_CHARS
+    } else {
+        source_chars
+            .div_ceil(UNDERSTANDING_MAX_CHUNKS.saturating_sub(1))
+            .max(UNDERSTANDING_CHUNK_CHARS)
+    };
+    let chunks = split_source_chunks(source, chunk_chars, UNDERSTANDING_MAX_CHUNKS);
+    let chunks_total = chunks.len();
+    let covered_chars: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
+    let mut meta = UnderstandingMeta {
+        budget_chars,
+        source_chars,
+        covered_chars,
+        chunks_total,
+        ..Default::default()
+    };
+    if chunks_total > 0 && covered_chars < source_chars {
+        meta.truncated = true;
+        meta.warnings.push(format!(
+            "素材共 {source_chars} 字符，超过理解分块上限（{} 块 × {} 字符），约 {} 字符未参与理解；建议精简或拆分素材",
+            UNDERSTANDING_MAX_CHUNKS,
+            chunk_chars,
+            source_chars - covered_chars
+        ));
+    }
+    if chunks.is_empty() {
+        return Ok((String::new(), meta));
+    }
+
     let total = chunks.len();
     let concurrency = UNDERSTANDING_CONCURRENCY.clamp(1, total);
+    // 每块输出预算：总预算均摊到各块，避免合并输入再次被截断。
+    let per_chunk_limit = (budget_chars / total.max(1)).clamp(400, 1_500);
     let chunk_timeout = Duration::from_secs(UNDERSTANDING_CHUNK_TIMEOUT_SECS);
     let total_timeout = Duration::from_secs(UNDERSTANDING_TOTAL_TIMEOUT_SECS);
     let started = Instant::now();
@@ -2762,7 +3882,13 @@ async fn build_understanding_with_ai(
             .into_iter()
             .enumerate()
             .map(move |(index, chunk)| {
-                let prompt = understanding_chunk_prompt(&input.title, &chunk, index + 1, total);
+                let prompt = understanding_chunk_prompt(
+                    &input.title,
+                    &chunk,
+                    index + 1,
+                    total,
+                    per_chunk_limit,
+                );
                 let cancel = cancel.clone();
                 let pause = pause.clone();
                 let completed = completed.clone();
@@ -2829,26 +3955,57 @@ async fn build_understanding_with_ai(
     // 并发完成顺序不可控，按原始块序号恢复顺序，保证理解结果与素材顺序一致。
     finished.sort_by_key(|(index, _)| *index);
     let mut drafts: Vec<String> = finished.into_iter().map(|(_, text)| text).collect();
+    meta.chunks_used = drafts.len();
+    meta.chunks_skipped = chunks_total.saturating_sub(drafts.len());
+    if meta.chunks_skipped > 0 {
+        meta.truncated = true;
+        meta.warnings.push(format!(
+            "{}/{} 个素材分块未产出（超时、失败或为空），理解可能不完整",
+            meta.chunks_skipped, chunks_total
+        ));
+    }
 
     if drafts.is_empty() {
         plan_log.emit(app, "素材理解不可用，规划阶段回退到素材节选");
-        return Ok(source.chars().take(PLANNING_CONTEXT_CHARS).collect());
+        let fallback: String = source.chars().take(budget_chars).collect();
+        meta.chars = fallback.chars().count();
+        meta.truncated = true;
+        meta.warnings
+            .push("素材理解未产出结果，已回退为素材节选，内容可能不完整".into());
+        return Ok((fallback, meta));
     }
     if drafts.len() == 1 {
-        return Ok(drafts.remove(0));
+        let text = drafts.remove(0);
+        meta.chars = text.chars().count();
+        if meta.chars > budget_chars {
+            meta.truncated = true;
+            meta.warnings.push(format!(
+                "素材理解 {} 字符超过预算 {} 字符，下游按完整理解发送；建议精简素材或提高模型 max_context",
+                meta.chars, budget_chars
+            ));
+        }
+        return Ok((text, meta));
     }
 
     if wait_for_plan_resume(pause, cancel).await {
         return Err(AppError::Custom("已取消大纲生成".into()));
     }
     plan_log.emit(app, "AI 正在合并分块理解...");
-    let combined = join_with_limit(&drafts, PLANNING_CONTEXT_CHARS);
-    let prompt = merge_understanding_prompt(&input.title, &input.audience, &combined);
+    let drafts_chars: usize = drafts.iter().map(|text| text.chars().count()).sum();
+    let combined = join_with_limit(&drafts, budget_chars);
+    if drafts_chars > budget_chars {
+        meta.truncated = true;
+        meta.warnings.push(format!(
+            "分块理解合计 {drafts_chars} 字符，超过预算 {budget_chars} 字符，合并输入已截断；建议精简素材或提高模型 max_context"
+        ));
+    }
+    let prompt =
+        merge_understanding_prompt(&input.title, &input.audience, &combined, budget_chars);
     let future = AiService::complete_once(db, &prompt, model_id);
-    match await_cancellable(future, cancel, chunk_timeout.max(Duration::from_secs(90))).await {
-        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
-        Ok(_) => Ok(combined),
-        Err(PlanRunError::Cancelled) => Err(AppError::Custom("已取消大纲生成".into())),
+    let text = match await_cancellable(future, cancel, chunk_timeout.max(Duration::from_secs(90))).await {
+        Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
+        Ok(_) => combined,
+        Err(PlanRunError::Cancelled) => return Err(AppError::Custom("已取消大纲生成".into())),
         Err(error) => {
             let reason = match error {
                 PlanRunError::Timeout => "合并理解超时".to_string(),
@@ -2856,9 +4013,18 @@ async fn build_understanding_with_ai(
                 PlanRunError::Cancelled => "已取消".to_string(),
             };
             plan_log.emit(app, &format!("{}，使用分块理解原文继续", reason));
-            Ok(combined)
+            combined
         }
+    };
+    meta.chars = text.chars().count();
+    if meta.chars > budget_chars {
+        meta.truncated = true;
+        meta.warnings.push(format!(
+            "素材理解 {} 字符超过预算 {} 字符，下游按完整理解发送；建议精简素材或提高模型 max_context",
+            meta.chars, budget_chars
+        ));
     }
+    Ok((text, meta))
 }
 
 fn slide_full_text(slide: &PptSlide) -> String {
@@ -2975,6 +4141,7 @@ fn plan_repair_prompt(
          - 每页 evidence 来自素材或理解结果。\n\
          - 相邻页 pageTheme 不得重复。\n\
          - 删除所有占位文字和内部术语。\n\
+         - 原样保留每页 images 字段，不要新增或删除图片引用。\n\
          - relation 取 timeline/category/compare/cause/process/none。\n\
          - chartType 取 cards/timeline/process/matrix/compare/highlight/summary。\n\
          - density 取 anchor/dense/breathing/balanced。\n\n\
@@ -2985,10 +4152,7 @@ fn plan_repair_prompt(
         issues = issues.join("；"),
         title = input.title,
         audience = input.audience,
-        understanding = understanding
-            .chars()
-            .take(PLANNING_CONTEXT_CHARS)
-            .collect::<String>(),
+        understanding = understanding,
     )
 }
 
@@ -3090,6 +4254,9 @@ async fn build_plan_with_ai(
             ),
         }
     }
+    // 新作业的理解已在理解阶段按模型上下文定容；这里只兜底旧作业的超长文本。
+    let understanding_owned = limit_understanding(db, input.model_id, job_dir, understanding);
+    let understanding = understanding_owned.as_str();
     let page_instruction = match input.slide_count {
         Some(count) => format!(
             "请根据素材生成约 {} 页左右的演示大纲。",
@@ -3112,10 +4279,7 @@ async fn build_plan_with_ai(
         &planning_message,
     );
     // 规划只发素材理解（它已经是素材的提炼）；理解过短时才补一小段原始素材。
-    let understanding_excerpt: String = understanding
-        .chars()
-        .take(PLANNING_CONTEXT_CHARS)
-        .collect();
+    let understanding_excerpt: String = understanding.to_string();
     let source_excerpt: String = if understanding_excerpt.trim().chars().count() < 4_000 {
         source
             .chars()
@@ -3129,6 +4293,7 @@ async fn build_plan_with_ai(
     } else {
         format!("\n\n素材节选：\n{source_excerpt}")
     };
+    let images_block = plan_images_block(job_dir);
     let prompt = format!(
         "你是 PPT 内容规划助手。{page_instruction}\n\
          标题：{title}\n听众：{audience}\n额外要求：{extra}\n\
@@ -3141,10 +4306,11 @@ async fn build_plan_with_ai(
          relation 取 timeline/category/compare/cause/process/none；chartType 取 cards/timeline/process/matrix/compare/highlight/summary；density 取 anchor/dense/breathing/balanced。\n\
          bullets 作为展示摘要，使用“短标题：具体说明”的格式，不要与 contentBlocks 逐字重复。\n\
          不要输出占位文字、内部术语或未核实的结论。\n\
+         {images_block}\n\
          如果某页适合用图表表达数据，增加 chart 字段：\n\
          {{\"type\":\"line|column|bar|pie|donut|area|gantt|radar|scatter\",\"categories\":[\"...\"],\"series\":[{{\"name\":\"...\",\"values\":[数字]}}]}}\n\
          只输出 JSON，不要 markdown 代码块。JSON 结构：\n\
-         {{\"title\":\"...\",\"slides\":[{{\"page\":1,\"title\":\"...\",\"pageTheme\":\"...\",\"mainClaim\":\"...\",\"contentScope\":\"...\",\"coreMessage\":\"...\",\"contentBlocks\":[{{\"label\":\"...\",\"text\":\"...\",\"detail\":\"...\"}}],\"evidence\":[\"...\"],\"relation\":\"none\",\"chartType\":\"cards\",\"density\":\"balanced\",\"visualIntent\":\"...\",\"bullets\":[\"...\"],\"speakerNote\":\"...\",\"chart\":null}}]}}\n\n\
+         {{\"title\":\"...\",\"slides\":[{{\"page\":1,\"title\":\"...\",\"pageTheme\":\"...\",\"mainClaim\":\"...\",\"contentScope\":\"...\",\"coreMessage\":\"...\",\"contentBlocks\":[{{\"label\":\"...\",\"text\":\"...\",\"detail\":\"...\"}}],\"evidence\":[\"...\"],\"relation\":\"none\",\"chartType\":\"cards\",\"density\":\"balanced\",\"visualIntent\":\"...\",\"bullets\":[\"...\"],\"speakerNote\":\"...\",\"images\":[],\"chart\":null}}]}}\n\n\
          素材理解：\n{understanding}{source_block}",
         page_instruction = page_instruction,
         title = input.title,
@@ -3155,6 +4321,7 @@ async fn build_plan_with_ai(
         } else {
             understanding_excerpt.as_str()
         },
+        images_block = images_block,
         source_block = source_block,
     );
 
@@ -3383,10 +4550,9 @@ async fn build_plan_two_stage(
     plan_log: &PlanLog,
 ) -> Result<PptPlan, AppError> {
     let page_count = input.slide_count.unwrap_or(0).clamp(3, 40);
-    let understanding_excerpt: String = understanding
-        .chars()
-        .take(PLANNING_CONTEXT_CHARS)
-        .collect();
+    let understanding_owned = limit_understanding(db, input.model_id, job_dir, understanding);
+    let understanding = understanding_owned.as_str();
+    let understanding_excerpt: String = understanding.to_string();
     let titles_prompt = format!(
         "你是 PPT 内容规划助手。请先只规划页面标题清单，不展开正文。\n\
          标题：{title}\n听众：{audience}\n额外要求：{extra}\n\
@@ -3511,6 +4677,7 @@ async fn build_plan_two_stage(
     } else {
         format!("\n\n素材节选：\n{source_excerpt}")
     };
+    let images_block = plan_images_block(job_dir);
 
     let prompt_for = |index: usize| {
         let (title, theme) = title_list[index].clone();
@@ -3519,15 +4686,15 @@ async fn build_plan_two_stage(
              总标题：{deck_title}\n听众：{audience}\n额外要求：{extra}\n\
              完整页面清单：\n{title_lines}\n\n\
              本页标题：{title}\n本页主题：{theme}\n\
-             {page_role}\n\
-             必须输出：pageTheme、mainClaim、contentScope、contentBlocks、evidence、relation、chartType、density、visualIntent、speakerNote、bullets。\n\
+             {page_role}\n{images_block}\n\
+             必须输出：pageTheme、mainClaim、contentScope、contentBlocks、evidence、relation、chartType、density、visualIntent、speakerNote、bullets、images。\n\
              contentBlocks 3–6 个，每个含 label（不超过 12 字）、text（20–60 字）、detail（可选）。\n\
              evidence 必须来自素材或素材理解，不得编造数字、年份、排名、奖项。\n\
              evidence 中的关键短句或数字应直接出现在页面可见文字中（bullets/contentBlocks），便于覆盖校验。\n\
              relation 取 timeline/category/compare/cause/process/none；chartType 取 cards/timeline/process/matrix/compare/highlight/summary；density 取 anchor/dense/breathing/balanced。\n\
              如果适合图表，增加 chart：{{\"type\":\"line|column|bar|pie|donut|area|gantt|radar|scatter\",\"categories\":[\"...\"],\"series\":[{{\"name\":\"...\",\"values\":[数字]}}]}}，否则 chart 为 null。\n\
              只输出一个 JSON 对象，不要 markdown 代码块：\n\
-             {{\"page\":{page},\"title\":\"...\",\"pageTheme\":\"...\",\"mainClaim\":\"...\",\"contentScope\":\"...\",\"coreMessage\":\"...\",\"contentBlocks\":[{{\"label\":\"...\",\"text\":\"...\",\"detail\":\"...\"}}],\"evidence\":[\"...\"],\"relation\":\"none\",\"chartType\":\"cards\",\"density\":\"balanced\",\"visualIntent\":\"...\",\"bullets\":[\"...\"],\"speakerNote\":\"...\",\"chart\":null}}\n\n\
+             {{\"page\":{page},\"title\":\"...\",\"pageTheme\":\"...\",\"mainClaim\":\"...\",\"contentScope\":\"...\",\"coreMessage\":\"...\",\"contentBlocks\":[{{\"label\":\"...\",\"text\":\"...\",\"detail\":\"...\"}}],\"evidence\":[\"...\"],\"relation\":\"none\",\"chartType\":\"cards\",\"density\":\"balanced\",\"visualIntent\":\"...\",\"bullets\":[\"...\"],\"speakerNote\":\"...\",\"images\":[],\"chart\":null}}\n\n\
              素材理解：\n{understanding}{source_block}",
             page = index + 1,
             deck_title = input.title,
@@ -3548,6 +4715,7 @@ async fn build_plan_two_stage(
             } else {
                 understanding_excerpt.as_str()
             },
+            images_block = images_block,
             source_block = source_block,
         )
     };
@@ -4129,7 +5297,10 @@ fn write_source_items(
     Ok(())
 }
 
-/// 读取作业素材原文：优先逐条源文件，兼容旧作业的 source.md。
+/// 读取作业素材原文：逐条源文件 + 补充材料。
+///
+/// 新作业不生成 `source.md`；旧作业会在读取前由 [`migrate_legacy_sources`]
+/// 一次性迁移到 `input/sources/`。
 fn read_sources_text(job_dir: &Path) -> Result<String, AppError> {
     let input = job_dir.join("input");
     let dir = source_dir(job_dir);
@@ -4156,14 +5327,13 @@ fn read_sources_text(job_dir: &Path) -> Result<String, AppError> {
             return Ok(parts.join(SOURCE_SEPARATOR));
         }
     }
-    let legacy = input.join("source.md");
-    if legacy.is_file() {
-        return Ok(fs::read_to_string(legacy)?);
-    }
     Ok(String::new())
 }
 
-/// 旧作业迁移：把 source.md 拆成 input/sources/*.md（幂等）。
+/// 历史作业兼容：把旧版单文件 `input/source.md` 拆成 `input/sources/*.md`。
+///
+/// 幂等，仅用于访问旧作业时的一次性迁移；新作业直接写逐条源文件，
+/// 不再生成 `source.md`。
 fn migrate_legacy_sources(job_dir: &Path) -> Result<(), AppError> {
     let dir = source_dir(job_dir);
     if dir.is_dir() {
@@ -4483,7 +5653,6 @@ fn copy_to_export(source: &Path, export_dir: &str, title: &str) -> Result<String
 
 const AI_PAGE_MIN_SCORE: i32 = 55;
 const AI_PAGE_TIMEOUT_SECS: u64 = 180;
-const AI_PROMPT_UNDERSTANDING_CHARS: usize = 8_000;
 /// 单页模板参考最多注入的字符数，避免 prompt 过长。
 const AI_TEMPLATE_PAGE_CHARS: usize = 8_000;
 /// design_spec 中设计元素与页面清单最多注入的字符数。
@@ -5297,10 +6466,6 @@ fn page_generation_prompt(
             extra_instruction
         )
     };
-    let understanding: String = understanding
-        .chars()
-        .take(AI_PROMPT_UNDERSTANDING_CHARS)
-        .collect();
     let template_page = if template_page.trim().is_empty() {
         "无匹配模板页，请严格遵循 spec_lock 的通用规范。"
     } else {
@@ -5310,6 +6475,31 @@ fn page_generation_prompt(
         "无"
     } else {
         template_roster
+    };
+    let images_block = {
+        let names: Vec<&str> = slide
+            .images
+            .iter()
+            .filter_map(|raw| {
+                let name = Path::new(raw).file_name()?.to_str()?;
+                (name == raw && !raw.contains("..")).then_some(name)
+            })
+            .collect();
+        if names.is_empty() {
+            "无可用配图；本页不要绘制 <image> 元素。".to_string()
+        } else {
+            let list = names
+                .iter()
+                .map(|name| format!("- ../images/{name}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "{list}\n以上图片由用户提供，必须至少使用一张；\
+                 引用写法固定为 <image href=\"../images/<文件名>\" x y width height \
+preserveAspectRatio=\"xMidYMid slice\"/>，并保证主体可辨识。\
+                 需要文字压图时先加半透明蒙层。不得引用清单外的图片。"
+            )
+        }
     };
     format!(
         "你是 ppt-master Executor。请为当前页手写一份完整 SVG，而不是生成占位框或简单文本框。\n\
@@ -5324,12 +6514,14 @@ fn page_generation_prompt(
          7. 重复图形必须展开为真实元素，不能使用 <use>。\n\
          8. 本次采用方向：{}。\n\
          9. 必须优先复用【模板版式参考】中的栅格、装饰、字号层级与信息节奏；\
-            模板中的示例文案与槽位只用于理解结构，最终内容必须来自当前页。\n\n\
+            模板中的示例文案与槽位只用于理解结构，最终内容必须来自当前页。\n\
+         10. 图片只能引用【本页配图】列出的 ../images/ 文件，禁止 http(s)、data: 与其他路径。\n\n\
          【spec_lock】\n{}\n\n\
          【模板版式参考】\n{}\n\n\
          【模板页面清单】\n{}\n\n\
          【全局信息】\n标题：{}\n总页数：{}\n上一页：{}\n下一页：{}\n\n\
          【素材理解】\n{}\n\n\
+         【本页配图】\n{}\n\n\
          【当前页】\n{}\n\n\
          {}\
          请输出完整 SVG：",
@@ -5342,10 +6534,289 @@ fn page_generation_prompt(
         plan.slides.len(),
         if previous_title.is_empty() { "无" } else { previous_title },
         if next_title.is_empty() { "无" } else { next_title },
-        if understanding.trim().is_empty() { "无" } else { understanding.as_str() },
+        if understanding.trim().is_empty() { "无" } else { understanding },
+        images_block,
         slide_json,
         instruction_block,
     )
+}
+
+/// 规划阶段可用的配图清单（只给文件名、原名、图注，不传图片本体）。
+fn plan_images_block(job_dir: &Path) -> String {
+    let assets = PptImagesService::read_manifest(job_dir).unwrap_or_default();
+    if assets.is_empty() {
+        return String::new();
+    }
+    let list = assets
+        .iter()
+        .map(|asset| {
+            format!(
+                "- 文件名={} | 原名={} | 图注={} | 标签={}",
+                asset.filename,
+                if asset.original_name.trim().is_empty() {
+                    asset.filename.as_str()
+                } else {
+                    asset.original_name.as_str()
+                },
+                if asset.caption.trim().is_empty() {
+                    "无"
+                } else {
+                    asset.caption.as_str()
+                },
+                if asset.tags.is_empty() {
+                    "无".to_string()
+                } else {
+                    asset.tags.join("/")
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n\n【可用配图】\n{list}\n\
+         使用规则：如果某页适合配图，在该页 images 数组写入上面列出的文件名；\
+         只能引用清单内文件，每页最多 2 张，封面最多 1 张；没有合适图片就留空数组。"
+    )
+}
+
+/// 视觉读图 prompt：单张图片 + 页面清单 → 图注/标签/建议页 JSON。
+fn image_analyze_prompt(plan: &PptPlan, asset: &PptImageAsset) -> String {
+    let slides = plan
+        .slides
+        .iter()
+        .take(40)
+        .map(|slide| format!("P{} 标题={}", slide.page, slide.title))
+        .collect::<Vec<_>>()
+        .join("；");
+    format!(
+        "你是 PPT 配图分析助手。请根据图片内容生成配图信息，只输出 JSON，不要解释。\n\
+         图片原名：{}\n用户图注：{}\n页面清单：{}\n\n\
+         要求：\n\
+         1. caption 是不超过 40 字的中文描述，说明主体和场景；\n\
+         2. tags 是 3–6 个中文标签（主体、场景、类型等）；\n\
+         3. suggestedPage 从页面清单中选择最合适的一页，没有合适页填 null。\n\n\
+         只输出：{{\"caption\":\"...\",\"tags\":[\"...\"],\"suggestedPage\":2}}",
+        if asset.original_name.trim().is_empty() {
+            asset.filename.as_str()
+        } else {
+            asset.original_name.as_str()
+        },
+        if asset.caption.trim().is_empty() {
+            "无"
+        } else {
+            asset.caption.as_str()
+        },
+        if slides.is_empty() { "无" } else { slides.as_str() },
+    )
+}
+
+fn parse_image_analysis(text: &str) -> Option<(String, Vec<String>, Option<u32>)> {
+    let json = extract_json(text)?;
+    let value: Value = serde_json::from_str(&json).ok()?;
+    let caption = value
+        .get("caption")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let tags = value
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|tag| tag.trim().chars().take(20).collect::<String>())
+                .filter(|tag| !tag.is_empty())
+                .take(8)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let page = value
+        .get("suggestedPage")
+        .and_then(Value::as_u64)
+        .filter(|page| *page >= 1 && *page <= 40)
+        .map(|page| page as u32);
+    if caption.is_empty() && tags.is_empty() {
+        return None;
+    }
+    Some((caption, tags, page))
+}
+
+fn is_simple_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+fn is_bare_filename(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains("..")
+        && !value.contains('/')
+        && !value.contains('\\')
+        && Path::new(value)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name == value)
+            .unwrap_or(false)
+}
+
+fn find_generated_image(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_stem = path.file_stem().and_then(|value| value.to_str());
+        let ext = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
+        if file_stem == Some(stem) && matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_preview_data_url(candidates_dir: &Path, relative: &str) -> Option<String> {
+    if relative.contains("..") || relative.starts_with('/') || relative.starts_with('\\') {
+        return None;
+    }
+    let path = candidates_dir.join(relative);
+    let bytes = fs::read(&path).ok()?;
+    if bytes.is_empty() || bytes.len() > 1_500_000 {
+        return None;
+    }
+    let mime = match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    Some(format!("data:{mime};base64,{}", B64.encode(bytes)))
+}
+
+/// 配图自动分配 prompt：只让模型决定“哪张图放哪页”，不生成任何 SVG。
+fn image_assign_prompt(plan: &PptPlan, assets: &[PptImageAsset]) -> String {
+    let images = assets
+        .iter()
+        .filter(|asset| asset.page.is_none())
+        .map(|asset| {
+            format!(
+                "- id={} | 原名={} | 图注={} | 标签={} | 建议页={} | 尺寸={}x{}",
+                asset.id,
+                if asset.original_name.trim().is_empty() {
+                    asset.filename.as_str()
+                } else {
+                    asset.original_name.as_str()
+                },
+                if asset.caption.trim().is_empty() {
+                    "无"
+                } else {
+                    asset.caption.as_str()
+                },
+                if asset.tags.is_empty() {
+                    "无".to_string()
+                } else {
+                    asset.tags.join("/")
+                },
+                asset
+                    .suggested_page
+                    .map(|page| format!("P{page}"))
+                    .unwrap_or_else(|| "无".to_string()),
+                asset.width,
+                asset.height
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slides = plan
+        .slides
+        .iter()
+        .take(40)
+        .map(|slide| {
+            let blocks = slide
+                .content_blocks
+                .iter()
+                .take(4)
+                .map(|block| format!("{}/{}", block.label, block.text))
+                .collect::<Vec<_>>()
+                .join("；");
+            format!(
+                "- P{} | 标题={} | 主题={} | 主张={} | 核心={} | 内容={} | 已有配图={}",
+                slide.page,
+                slide.title,
+                slide.page_theme,
+                slide.main_claim,
+                slide.core_message,
+                if blocks.is_empty() { "无" } else { blocks.as_str() },
+                slide.images.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "你是 PPT 配图编辑。请把下列未分配的图片分配到最合适的页面。\n\
+         只做分配，不要生成 SVG，不要解释。\n\n\
+         【未分配图片】\n{images}\n\n\
+         【页面】\n{slides}\n\n\
+         规则：\n\
+         1. 只能使用上面的图片 id 和页面页码；不要修改已有配图页的既有图片。\n\
+         2. 每页最多 2 张，封面 P1 最多 1 张；没有合适页面时可以不分配。\n\
+         3. 优先按图注/标签/原名的语义匹配页标题、主题和内容；有“建议页”时优先参考，但可以调整。\n\n\
+         仅输出 JSON：{{\"assignments\":[{{\"id\":\"图片id\",\"page\":2}}]}}"
+    )
+}
+
+/// 解析自动分配结果；容忍模型输出包裹 markdown 或解释文字。
+fn parse_image_assignments(text: &str) -> Vec<(String, u32)> {
+    let Some(start) = text.find('{') else {
+        return Vec::new();
+    };
+    let Some(end) = text.rfind('}') else {
+        return Vec::new();
+    };
+    if end <= start {
+        return Vec::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&text[start..=end]) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("assignments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .or_else(|| item.get("imageId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(page) = item
+            .get("page")
+            .and_then(Value::as_u64)
+            .filter(|value| *value >= 1 && *value <= 40)
+        else {
+            continue;
+        };
+        out.push((id.to_string(), page as u32));
+    }
+    out
 }
 
 /// 视觉签名只取开头一段，用于跨页结构去重；并发渲染时以集合形式共享。
@@ -5394,6 +6865,56 @@ fn score_svg_candidate(
     if svg.contains("href=\"http") || svg.contains("xlink:href=\"http") {
         hard_fail = true;
         issues.push("引用了外部图片".to_string());
+    }
+    // 只允许使用用户分配给本页的本地配图。
+    let allowed_images: std::collections::HashSet<&str> = slide
+        .images
+        .iter()
+        .filter_map(|raw| {
+            let name = Path::new(raw).file_name()?.to_str()?;
+            (name == raw && !raw.contains("..")).then_some(name)
+        })
+        .collect();
+    let mut image_used = 0usize;
+    if let Ok(tag_re) = regex::Regex::new(r"<image\b[^>]*>") {
+        for tag in tag_re.find_iter(svg) {
+            let raw = tag.as_str();
+            let plain_href = raw.replace("xlink:href=\"", "").contains("href=\"");
+            if plain_href && raw.contains("xlink:href=\"") {
+                hard_fail = true;
+                issues.push("配图只能使用一种 href".to_string());
+            }
+        }
+    }
+    if let Ok(re) = regex::Regex::new(r#"<image\b[^>]*?href="([^"]*)""#) {
+        for capture in re.captures_iter(svg) {
+            let href = capture.get(1).map(|value| value.as_str()).unwrap_or("");
+            if href.starts_with("data:") {
+                hard_fail = true;
+                issues.push("配图不能内嵌 data URI".to_string());
+                continue;
+            }
+            let Some(rest) = href.strip_prefix("../images/") else {
+                hard_fail = true;
+                issues.push("配图必须引用 ../images/ 路径".to_string());
+                continue;
+            };
+            let safe = Path::new(rest)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(|name| name == rest && !rest.contains(".."))
+                .unwrap_or(false);
+            if !safe || !allowed_images.contains(rest) {
+                hard_fail = true;
+                issues.push(format!("引用了未分配的配图：{rest}"));
+                continue;
+            }
+            image_used += 1;
+        }
+    }
+    if !allowed_images.is_empty() && image_used == 0 {
+        score -= 10;
+        issues.push("未使用本页配图".to_string());
     }
     for term in [
         "Prompt",
@@ -5585,6 +7106,7 @@ async fn generate_ai_page_candidates(
     );
     emit_system_log(
         Some(app),
+        job_id,
         &format!(
             "P{:02} 正在生成候选（最多 {} 个）...",
             slide.page, effective_candidates
@@ -5608,11 +7130,13 @@ async fn generate_ai_page_candidates(
     {
         emit_system_log(
             Some(app),
+            job_id,
             &format!("P{:02} 模板参考：{}", slide.page, first.trim()),
         );
     } else {
         emit_system_log(
             Some(app),
+            job_id,
             &format!("P{:02} 无匹配模板页，使用 spec_lock 通用规范", slide.page),
         );
     }
@@ -5710,6 +7234,7 @@ async fn generate_ai_page_candidates(
                 candidates.insert(0, picked);
                 emit_system_log(
                     Some(app),
+                    job_id,
                     &format!("P{:02} AI 评审改选了候选 {}", slide.page, position + 1),
                 );
             }
@@ -5720,6 +7245,7 @@ async fn generate_ai_page_candidates(
         if current.hard_fail || current.score < AI_PAGE_MIN_SCORE {
             emit_system_log(
                 Some(app),
+                job_id,
                 &format!(
                     "P{:02} 候选未达门槛（{}），带错误信息进行一次修复重试",
                     slide.page, current.score
@@ -6038,6 +7564,7 @@ impl PptExtensionService {
             return Err(AppError::InvalidInput("作业正在运行".into()));
         }
         let job_dir = PathBuf::from(&job.workspace_path);
+        PptImagesService::prepare_project_images(&job_dir)?;
         let project = job_dir.join("project");
         fs::create_dir_all(project.join("svg_output"))?;
         let plan = ppt_plan::read_plan(&job_dir, &job.title)?;
@@ -6072,6 +7599,7 @@ impl PptExtensionService {
         );
         emit_system_log(
             Some(&app),
+            &job.id,
             &format!(
                 "开始程序化渲染：{} 页 × 最多 3 个结构候选",
                 plan.slides.len()
@@ -6159,6 +7687,7 @@ impl PptExtensionService {
             if rendered.used_fallback || !rendered.issues.is_empty() {
                 emit_system_log(
                     Some(&app),
+                    &job.id,
                     &format!(
                         "P{:02} 布局回退/QA 问题：{}",
                         slide.page,
@@ -6186,6 +7715,7 @@ impl PptExtensionService {
             );
             emit_system_log(
                 Some(&app),
+                &job.id,
                 &format!(
                     "P{:02} 程序化渲染：layout={} motif={} score={}",
                     slide.page, rendered.layout, rendered.motif, rendered.score
@@ -6207,6 +7737,7 @@ impl PptExtensionService {
         db.update_ppt_job(&job)?;
         emit_system_log(
             Some(&app),
+            &job.id,
             &format!("程序化草稿完成：{} 页", plan.slides.len()),
         );
         let _ = app.emit(
@@ -6236,6 +7767,7 @@ impl PptExtensionService {
             return Self::render_programmatic_draft(app, db, cancels, job_id).await;
         }
         let job_dir = PathBuf::from(&job.workspace_path);
+        PptImagesService::prepare_project_images(&job_dir)?;
         let project = job_dir.join("project");
         fs::create_dir_all(project.join("svg_output"))?;
         let plan = ppt_plan::read_plan(&job_dir, &job.title)?;
@@ -6249,8 +7781,10 @@ impl PptExtensionService {
         spec["options"]["generationMode"] = json!(mode.as_str());
         write_json_file(&job_dir.join("job.json"), &spec)?;
         let model_id = job_model_id(&spec);
-        let understanding = fs::read_to_string(job_dir.join("input").join("understanding.md"))
-            .unwrap_or_default();
+        let understanding_raw =
+            fs::read_to_string(job_dir.join("input").join("understanding.md")).unwrap_or_default();
+        // 理解已在理解阶段按模型上下文定容，这里全量使用；旧作业才按上限兜底。
+        let understanding = limit_understanding(db.as_ref(), model_id, &job_dir, &understanding_raw);
         let extension = ExtensionService::get(&db, &job.extension_id)?;
         let layout_id = job.template_id.clone().unwrap_or_default();
         // 复用签名：生成方式 + 模板 + 图表 + 原生图表。只有完全一致，才认为
@@ -6283,6 +7817,7 @@ impl PptExtensionService {
         if template_reference.is_empty() {
             emit_system_log(
                 Some(&app),
+                &job.id,
                 "未找到可用模板页，AI 草稿将仅依据 spec_lock 生成",
             );
         }
@@ -6308,6 +7843,7 @@ impl PptExtensionService {
         };
         emit_system_log(
             Some(&app),
+            &job.id,
             &format!(
                 "开始逐页 AI 生成：{} 页 × {} 候选（{}）",
                 plan.slides.len(),
@@ -6391,6 +7927,7 @@ impl PptExtensionService {
         if !reused_pages.is_empty() {
             emit_system_log(
                 Some(&app),
+                &job.id,
                 &format!(
                     "断点续跑：复用 {} 页已渲染草稿，仅生成剩余 {} 页",
                     reused_pages.len(),
@@ -6424,6 +7961,7 @@ impl PptExtensionService {
             if pause.load(Ordering::SeqCst) {
                 emit_system_log(
                     Some(&app),
+                    &job.id,
                     "已暂停：已生成页面已保存，可修改生成方式/模型后继续。",
                 );
                 job.status = "paused".into();
@@ -6470,6 +8008,7 @@ impl PptExtensionService {
                             );
                             emit_system_log(
                                 Some(&app),
+                                &job.id,
                                 &format!(
                                     "P{:02} 复用已有草稿（score={score}）",
                                     slide.page
@@ -6588,6 +8127,7 @@ impl PptExtensionService {
                         );
                         emit_system_log(
                             Some(&app),
+                            &job.id,
                             &format!("P{:02} 未获得可用 SVG，改用模板兜底", slide.page),
                         );
                         continue;
@@ -6606,6 +8146,7 @@ impl PptExtensionService {
                         );
                         emit_system_log(
                             Some(&app),
+                            &job.id,
                             &format!(
                                 "P{:02} 修复后仍未达门槛（{}），改用模板兜底：{}",
                                 slide.page,
@@ -6632,6 +8173,7 @@ impl PptExtensionService {
                     );
                     emit_system_log(
                         Some(&app),
+                        &job.id,
                         &format!(
                             "P{:02} 已选用候选：score={} issues={}",
                             slide.page,
@@ -6667,6 +8209,7 @@ impl PptExtensionService {
             db.update_ppt_job(&job)?;
             emit_system_log(
                 Some(&app),
+                &job.id,
                 &format!("AI 草稿生成完成：{} 页", selected_pages),
             );
             let _ = app.emit(
@@ -6690,6 +8233,7 @@ impl PptExtensionService {
         db.update_ppt_job(&job)?;
         emit_system_log(
             Some(&app),
+            &job.id,
             &format!(
                 "{} 页需要模板兜底：{:?}",
                 failures.len(),
@@ -6740,8 +8284,9 @@ impl PptExtensionService {
             .unwrap_or(0);
         let spec = load_job_spec(&job_dir);
         let model_id = model_id_override.or_else(|| job_model_id(&spec));
-        let understanding = fs::read_to_string(job_dir.join("input").join("understanding.md"))
-            .unwrap_or_default();
+        let understanding_raw =
+            fs::read_to_string(job_dir.join("input").join("understanding.md")).unwrap_or_default();
+        let understanding = limit_understanding(db.as_ref(), model_id, &job_dir, &understanding_raw);
         let extension = ExtensionService::get(&db, &job.extension_id)?;
         let layout_id = job.template_id.clone().unwrap_or_default();
         let template_dir = resolve_job_template_dir(&db, &extension, &job_dir, &layout_id);
@@ -6767,6 +8312,28 @@ impl PptExtensionService {
         let existing = fs::read_to_string(page_svg_path(&project, page)).ok();
         let existing_signatures: Vec<String> = existing.iter().cloned().collect();
         let effective_candidates = AI_DIRECTIONS.len().min(candidate_count.max(1));
+        // 单页运行也进运行清单：日志与候选结果按页归档，历史可回溯。
+        let run_id =
+            begin_run(&job_dir, "page-regen", Some(page)).unwrap_or_else(|| new_run_id("page-regen"));
+        let page_run_dir = project.join("page_runs").join(format!("P{page:02}"));
+        let page_log_path = job_dir
+            .join("logs")
+            .join("runs")
+            .join(format!("{run_id}.log"));
+        let page_record_path = page_run_dir.join(format!("{run_id}.json"));
+        let started_at = chrono::Local::now().to_rfc3339();
+        append_run_log(
+            &page_log_path,
+            &format!(
+                "开始重新生成 P{page}：候选 {} 个，提示词：{}",
+                effective_candidates,
+                instruction
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("（按当前内容）")
+            ),
+        );
         emit_page_regen_progress(
             &app,
             &job_id,
@@ -6776,6 +8343,34 @@ impl PptExtensionService {
             "preparing",
             "正在准备候选提示词…",
         );
+        let page_record = |status: &str, selected: Option<&PageCandidateScore>, items: &[PageCandidateScore]| {
+            let value = json!({
+                "runId": run_id,
+                "page": page,
+                "status": status,
+                "startedAt": started_at,
+                "finishedAt": chrono::Local::now().to_rfc3339(),
+                "instruction": instruction,
+                "modelId": model_id,
+                "selected": selected.map(|best| json!({
+                    "score": best.score,
+                    "direction": best.direction,
+                })),
+                "candidates": items
+                    .iter()
+                    .map(|item| json!({
+                        "score": item.score,
+                        "hardFail": item.hard_fail,
+                        "issues": item.issues,
+                        "direction": item.direction,
+                    }))
+                    .collect::<Vec<_>>(),
+            });
+            let _ = fs::write(
+                &page_record_path,
+                serde_json::to_vec_pretty(&value).unwrap_or_default(),
+            );
+        };
         let mut candidates = Vec::new();
         for candidate_index in 0..effective_candidates {
             let direction = direction_text(candidate_index);
@@ -6829,6 +8424,10 @@ impl PptExtensionService {
                                 scored.score
                             ),
                         );
+                        append_run_log(
+                            &page_log_path,
+                            &format!("候选 {} 评分 {}", candidate_index + 1, scored.score),
+                        );
                         candidates.push(scored);
                     } else {
                         emit_page_regen_progress(
@@ -6838,6 +8437,10 @@ impl PptExtensionService {
                             candidate_index + 1,
                             effective_candidates,
                             "scored",
+                            &format!("候选 {} 未返回完整 SVG", candidate_index + 1),
+                        );
+                        append_run_log(
+                            &page_log_path,
                             &format!("候选 {} 未返回完整 SVG", candidate_index + 1),
                         );
                     }
@@ -6852,11 +8455,13 @@ impl PptExtensionService {
                         "failed",
                         "已取消生成",
                     );
+                    append_run_log(&page_log_path, "已取消生成");
                     break;
                 }
                 Err(error) => {
                     emit_system_log(
                         Some(&app),
+                        &job.id,
                         &format!("第 {page} 页候选 {} 失败：{:?}", candidate_index + 1, error),
                     );
                     emit_page_regen_progress(
@@ -6866,6 +8471,10 @@ impl PptExtensionService {
                         candidate_index + 1,
                         effective_candidates,
                         "scored",
+                        &format!("候选 {} 失败：{:?}", candidate_index + 1, error),
+                    );
+                    append_run_log(
+                        &page_log_path,
                         &format!("候选 {} 失败：{:?}", candidate_index + 1, error),
                     );
                 }
@@ -6885,6 +8494,16 @@ impl PptExtensionService {
                 "failed",
                 "未获得可用 SVG",
             );
+            let cancelled = cancel.load(Ordering::SeqCst);
+            append_run_log(&page_log_path, "未获得可用 SVG");
+            page_record(if cancelled { "cancelled" } else { "failed" }, None, &candidates);
+            finish_run(
+                &job_dir,
+                &run_id,
+                if cancelled { "cancelled" } else { "failed" },
+                Vec::new(),
+                Some("未获得可用 SVG".into()),
+            );
             return Err(AppError::Custom("未获得可用 SVG".into()));
         };
         if best.hard_fail || best.score < AI_PAGE_MIN_SCORE {
@@ -6902,6 +8521,9 @@ impl PptExtensionService {
                 "failed",
                 &message,
             );
+            append_run_log(&page_log_path, &message);
+            page_record("failed", None, &candidates);
+            finish_run(&job_dir, &run_id, "failed", Vec::new(), Some(message.clone()));
             return Err(AppError::Custom(message));
         }
         fs::write(
@@ -6920,6 +8542,7 @@ impl PptExtensionService {
         }
         emit_system_log(
             Some(&app),
+            &job.id,
             &format!("第 {page} 页已重新生成：score={}", best.score),
         );
         emit_page_regen_progress(
@@ -6930,6 +8553,18 @@ impl PptExtensionService {
             effective_candidates,
             "selected",
             &format!("已应用最优候选，评分 {}", best.score),
+        );
+        append_run_log(
+            &page_log_path,
+            &format!("已应用最优候选，评分 {}", best.score),
+        );
+        page_record("succeeded", Some(&best), &candidates);
+        finish_run(
+            &job_dir,
+            &run_id,
+            "succeeded",
+            vec![format!("project/svg_output/P{page:02}.svg")],
+            Some(format!("评分 {}", best.score)),
         );
         Ok(())
     }
@@ -6971,21 +8606,45 @@ impl PptExtensionService {
         Ok(options)
     }
 
-    /// 返回作业素材目录（旧作业回退到 input/source.md），供前端打开查看。
+    /// 返回作业素材目录（`input/sources/`），供前端打开查看。
     pub fn source_file(db: &Database, job_id: &str) -> Result<String, AppError> {
         let job = db
             .get_ppt_job(job_id)?
             .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
         let job_dir = PathBuf::from(&job.workspace_path);
+        migrate_legacy_sources(&job_dir)?;
         let dir = source_dir(&job_dir);
         if dir.is_dir() {
             return Ok(dir.to_string_lossy().to_string());
         }
-        let legacy = job_dir.join("input").join("source.md");
-        if legacy.is_file() {
-            return Ok(legacy.to_string_lossy().to_string());
-        }
         Err(AppError::NotFound("作业缺少素材文件".into()))
+    }
+
+    /// 返回素材理解阶段的截断/降级提示，供前端明确警示使用者。
+    pub fn job_warnings(db: &Database, job_id: &str) -> Result<Value, AppError> {
+        let job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let mut warnings: Vec<String> = Vec::new();
+        if let Some(meta) = read_understanding_meta(&job_dir) {
+            warnings.extend(meta.warnings);
+        } else if let Ok(text) =
+            fs::read_to_string(job_dir.join("input").join("source_manifest.json"))
+        {
+            // 旧作业没有 meta：从素材清单推导截断提示。
+            if let Ok(sources) = serde_json::from_str::<Vec<PptSourceMeta>>(&text) {
+                let truncated = sources.iter().filter(|source| source.truncated).count();
+                if truncated > 0 {
+                    warnings.push(format!(
+                        "有 {truncated} 个素材超过单源/总素材上限，已截断；完整原文仍保留在本地"
+                    ));
+                }
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
+        Ok(json!({ "warnings": warnings }))
     }
 
     /// 草稿页级指纹与整册一致性判定，供前端决定导出按钮与提示。
@@ -7024,7 +8683,8 @@ impl PptExtensionService {
         let job = db
             .get_ppt_job(job_id)?
             .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
-        let project = PathBuf::from(&job.workspace_path).join("project");
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
         let selection = fs::read_to_string(project.join("page_selection.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -7059,6 +8719,7 @@ impl PptExtensionService {
                 if svg.len() > 1_000_000 {
                     continue;
                 }
+                let svg = PptImagesService::inline_for_preview(&job_dir, &svg);
                 let motif = item.get("motif").cloned().unwrap_or(Value::Null);
                 let label = item
                     .get("label")
@@ -7409,6 +9070,8 @@ mod tests {
             planning_id: None,
             timeout_secs: None,
             native_charts: None,
+            image_paths: Vec::new(),
+            image_assignments: Vec::new(),
         }
     }
 
@@ -7857,6 +9520,25 @@ mod tests {
         let score = score_svg_candidate(svg, &slide, &std::collections::HashSet::new(), &[]);
         assert!(score.hard_fail);
         assert!(score.issues.iter().any(|issue| issue.contains("占位符")));
+    }
+
+    #[test]
+    fn parse_image_analysis_reads_caption_tags_and_page() {
+        let text = "结果：{\"caption\":\"产品架构图\",\"tags\":[\"架构\",\"系统\"],\"suggestedPage\":3}";
+        let (caption, tags, page) = parse_image_analysis(text).unwrap();
+        assert_eq!(caption, "产品架构图");
+        assert_eq!(tags, vec!["架构", "系统"]);
+        assert_eq!(page, Some(3));
+    }
+
+    #[test]
+    fn parse_image_assignments_tolerates_wrapped_json() {
+        let text = "结果如下：\n```json\n{\"assignments\":[{\"id\":\"a1\",\"page\":2},{\"imageId\":\"b2\",\"page\":3},{\"id\":\"bad\",\"page\":0}]}\n```";
+        let result = parse_image_assignments(text);
+        assert_eq!(
+            result,
+            vec![("a1".to_string(), 2), ("b2".to_string(), 3)]
+        );
     }
 
     #[test]

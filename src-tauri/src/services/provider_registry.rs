@@ -850,7 +850,55 @@ fn to_anthropic_messages(messages: &[Value]) -> (Option<String>, Vec<Value>) {
     (system, out)
 }
 
+/// OpenAI `image_url` 内容块 → Anthropic `image` 内容块。
+fn map_openai_vision_block(block: Value) -> Value {
+    if block.get("type").and_then(Value::as_str) != Some("image_url") {
+        return block;
+    }
+    let Some(url) = block
+        .get("image_url")
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+    else {
+        return block;
+    };
+    if let Some(rest) = url.strip_prefix("data:") {
+        let Some((meta, data)) = rest.split_once(',') else {
+            return block;
+        };
+        if !meta.contains("base64") {
+            return block;
+        }
+        let media_type = meta
+            .split(';')
+            .next()
+            .filter(|value| value.starts_with("image/"))
+            .unwrap_or("image/jpeg");
+        return json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            }
+        });
+    }
+    if url.starts_with("http") {
+        return json!({
+            "type": "image",
+            "source": { "type": "url", "url": url }
+        });
+    }
+    block
+}
+
 fn push_user_content(out: &mut Vec<Value>, content: Value) {
+    let content = match content {
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(map_openai_vision_block).collect())
+        }
+        other => other,
+    };
     if let Some(last) = out.last_mut() {
         if last["role"].as_str() == Some("user") {
             match content {
@@ -1819,5 +1867,18 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(native.protocol_kind(), ProviderProtocol::Anthropic);
         assert!(!native.capabilities().supports_json_mode);
         assert!(native.capabilities().supports_function_calling);
+    }
+
+    #[test]
+    fn openai_vision_block_maps_to_anthropic_image() {
+        let block = json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/jpeg;base64,QUJD" }
+        });
+        let mapped = map_openai_vision_block(block);
+        assert_eq!(mapped["type"], "image");
+        assert_eq!(mapped["source"]["type"], "base64");
+        assert_eq!(mapped["source"]["media_type"], "image/jpeg");
+        assert_eq!(mapped["source"]["data"], "QUJD");
     }
 }

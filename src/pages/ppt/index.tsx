@@ -12,6 +12,7 @@ import {
   Button,
   Card,
   Drawer,
+  Dropdown,
   Empty,
   Input,
   InputNumber,
@@ -41,12 +42,14 @@ import {
   CheckCircle2,
   ChevronRight,
   Circle,
+  CircleHelp,
   Download,
   Eye,
   FilePlus2,
   FileText,
   FolderOpen,
   History,
+  Image as ImageIcon,
   Info,
   Loader2,
   Minus,
@@ -54,9 +57,11 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Square,
   Sparkles,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import { aiModelApi, folderApi, noteApi } from "@/lib/api";
 import { extensionApi, pptExtensionApi } from "@/lib/api/extension";
@@ -74,6 +79,7 @@ import type { Folder, Note } from "@/types";
 import type {
   PptChartMeta,
   PptDraftPage,
+  PptImageAsset,
   PptExtensionStatus,
   PptJob,
   PptJobEvent,
@@ -88,6 +94,7 @@ import type {
   PptPageRegenEvent,
   PptPageSelection,
   PptPlan,
+  PptSearchResponse,
   PptPlanProgressEvent,
   PptPlanSnapshotEvent,
   PptSlide,
@@ -145,8 +152,8 @@ function jobStatusTag(status: string, stage?: string) {
 const PPT_STEP_TITLES = [
   "设置与素材",
   "制定大纲",
-  "效果与模板",
-  "草稿预览",
+  "模板预览",
+  "渲染生成",
   "导出",
 ] as const;
 
@@ -161,8 +168,8 @@ const PPT_STEP_META = [
     tip: "AI 逐页扩展出大纲；左侧选择页面，右侧编辑标题、核心信息与要点。此步不渲染页面，模板与效果在下一步查看。",
   },
   {
-    short: "选模板并程序化预览",
-    tip: "左侧选择版式模板与中性样式，右侧用「模板生成预览」快速查看效果。预览只写入 svg_preview，不会覆盖正式草稿。",
+    short: "选模板、应用并预览",
+    tip: "左侧点选版式模板后不会立即生效：点「应用此模板」或直接点「模板生成预览」才会应用。预览只写入 svg_preview，不会覆盖正式草稿。",
   },
   {
     short: "AI 生成并确认正式草稿",
@@ -182,6 +189,7 @@ function slideSignature(slide: PptSlide): string {
     coreMessage: slide.coreMessage,
     bullets: slide.bullets,
     chart: slide.chart ?? null,
+    images: slide.images ?? [],
   });
 }
 
@@ -189,6 +197,52 @@ function slideSignature(slide: PptSlide): string {
 function planBaselineOf(plan: PptPlan | null): Map<number, string> | null {
   if (!plan) return null;
   return new Map(plan.slides.map((slide) => [slide.page, slideSignature(slide)]));
+}
+
+/** 未创建作业前的本地配图。 */
+interface PendingPptImage {
+  path: string;
+  filename: string;
+  width: number;
+  height: number;
+  bytes: number;
+  dataUrl: string;
+  page?: number | null;
+  caption?: string;
+}
+
+/** 配图展示条目：本地待导入与作业清单共用。 */
+interface PptImageCardItem {
+  id: string;
+  filename: string;
+  originalName?: string;
+  width: number;
+  height: number;
+  bytes: number;
+  caption: string;
+  source?: string;
+  tags?: string[];
+  page?: number | null;
+  previewDataUrl?: string | null;
+}
+
+function imageSourceLabel(source?: string): string | null {
+  switch (source) {
+    case "docx":
+      return "文档";
+    case "ai":
+      return "AI";
+    case "web":
+      return "网络";
+    default:
+      return null;
+  }
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
 }
 
 /** 把评分扣分项翻译成可执行的修改建议。 */
@@ -460,6 +514,135 @@ function svgDataUrl(svg: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+/** 步骤页底部的日志框：默认隐藏，可手动显示/隐藏，只展示本步骤日志。 */
+function StepLogPanel({
+  title,
+  lines,
+  active,
+  emptyHint = "暂无日志",
+  progress,
+  maxHeight = 200,
+}: {
+  title: string;
+  lines: string[];
+  active?: boolean;
+  emptyHint?: string;
+  progress?: { percent: number; message: string } | null;
+  maxHeight?: number;
+}) {
+  const [visible, setVisible] = useState(false);
+  return (
+    <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Space size={6}>
+          <Text strong>{title}</Text>
+          {active !== undefined && (
+            <Tag color={active ? "processing" : "default"}>
+              {active ? "进行中" : "已结束"}
+            </Tag>
+          )}
+          <Text type="secondary" className="text-xs">
+            {lines.length > 0 ? `${lines.length} 行` : "暂无日志"}
+          </Text>
+        </Space>
+        <Button size="small" onClick={() => setVisible((value) => !value)}>
+          {visible ? "隐藏日志" : "显示日志"}
+        </Button>
+      </div>
+      {visible && (
+        <>
+          {active && progress && (
+            <div className="mt-2">
+              <Progress size="small" status="active" percent={progress.percent} />
+              <Text type="secondary" className="text-xs">
+                {progress.message}
+              </Text>
+            </div>
+          )}
+          <div
+            className="mt-2 overflow-y-auto rounded border border-slate-200 bg-white p-2 font-mono text-xs"
+            style={{ maxHeight }}
+          >
+            {lines.length === 0 ? (
+              <Text type="secondary">{emptyHint}</Text>
+            ) : (
+              lines.map((line, index) => (
+                <div
+                  key={`${index}-${line.slice(0, 12)}`}
+                  className="whitespace-pre-wrap break-all"
+                >
+                  {line}
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 历史作业的模板预览缩略图：惰性读取首张 svg_preview，点击直达预览步骤。 */
+function HistoryPreviewThumb({
+  record,
+  onOpen,
+}: {
+  record: PptJob;
+  onOpen: () => void;
+}) {
+  const [svg, setSvg] = useState<string | null>(null);
+  const [count, setCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const pages = await pptExtensionApi.listDraftPages(record.id, "preview");
+        if (cancelled) return;
+        setCount(pages.length);
+        if (pages[0]) {
+          const text = await pptExtensionApi.readDraftPage(
+            record.id,
+            pages[0].file,
+            "preview",
+          );
+          if (!cancelled) setSvg(text);
+        }
+      } catch {
+        // 预览可能已被模板变更清空，保持空态即可
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [record.id]);
+
+  if (loading) {
+    return <Text type="secondary" className="text-xs">加载中…</Text>;
+  }
+  if (!svg) {
+    return <Text type="secondary" className="text-xs">无预览</Text>;
+  }
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="flex items-center gap-2 rounded border border-slate-200 p-1 text-left transition hover:border-blue-300"
+      title={`查看 ${count} 页模板预览`}
+    >
+      <img
+        src={svgDataUrl(svg)}
+        alt="模板预览"
+        className="h-12 w-20 object-contain"
+      />
+      <span className="text-xs text-slate-500">{count} 页</span>
+    </button>
+  );
+}
+
 function chartMapOf(
   raw: PptTemplateCatalog["charts"] | undefined,
 ): Record<string, PptChartMeta> {
@@ -493,11 +676,44 @@ export default function PptPage() {
 
   // 本地文件素材（只保存路径/标题，正文在创建作业时由后端提取一次）
   const [localSources, setLocalSources] = useState<PptLocalFileSource[]>([]);
+  /** 未创建作业前选择的配图（创建时随作业导入）。 */
+  const [localImages, setLocalImages] = useState<PendingPptImage[]>([]);
+  /** 已创建作业的配图清单。 */
+  const [jobImages, setJobImages] = useState<PptImageAsset[]>([]);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [autoAssigning, setAutoAssigning] = useState(false);
+  /** 正在为大纲页选择配图的页号。 */
+  const [imagePickerPage, setImagePickerPage] = useState<number | null>(null);
+  /** 配图素材使用说明弹窗。 */
+  const [imageHelpOpen, setImageHelpOpen] = useState(false);
+  /** 视觉读图。 */
+  const [analyzeBusy, setAnalyzeBusy] = useState(false);
+  /** AI 生图弹窗。 */
+  const [genOpen, setGenOpen] = useState(false);
+  const [genBusy, setGenBusy] = useState(false);
+  const [genPrompt, setGenPrompt] = useState("");
+  const [genPage, setGenPage] = useState<number | null>(null);
+  const [genBackend, setGenBackend] = useState("openai");
+  const [genAspect, setGenAspect] = useState("16:9");
+  const [genSize, setGenSize] = useState("1K");
+  /** 网络搜图弹窗。 */
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchBusy, setSearchBusy] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOrientation, setSearchOrientation] = useState("landscape");
+  const [searchProvider, setSearchProvider] = useState<string | undefined>();
+  const [searchResult, setSearchResult] = useState<PptSearchResponse | null>(
+    null,
+  );
+  const [searchPage, setSearchPage] = useState<number | null>(null);
+  const [searchImporting, setSearchImporting] = useState<string | null>(null);
   /** 打开历史作业时从 source_manifest.json 恢复的素材（只读展示） */
   const [restoredSources, setRestoredSources] = useState<PptSourceMeta[]>([]);
   /** 素材理解（understanding.md） */
   const [understanding, setUnderstanding] = useState("");
   const [understandingLoading, setUnderstandingLoading] = useState(false);
+  /** 素材/理解阶段的截断与降级提示 */
+  const [jobWarnings, setJobWarnings] = useState<string[]>([]);
   /** 补充素材文件 manual.md 的路径（存在时显示查看链接） */
   const [manualPath, setManualPath] = useState<string | null>(null);
 
@@ -511,6 +727,8 @@ export default function PptPage() {
   const selectedNotesRef = useRef<Note[]>([]);
   const localSourcesRef = useRef<PptLocalFileSource[]>([]);
   const [layoutId, setLayoutId] = useState<string | undefined>();
+  /** 列表中点选但尚未应用的模板；应用后才会同步到 layoutId。 */
+  const [pendingLayoutId, setPendingLayoutId] = useState<string | undefined>();
   const [chartIds, setChartIds] = useState<string[]>([]);
   const [language, setLanguage] = useState("zh-CN");
   const [extraRequirements, setExtraRequirements] = useState("");
@@ -527,7 +745,12 @@ export default function PptPage() {
   const [styleDirty, setStyleDirty] = useState(false);
   /** 后端按页级指纹判定的草稿状态；用于导出前置校验。 */
   const [draftStatus, setDraftStatus] = useState<PptDraftStatus | null>(null);
-  const [logs, setLogs] = useState<string[]>([]);
+  // 引擎日志按运行类别分桶：每步只看自己的日志，避免互相污染。
+  const [previewLogs, setPreviewLogs] = useState<string[]>([]);
+  const [formalLogs, setFormalLogs] = useState<string[]>([]);
+  const [exportLogs, setExportLogs] = useState<string[]>([]);
+  /** 单页重生成日志：页号 → 行。 */
+  const [pageLogs, setPageLogs] = useState<Record<number, string[]>>({});
   const [job, setJob] = useState<PptJob | null>(null);
   const [engineProgress, setEngineProgress] = useState(0);
   const [step, setStep] = useState(0);
@@ -588,6 +811,49 @@ export default function PptPage() {
   const draftDonePages = useRef<Set<number>>(new Set());
   /** 只在首次挂载时恢复上次作业，避免重复触发 */
   const restoredActiveJob = useRef(false);
+  /** 当前作业 id（事件监听闭包用 ref，避免滞后）。 */
+  const currentJobIdRef = useRef<string | null>(null);
+  /** 正在进行中的运行类别，用于给无 runKind 的系统日志归位。 */
+  const activeRunKindRef = useRef<string | null>(null);
+  /** 正在重新生成的页号，用于把单页日志归到对应页。 */
+  const activePageRef = useRef<number | null>(null);
+
+  /** 追加一行日志到指定通道（单通道最多保留 300 行）。 */
+  const appendLogLine = useCallback(
+    (kind: string | undefined, line: string, page?: number | null) => {
+      const capped = (prev: string[]) =>
+        prev.length >= 300
+          ? [...prev.slice(prev.length - 299), line]
+          : [...prev, line];
+      const target = kind || activeRunKindRef.current || "formal";
+      if (target === "preview") {
+        setPreviewLogs(capped);
+        return;
+      }
+      if (target === "export") {
+        setExportLogs(capped);
+        return;
+      }
+      if (target === "page-regen") {
+        const pageNo = page ?? activePageRef.current;
+        if (pageNo) {
+          setPageLogs((prev) => ({ ...prev, [pageNo]: capped(prev[pageNo] ?? []) }));
+          return;
+        }
+      }
+      setFormalLogs(capped);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    currentJobIdRef.current = job?.id ?? null;
+  }, [job?.id]);
+
+  // 已应用的模板变化时（切作业/应用模板），点选状态跟随复位。
+  useEffect(() => {
+    setPendingLayoutId(layoutId);
+  }, [layoutId]);
 
   const folderName = useMemo(() => {
     const map = new Map<number, string>();
@@ -956,11 +1222,16 @@ export default function PptPage() {
       register(
         await listen<PptLogEvent>("ppt-extension://log", (event) => {
           const payload = event.payload;
+          // 只接受当前作业的日志；空 jobId 是系统级消息，按当前运行类别归位。
+          if (
+            payload.jobId &&
+            currentJobIdRef.current &&
+            payload.jobId !== currentJobIdRef.current
+          ) {
+            return;
+          }
           const append = (line: string) => {
-            setLogs((prev) => {
-              const next = [...prev, line];
-              return next.length > 300 ? next.slice(next.length - 300) : next;
-            });
+            appendLogLine(payload.runKind, line, payload.page);
           };
           try {
             const parsed = JSON.parse(payload.line);
@@ -1001,6 +1272,13 @@ export default function PptPage() {
       // 大纲规划独立日志：快速预览页单独展示
       register(
         await listen<PptLogEvent>("ppt-extension://plan-log", (event) => {
+          if (
+            event.payload.jobId &&
+            currentJobIdRef.current &&
+            event.payload.jobId !== currentJobIdRef.current
+          ) {
+            return;
+          }
           const append = (prev: string[]) => {
             const next = [...prev, event.payload.line];
             return next.length > 300 ? next.slice(next.length - 300) : next;
@@ -1056,6 +1334,8 @@ export default function PptPage() {
           setPaused(false);
           setDraftLoading(false);
           setPreviewLoading(false);
+          activeRunKindRef.current = null;
+          activePageRef.current = null;
           const kind = payload.kind ?? renderKindRef.current;
           if (payload.status === "succeeded") {
             setEngineProgress(100);
@@ -1124,7 +1404,22 @@ export default function PptPage() {
         await listen<PptPageRegenEvent>(
           "ppt-extension://page-regenerate",
           (event) => {
-            setRegenProgress(event.payload);
+            const payload = event.payload;
+            if (
+              payload.jobId &&
+              currentJobIdRef.current &&
+              payload.jobId !== currentJobIdRef.current
+            ) {
+              return;
+            }
+            setRegenProgress(payload);
+            if (["scored", "selected", "failed"].includes(payload.status)) {
+              appendLogLine(
+                "page-regen",
+                `[${payload.status}] ${payload.message}`,
+                payload.page,
+              );
+            }
           },
         ),
       );
@@ -1263,6 +1558,352 @@ export default function PptPage() {
     requestMetaSuggestion(selectedNotesRef.current, next);
   }
 
+  /** 重新读取作业配图，并同步后端可能已改写的 plan.json。 */
+  async function refreshJobImages(jobId: string, reloadPlan = true) {
+    const [images, nextPlan] = await Promise.all([
+      pptExtensionApi.listImages(jobId),
+      reloadPlan ? pptExtensionApi.getPlan(jobId) : Promise.resolve(null),
+    ]);
+    setJobImages(images);
+    if (nextPlan) applySavedPlan(nextPlan);
+    return images;
+  }
+
+  async function handleAddImages() {
+    let selected: string | string[] | null = null;
+    try {
+      selected = await openDialog({
+        multiple: true,
+        directory: false,
+        filters: [
+          { name: "图片", extensions: ["png", "jpg", "jpeg", "webp"] },
+        ],
+      });
+    } catch (e) {
+      message.error(String(e));
+      return;
+    }
+    if (!selected) return;
+    const paths = (Array.isArray(selected) ? selected : [selected]).filter(
+      (path) =>
+        !localImages.some((item) => item.path === path) &&
+        !jobImages.some((item) => item.filename === baseName(path)),
+    );
+    if (paths.length === 0) return;
+    setImageBusy(true);
+    try {
+      if (job) {
+        await pptExtensionApi.importImages(job.id, paths);
+        await refreshJobImages(job.id);
+        message.success(`已导入 ${paths.length} 张配图`);
+      } else {
+        const previews = await Promise.all(
+          paths.map((path) => pptExtensionApi.imagePreview(path)),
+        );
+        setLocalImages((prev) => [
+          ...prev,
+          ...previews.map((item) => ({
+            path: item.path,
+            filename: item.filename,
+            width: item.width,
+            height: item.height,
+            bytes: item.bytes,
+            dataUrl: item.dataUrl,
+            page: null,
+            caption: "",
+          })),
+        ]);
+        message.success(`已添加 ${previews.length} 张配图`);
+      }
+    } catch (e) {
+      message.error(`添加配图失败：${String(e)}`);
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function handleExtractDocxImages() {
+    if (!job) return;
+    let selected: string | string[] | null = null;
+    try {
+      selected = await openDialog({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "Word", extensions: ["docx", "docm", "doc"] }],
+      });
+    } catch (e) {
+      message.error(String(e));
+      return;
+    }
+    if (!selected) return;
+    const path = Array.isArray(selected) ? selected[0] : selected;
+    if (!path) return;
+    setImageBusy(true);
+    try {
+      const before = jobImages.length;
+      const images = await pptExtensionApi.extractDocxImages(job.id, path);
+      setJobImages(images);
+      const added = Math.max(0, images.length - before);
+      message.success(
+        added > 0
+          ? `已从文档抽取 ${added} 张配图`
+          : "文档中没有可用的新图片",
+      );
+    } catch (e) {
+      message.error(`抽取失败：${String(e)}`);
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function handleRemoveImage(id: string) {
+    if (job) {
+      setImageBusy(true);
+      try {
+        await pptExtensionApi.removeImage(job.id, id);
+        await refreshJobImages(job.id);
+        clearImagePageCaches((plan?.slides ?? []).map((slide) => slide.page));
+        message.success("已删除配图");
+      } catch (e) {
+        message.error(`删除配图失败：${String(e)}`);
+      } finally {
+        setImageBusy(false);
+      }
+      return;
+    }
+    setLocalImages((prev) => prev.filter((item) => item.path !== id));
+  }
+
+  /** 配图变化后丢弃对应页的前端预览缓存，避免继续显示旧画面。 */
+  function clearImagePageCaches(pages: number[]) {
+    if (pages.length === 0) return;
+    const files = pages.map(
+      (page) => `P${String(page).padStart(2, "0")}.svg`,
+    );
+    const without = (prev: Record<string, string>) => {
+      const next = { ...prev };
+      for (const file of files) delete next[file];
+      return next;
+    };
+    setDraftSvgs(without);
+    setPreviewSvgs(without);
+    setPageCandidates(null);
+    setPageSelection(null);
+    setDraftStatus(null);
+    setFormalized(false);
+  }
+
+  async function handleAssignImagePage(id: string, page: number | null) {
+    if (job) {
+      setImageBusy(true);
+      const previousPage = jobImages.find((item) => item.id === id)?.page;
+      try {
+        await pptExtensionApi.assignImage(job.id, id, page);
+        await refreshJobImages(job.id);
+        clearImagePageCaches(
+          [previousPage, page].filter(
+            (value): value is number => typeof value === "number",
+          ),
+        );
+      } catch (e) {
+        message.error(`绑定配图失败：${String(e)}`);
+      } finally {
+        setImageBusy(false);
+      }
+      return;
+    }
+    setLocalImages((prev) =>
+      prev.map((item) => (item.path === id ? { ...item, page } : item)),
+    );
+  }
+
+  async function handleRemoveSlideImage(page: number, filename: string) {
+    if (!job) return;
+    const slide = plan?.slides.find((item) => item.page === page);
+    if (!slide) return;
+    const next = (slide.images ?? []).filter((name) => name !== filename);
+    try {
+      await pptExtensionApi.setSlideImages(job.id, page, next);
+      await refreshJobImages(job.id);
+      clearImagePageCaches([page]);
+    } catch (e) {
+      message.error(`移除本页配图失败：${String(e)}`);
+    }
+  }
+
+  async function handlePickSlideImage(asset: PptImageAsset) {
+    const page = imagePickerPage;
+    if (!job || !page) return;
+    const slide = plan?.slides.find((item) => item.page === page);
+    if (!slide) return;
+    const next = Array.from(
+      new Set([...(slide.images ?? []), asset.filename]),
+    );
+    try {
+      await pptExtensionApi.setSlideImages(job.id, page, next);
+      await refreshJobImages(job.id);
+      clearImagePageCaches([page]);
+      setImagePickerPage(null);
+    } catch (e) {
+      message.error(`添加本页配图失败：${String(e)}`);
+    }
+  }
+
+  /** 比较前后大纲，找出配图列表发生变化的页。 */
+  function collectChangedImagePages(
+    previous: PptPlan | null,
+    next: PptPlan | null,
+  ): number[] {
+    if (!next) return [];
+    const before = new Map(
+      (previous?.slides ?? []).map((slide) => [
+        slide.page,
+        (slide.images ?? []).join("|"),
+      ]),
+    );
+    return next.slides
+      .filter(
+        (slide) => before.get(slide.page) !== (slide.images ?? []).join("|"),
+      )
+      .map((slide) => slide.page);
+  }
+
+  async function handleSaveImageCaption(id: string, value: string) {
+    const caption = value.trim();
+    if (job) {
+      const current = jobImages.find((item) => item.id === id)?.caption ?? "";
+      if (caption === current) return;
+      try {
+        const next = await pptExtensionApi.updateImageCaption(
+          job.id,
+          id,
+          caption,
+        );
+        setJobImages(next);
+      } catch (e) {
+        message.error(`保存图注失败：${String(e)}`);
+      }
+      return;
+    }
+    setLocalImages((prev) =>
+      prev.map((item) => (item.path === id ? { ...item, caption } : item)),
+    );
+  }
+
+  async function handleAutoAssignImages() {
+    if (!job) return;
+    setAutoAssigning(true);
+    try {
+      const previous = plan;
+      const images = await pptExtensionApi.autoAssignImages(job.id, true);
+      const nextPlan = await pptExtensionApi.getPlan(job.id);
+      setJobImages(images);
+      applySavedPlan(nextPlan);
+      clearImagePageCaches(collectChangedImagePages(previous, nextPlan));
+      const bound = images.filter((item) => item.page != null).length;
+      message.success(
+        bound > 0 ? `自动分配完成：${bound} 张已有页面` : "没有可自动分配的配图",
+      );
+    } catch (e) {
+      message.error(`自动分配失败：${String(e)}`);
+    } finally {
+      setAutoAssigning(false);
+    }
+  }
+
+  async function handleAnalyzeImages() {
+    if (!job) return;
+    setAnalyzeBusy(true);
+    try {
+      const images = await pptExtensionApi.analyzeImages(job.id);
+      setJobImages(images);
+      message.success("识图完成，已更新图注与标签");
+    } catch (e) {
+      message.error(`识图失败：${String(e)}`);
+    } finally {
+      setAnalyzeBusy(false);
+    }
+  }
+
+  function openGenerateModal() {
+    setGenPage(selectedDraftSlide?.page ?? null);
+    setGenOpen(true);
+  }
+
+  async function handleGenerateImage() {
+    if (!job) return;
+    setGenBusy(true);
+    try {
+      await pptExtensionApi.generateImage(job.id, {
+        prompt: genPrompt.trim() || null,
+        page: genPage,
+        backend: genBackend,
+        aspectRatio: genAspect,
+        imageSize: genSize,
+      });
+      await refreshJobImages(job.id);
+      if (genPage) clearImagePageCaches([genPage]);
+      setGenOpen(false);
+      setGenPrompt("");
+      message.success("AI 配图已生成");
+    } catch (e) {
+      message.error(`AI 生图失败：${String(e)}`);
+    } finally {
+      setGenBusy(false);
+    }
+  }
+
+  function openSearchModal() {
+    setSearchPage(selectedDraftSlide?.page ?? null);
+    setSearchOpen(true);
+  }
+
+  async function handleSearchImages() {
+    if (!job || !searchQuery.trim()) return;
+    setSearchBusy(true);
+    try {
+      const result = await pptExtensionApi.searchImages(
+        job.id,
+        searchQuery.trim(),
+        {
+          orientation: searchOrientation,
+          provider: searchProvider ?? null,
+          maxCandidates: 8,
+        },
+      );
+      setSearchResult(result);
+      if (result.candidates.length === 0) {
+        message.info("没有找到可用图片，可换关键词或 provider");
+      }
+    } catch (e) {
+      message.error(`搜图失败：${String(e)}`);
+    } finally {
+      setSearchBusy(false);
+    }
+  }
+
+  async function handleImportSearchCandidate(
+    candidateFilename: string,
+  ) {
+    if (!job || !searchResult) return;
+    setSearchImporting(candidateFilename);
+    try {
+      await pptExtensionApi.importSearchImage(
+        job.id,
+        searchResult.searchId,
+        candidateFilename,
+        searchPage,
+      );
+      await refreshJobImages(job.id);
+      if (searchPage) clearImagePageCaches([searchPage]);
+      message.success("已插入网络图片");
+    } catch (e) {
+      message.error(`插入失败：${String(e)}`);
+    } finally {
+      setSearchImporting(null);
+    }
+  }
+
   async function pickExportDir() {
     try {
       const selected = await openDialog({ directory: true, multiple: false });
@@ -1284,7 +1925,7 @@ export default function PptPage() {
       message.warning("请填写 PPT 标题");
       return false;
     }
-    // 历史作业的素材已固化在 source.md 中，无需重新选择文档。
+    // 历史作业的素材已固化在 input/sources/ 中，无需重新选择文档。
     if (job && plan) {
       return true;
     }
@@ -1296,7 +1937,7 @@ export default function PptPage() {
   }
 
   async function handleGenerate() {
-    // 历史作业的素材已固化在 source.md，不能再走 createJob（否则没有可用正文）。
+    // 历史作业的素材已固化在 input/sources/，不能再走 createJob（否则没有可用正文）。
     // 这里改为“用现有素材重新生成大纲”。
     if (job) {
       await handleRegenerateOutline();
@@ -1304,7 +1945,12 @@ export default function PptPage() {
     }
     if (!validateSources()) return;
     setCreating(true);
-    setLogs([]);
+    setPreviewLogs([]);
+    setFormalLogs([]);
+    setExportLogs([]);
+    setPageLogs({});
+    activeRunKindRef.current = null;
+    activePageRef.current = null;
     setPlanLogs([]);
     setMaterialLogs([]);
     setPlanningSlides([]);
@@ -1322,6 +1968,7 @@ export default function PptPage() {
     setPlanDirty(false);
     setStyleDirty(false);
     setFormalized(false);
+    setJobWarnings([]);
     // 新作业从快速预览开始，模板与图表效果留到「效果与模板」步骤再选
     setLayoutId(undefined);
     setChartIds([]);
@@ -1349,10 +1996,20 @@ export default function PptPage() {
         modelId: modelId ?? null,
         planningId: requestId,
         nativeCharts: false,
+        imagePaths: localImages.map((item) => item.path),
+        imageAssignments: localImages.map((item) => ({
+          path: item.path,
+          page: item.page ?? null,
+          caption: item.caption ?? "",
+        })),
       });
       setJob(created);
+      setLocalImages([]);
       const nextPlan = await pptExtensionApi.getPlan(created.id);
       applySavedPlan(nextPlan);
+      setJobImages(
+        await pptExtensionApi.listImages(created.id).catch(() => []),
+      );
       setPlanningSlides([]);
       setPlanDirty(false);
       setStyleDirty(false);
@@ -1369,6 +2026,10 @@ export default function PptPage() {
         .readUnderstanding(created.id)
         .then(setUnderstanding)
         .catch(() => undefined);
+      pptExtensionApi
+        .jobWarnings(created.id)
+        .then((result) => setJobWarnings(result.warnings ?? []))
+        .catch(() => setJobWarnings([]));
       message.success("文案大纲已生成，请确认并编辑后进入下一步");
       setStep(1);
       void loadHistory();
@@ -1391,7 +2052,9 @@ export default function PptPage() {
     setPaused(false);
     // 新一轮生成/续跑开始后，在完成前不再视为可导出的正式草稿。
     setFormalized(false);
-    setLogs([]);
+    setFormalLogs([]);
+    activeRunKindRef.current = "formal";
+    activePageRef.current = null;
     setEngineProgress(0);
     setDraftSvgs({});
     setSelectedDraftFile(null);
@@ -1408,6 +2071,7 @@ export default function PptPage() {
       .renderAiDraft(jobId, effectiveCount, mode)
       .catch((error) => {
         renderPurposeRef.current = null;
+        activeRunKindRef.current = null;
         setRunning(false);
         setDraftLoading(false);
         message.error(`正式 PPT 生成失败：${String(error)}`);
@@ -1419,7 +2083,9 @@ export default function PptPage() {
     renderKindRef.current = "preview";
     setPreviewLoading(true);
     setRunning(true);
-    setLogs([]);
+    setPreviewLogs([]);
+    activeRunKindRef.current = "preview";
+    activePageRef.current = null;
     setEngineProgress(0);
     setPreviewPages([]);
     setPreviewSvgs({});
@@ -1427,6 +2093,7 @@ export default function PptPage() {
     void pptExtensionApi
       .renderDraft(jobId, { kind: "preview" })
       .catch((error) => {
+        activeRunKindRef.current = null;
         setRunning(false);
         setPreviewLoading(false);
         message.error(`模板预览生成失败：${String(error)}`);
@@ -1441,7 +2108,12 @@ export default function PptPage() {
     const requestId = newPlanningId();
     setPlanningId(requestId);
     setRegenerating(true);
-    setLogs([]);
+    setPreviewLogs([]);
+    setFormalLogs([]);
+    setExportLogs([]);
+    setPageLogs({});
+    activeRunKindRef.current = null;
+    activePageRef.current = null;
     setPlanLogs([]);
     setMaterialLogs([]);
     setPlanningSlides([]);
@@ -1546,6 +2218,9 @@ export default function PptPage() {
   /** 模板预览：保存文案与模板选项后，用引擎确定性填充写入 svg_preview。 */
   async function handleTemplatePreview() {
     if (!job) return;
+    // 「模板生成预览」会一并应用当前点选的模板：点选后直接预览，无需先点应用。
+    const effectiveLayoutId = pendingLayoutId;
+    const layoutChanged = effectiveLayoutId !== layoutId;
     if (planDirty) {
       const saved = await saveCurrentPlan();
       if (!saved) return;
@@ -1555,11 +2230,15 @@ export default function PptPage() {
       setSelectedDraftFile(null);
       setPageSelection(null);
     }
-    if (styleDirty) {
+    if (layoutChanged) {
+      setLayoutId(effectiveLayoutId);
+      setPreviewStale(true);
+    }
+    if (styleDirty || layoutChanged) {
       try {
         const updated = await pptExtensionApi.updateJobOptions(job.id, {
           // 空字符串表示显式清空模板，null 会被后端视为“保持原值”
-          layoutId: layoutId ?? "",
+          layoutId: effectiveLayoutId ?? "",
           chartIds,
           nativeCharts,
         });
@@ -1654,6 +2333,9 @@ export default function PptPage() {
   async function handleRegeneratePage(page: number, instruction?: string) {
     if (!job) return false;
     setRegenPage(page);
+    activeRunKindRef.current = "page-regen";
+    activePageRef.current = page;
+    setPageLogs((prev) => ({ ...prev, [page]: [] }));
     try {
       await pptExtensionApi.regenerateAiPage(
         job.id,
@@ -1679,6 +2361,8 @@ export default function PptPage() {
       return false;
     } finally {
       setRegenPage(null);
+      activeRunKindRef.current = null;
+      activePageRef.current = null;
     }
   }
 
@@ -1734,7 +2418,7 @@ export default function PptPage() {
       return;
     }
     if (!formalized) {
-      message.warning("请先在「草稿预览」生成正式草稿再导出");
+      message.warning("请先在「渲染生成」生成正式草稿再导出");
       return;
     }
     // 以后端页级指纹状态为准：加页后又删页（内容未变）仍视为可导出。
@@ -1763,18 +2447,21 @@ export default function PptPage() {
       return;
     }
     setRunning(true);
-    setLogs([]);
+    setExportLogs([]);
+    activeRunKindRef.current = "export";
+    activePageRef.current = null;
     setEngineProgress(0);
     setStep(4);
     try {
       await pptExtensionApi.exportDraft(job.id, exportDir);
     } catch (e) {
       setRunning(false);
+      activeRunKindRef.current = null;
       message.error(`启动导出失败：${String(e)}`);
     }
   }
 
-  /** 从历史作业素材中移除一项（同步 source.md 与清单）。 */
+  /** 从历史作业素材中移除一项（同步 input/sources/ 与清单）。 */
   async function handleRemoveRestoredSource(source: PptSourceMeta) {
     if (!job || running) return;
     try {
@@ -1818,6 +2505,10 @@ export default function PptPage() {
         force,
       );
       setUnderstanding(text);
+      pptExtensionApi
+        .jobWarnings(job.id)
+        .then((result) => setJobWarnings(result.warnings ?? []))
+        .catch(() => setJobWarnings([]));
       message.success(force ? "素材理解已重新生成" : "素材理解已就绪");
       Modal.confirm({
         title: "素材理解完成",
@@ -1923,21 +2614,31 @@ export default function PptPage() {
     }
   }
 
-  async function resumeJob(record: PptJob) {
+  async function resumeJob(
+    record: PptJob,
+    resumeOptions?: { focusPreview?: boolean },
+  ) {
     try {
-      const [nextPlan, options, sources] = await Promise.all([
+      const [nextPlan, options, sources, images] = await Promise.all([
         pptExtensionApi.getPlan(record.id),
         pptExtensionApi.getJobOptions(record.id).catch(() => null),
         pptExtensionApi
           .jobSources(record.id)
           .catch(() => [] as PptSourceMeta[]),
+        pptExtensionApi.listImages(record.id).catch(() => [] as PptImageAsset[]),
       ]);
       setJob(record);
+      setJobImages(images);
+      setLocalImages([]);
       applySavedPlan(nextPlan);
       // 恢复历史作业的素材来源（只读展示），并清掉当前未提交的临时选择
       setSelectedNotes([]);
       setLocalSources([]);
       setRestoredSources(sources ?? []);
+      pptExtensionApi
+        .jobWarnings(record.id)
+        .then((result) => setJobWarnings(result.warnings ?? []))
+        .catch(() => setJobWarnings([]));
       setPlanDirty(false);
       setStyleDirty(false);
       setHistoryOpen(false);
@@ -2004,7 +2705,8 @@ export default function PptPage() {
           record.stage === "exporting" ||
           record.stage === "draft_ready",
       );
-      setStep(nextStep);
+      setStep(resumeOptions?.focusPreview ? 2 : nextStep);
+      if (resumeOptions?.focusPreview) setViewStep(2);
       setPaused(record.status === "paused");
       if (record.status === "running" && record.stage === "rendering_draft") {
         renderPurposeRef.current = "formal";
@@ -2129,10 +2831,20 @@ export default function PptPage() {
     );
   }
 
+  /** 列表中点选模板：只记入待应用状态，不改变已应用模板与脏标记。 */
   function changeLayout(next?: string) {
-    setLayoutId(next);
+    setPendingLayoutId(next);
+  }
+
+  /** 应用当前点选的模板：此时才视为「模板已修改」。 */
+  function applyPendingLayout() {
+    if (pendingLayoutId === layoutId) return;
+    setLayoutId(pendingLayoutId);
     setStyleDirty(true);
     setPreviewStale(true);
+    message.success(
+      pendingLayoutId ? "已应用所选的版式模板" : "已切换为中性模板",
+    );
   }
 
   function changeChartIds(next: string[]) {
@@ -2197,7 +2909,17 @@ export default function PptPage() {
         if (cancelled) return;
         setMaterialLogs([...data.material, ...data.understanding]);
         setPlanLogs(data.planning);
-        setLogs(data.engine);
+        setPreviewLogs(data.preview ?? []);
+        // 旧作业没有分步日志，整体回退到正式草稿通道。
+        setFormalLogs(
+          data.formal && data.formal.length > 0 ? data.formal : data.engine ?? [],
+        );
+        setExportLogs(data.export ?? []);
+        const pageMap: Record<number, string[]> = {};
+        for (const [key, lines] of Object.entries(data.pageRegen ?? {})) {
+          pageMap[Number(key)] = lines;
+        }
+        setPageLogs(pageMap);
       })
       .catch(() => undefined);
     return () => {
@@ -2256,6 +2978,9 @@ export default function PptPage() {
     setUnderstanding("");
     setSelectedNotes([]);
     setLocalSources([]);
+    setLocalImages([]);
+    setJobImages([]);
+    setImagePickerPage(null);
     setManualText("");
     setTitle("");
     setAudience("");
@@ -2272,7 +2997,12 @@ export default function PptPage() {
     setPlanLogs([]);
     setMaterialLogs([]);
     setPlanningSlides([]);
-    setLogs([]);
+    setPreviewLogs([]);
+    setFormalLogs([]);
+    setExportLogs([]);
+    setPageLogs({});
+    activeRunKindRef.current = null;
+    activePageRef.current = null;
     setDraftSvgs({});
     setSelectedDraftFile(null);
     setPageSelection(null);
@@ -2387,6 +3117,11 @@ export default function PptPage() {
     if (!layoutId) return "";
     return layoutDisplayName(layoutId, catalog?.layouts?.[layoutId]);
   }, [layoutId, catalog]);
+
+  const pendingLayoutLabel = useMemo(() => {
+    if (!pendingLayoutId) return "";
+    return layoutDisplayName(pendingLayoutId, catalog?.layouts?.[pendingLayoutId]);
+  }, [pendingLayoutId, catalog]);
 
   const selectedPageNumber = pageFromDraftFile(selectedDraftFile);
   const selectedDraftIndex =
@@ -2636,6 +3371,14 @@ export default function PptPage() {
                           </Tooltip>
                         )}
                         <Tag color="blue">P{slide.page}</Tag>
+                        {(slide.images?.length ?? 0) > 0 && (
+                          <Tooltip title={`本页配图 ${slide.images?.length} 张`}>
+                            <ImageIcon
+                              size={14}
+                              className="shrink-0 text-emerald-600"
+                            />
+                          </Tooltip>
+                        )}
                         <div className="min-w-0 flex-1">
                           <Text
                             ellipsis={{ tooltip: slide.title }}
@@ -2875,6 +3618,67 @@ export default function PptPage() {
                         placeholder={"第一行一条要点\n第二条要点\n第三条要点"}
                       />
                     </div>
+                    <div>
+                      <FieldLabel
+                        label="本页配图"
+                        tip="为本页添加用户配图；生成时会自动选择全幅、分栏或网格版式，导出时嵌入 PPT。"
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        {(selectedDraftSlide.images ?? []).map((name) => {
+                          const asset = jobImages.find(
+                            (item) => item.filename === name,
+                          );
+                          return (
+                            <div
+                              key={name}
+                              className="group relative h-20 w-28 overflow-hidden rounded border border-slate-200 bg-slate-100"
+                            >
+                              {asset?.previewDataUrl ? (
+                                <img
+                                  src={asset.previewDataUrl}
+                                  alt={name}
+                                  className="h-full w-full object-cover"
+                                />
+                              ) : (
+                                <div className="flex h-full items-center justify-center text-slate-400">
+                                  <ImageIcon size={18} />
+                                </div>
+                              )}
+                              <Button
+                                size="small"
+                                danger
+                                type="primary"
+                                icon={<Trash2 size={12} />}
+                                className="absolute right-1 top-1 h-6 min-w-6 px-1 opacity-0 transition group-hover:opacity-100"
+                                disabled={previewingFuture}
+                                onClick={() =>
+                                  void handleRemoveSlideImage(
+                                    selectedDraftSlide.page,
+                                    name,
+                                  )
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                        {job && jobImages.length > 0 ? (
+                          <Button
+                            size="small"
+                            icon={<Plus size={14} />}
+                            disabled={previewingFuture}
+                            onClick={() =>
+                              setImagePickerPage(selectedDraftSlide.page)
+                            }
+                          >
+                            添加配图
+                          </Button>
+                        ) : (
+                          <Text type="secondary" className="text-xs">
+                            先在步骤 0 添加配图
+                          </Text>
+                        )}
+                      </div>
+                    </div>
                     {selectedDraftSlide.chart && (
                       <Tag color="purple">
                         图表：{selectedDraftSlide.chart.type} ·{" "}
@@ -2914,14 +3718,41 @@ export default function PptPage() {
     ? previewSvgs[previewActiveFile]
     : undefined;
 
+  const displayImages: PptImageCardItem[] = job
+    ? jobImages.map((item) => ({
+        id: item.id,
+        filename: item.filename,
+        originalName: item.originalName,
+        width: item.width,
+        height: item.height,
+        bytes: item.bytes,
+        caption: item.caption,
+        source: item.source,
+        tags: item.tags,
+        page: item.page,
+        previewDataUrl: item.previewDataUrl,
+      }))
+    : localImages.map((item) => ({
+        id: item.path,
+        filename: item.filename,
+        originalName: item.filename,
+        width: item.width,
+        height: item.height,
+        bytes: item.bytes,
+        caption: item.caption ?? "",
+        page: item.page,
+        previewDataUrl: item.dataUrl,
+      }));
+
   const stepItems: StepRailItem[] = [
     {
       title: PPT_STEP_TITLES[0],
       tip: PPT_STEP_META[0].tip,
-      description:
+      description: `${
         displaySelectedCount > 0
           ? `已选 ${displaySelectedCount} 项素材`
-          : "选择文档 / 填写标题",
+          : "选择文档 / 填写标题"
+      }${displayImages.length > 0 ? ` · ${displayImages.length} 张配图` : ""}`,
     },
     {
       title: PPT_STEP_TITLES[1],
@@ -2937,11 +3768,13 @@ export default function PptPage() {
         ? "正在生成模板预览"
         : previewStale
           ? "模板已改，需重新预览"
-          : previewPages.length > 0
-            ? `${previewPages.length} 页模板预览`
-            : selectedLayoutLabel
-              ? `版式：${selectedLayoutLabel}`
-              : "选模板并生成预览",
+          : pendingLayoutId !== layoutId
+            ? `待应用：${pendingLayoutLabel || "中性"}`
+            : previewPages.length > 0
+              ? `${previewPages.length} 页模板预览`
+              : selectedLayoutLabel
+                ? `版式：${selectedLayoutLabel}`
+                : "选模板并生成预览",
     },
     {
       title: PPT_STEP_TITLES[3],
@@ -2988,6 +3821,23 @@ export default function PptPage() {
             status.embeddedPython
               ? "当前扩展包使用内嵌 Python。请先在目标机器上实测 Python 3.10+ 是否可运行；官方 CPython 3.10+ 不支持 Win7。"
               : "当前扩展包使用系统 Python。Win7 上请改用可在该平台运行的 Python 3.8.10 内嵌构建，或暂时不启用 PPT 生成。"
+          }
+        />
+      )}
+
+      {jobWarnings.length > 0 && (
+        <Alert
+          className="mb-4"
+          type="warning"
+          showIcon
+          closable
+          message="素材/理解阶段发生内容截断或降级"
+          description={
+            <ul className="list-disc space-y-1 pl-4">
+              {jobWarnings.map((warning) => (
+                <li key={warning}>{warning}</li>
+              ))}
+            </ul>
           }
         />
       )}
@@ -3484,43 +4334,240 @@ export default function PptPage() {
           </Space>
         </Card>
         </div>
-        {(materialLogs.length > 0 ||
-          creating ||
-          regenerating ||
-          understandingLoading) && (
-          <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Space size={6}>
-                <Text strong>素材处理日志</Text>
-                <Tag
-                  color={
-                    creating || regenerating || understandingLoading
-                      ? "processing"
-                      : "default"
-                  }
+        <Card
+          title={
+            <span className="flex items-center gap-1">
+              {`配图素材（可选${displayImages.length > 0 ? ` · ${displayImages.length} 张` : ""}）`}
+              <Tooltip title="配图素材使用说明">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="配图素材使用说明"
+                  className="!h-6 !min-w-6 !px-1 text-slate-500"
+                  icon={<CircleHelp size={15} />}
+                  onClick={() => setImageHelpOpen(true)}
+                />
+              </Tooltip>
+            </span>
+          }
+          extra={
+            <Space size={8} wrap>
+              <Text type="secondary" className="hidden text-xs md:inline">
+                PNG / JPG / WebP，单张 ≤20MB，最多 50 张
+              </Text>
+              <Button
+                icon={<ImageIcon size={14} />}
+                loading={imageBusy}
+                disabled={running || previewingFuture}
+                onClick={() => void handleAddImages()}
+              >
+                添加图片
+              </Button>
+              <Dropdown
+                disabled={!job || running || previewingFuture}
+                menu={{
+                  items: [
+                    {
+                      key: "docx",
+                      icon: <FilePlus2 size={14} />,
+                      label: "从 Word 抽图",
+                    },
+                    {
+                      key: "analyze",
+                      icon: <Sparkles size={14} />,
+                      label: analyzeBusy ? "AI 识别中…" : "AI 识别配图",
+                      disabled: analyzeBusy || displayImages.length === 0,
+                    },
+                    {
+                      key: "generate",
+                      icon: <Wand2 size={14} />,
+                      label: "AI 生成配图",
+                    },
+                    {
+                      key: "search",
+                      icon: <Search size={14} />,
+                      label: "网络搜图",
+                    },
+                    {
+                      key: "assign",
+                      icon: <Sparkles size={14} />,
+                      label: autoAssigning ? "正在分配…" : "自动分配页面",
+                      disabled:
+                        autoAssigning || displayImages.length === 0,
+                    },
+                  ],
+                  onClick: ({ key }) => {
+                    if (key === "docx") void handleExtractDocxImages();
+                    if (key === "analyze") void handleAnalyzeImages();
+                    if (key === "generate") openGenerateModal();
+                    if (key === "search") openSearchModal();
+                    if (key === "assign") void handleAutoAssignImages();
+                  },
+                }}
+              >
+                <Button>更多操作</Button>
+              </Dropdown>
+            </Space>
+          }
+        >
+          {displayImages.length === 0 ? (
+            <button
+              type="button"
+              disabled={running || previewingFuture}
+              onClick={() => void handleAddImages()}
+              className="flex w-full flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-8 text-center transition hover:border-blue-400 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              <ImageIcon size={26} className="text-slate-400" />
+              <span className="text-sm text-slate-600">
+                点击选择图片，作为页面配图
+              </span>
+              <span className="text-xs text-slate-400">
+                封面页会优先使用图片背景；内容页自动选择图文分栏或网格版式
+              </span>
+            </button>
+          ) : (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+              {displayImages.map((item) => (
+                <div
+                  key={item.id}
+                  className="group overflow-hidden rounded-lg border border-slate-200 bg-white"
                 >
-                  {creating || regenerating || understandingLoading
-                    ? "进行中"
-                    : "已结束"}
-                </Tag>
-              </Space>
-            </div>
-            <div className="mt-2 max-h-[180px] overflow-y-auto rounded border border-slate-200 bg-white p-2 font-mono text-xs">
-              {materialLogs.length === 0 ? (
-                <Text type="secondary">等待素材处理日志…</Text>
-              ) : (
-                materialLogs.map((line, index) => (
-                  <div
-                    key={`${index}-${line.slice(0, 12)}`}
-                    className="whitespace-pre-wrap break-all"
-                  >
-                    {line}
+                  <div className="relative aspect-[4/3] bg-slate-100">
+                    {item.previewDataUrl ? (
+                      <img
+                        src={item.previewDataUrl}
+                        alt={item.filename}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-slate-400">
+                        <ImageIcon size={22} />
+                      </div>
+                    )}
+                    <div className="absolute right-1 top-1 opacity-0 transition group-hover:opacity-100">
+                      <Popconfirm
+                        title="删除这张配图？"
+                        description="会同时从所有页面移除。"
+                        onConfirm={() => void handleRemoveImage(item.id)}
+                        disabled={running || previewingFuture}
+                      >
+                        <Button
+                          size="small"
+                          danger
+                          icon={<Trash2 size={12} />}
+                          disabled={running || previewingFuture}
+                        />
+                      </Popconfirm>
+                    </div>
                   </div>
-                ))
-              )}
+                  <div className="space-y-1 p-2">
+                    <Text
+                      className="block text-xs"
+                      ellipsis={{
+                        tooltip: item.originalName
+                          ? `${item.originalName}（${item.filename}）`
+                          : item.filename,
+                      }}
+                    >
+                      {item.originalName || item.filename}
+                    </Text>
+                    <Text type="secondary" className="block text-[11px]">
+                      {item.width}×{item.height} · {formatFileSize(item.bytes)}
+                    </Text>
+                    {(imageSourceLabel(item.source) ||
+                      (item.tags?.length ?? 0) > 0) && (
+                      <div className="flex flex-wrap gap-1">
+                        {imageSourceLabel(item.source) && (
+                          <Tag
+                            className="!me-0 text-[10px]"
+                            color={
+                              item.source === "docx"
+                                ? "blue"
+                                : item.source === "ai"
+                                  ? "purple"
+                                  : "orange"
+                            }
+                          >
+                            {imageSourceLabel(item.source)}
+                          </Tag>
+                        )}
+                        {item.tags?.slice(0, 3).map((tag) => (
+                          <Tag
+                            key={tag}
+                            className="!me-0 text-[10px]"
+                            color="default"
+                          >
+                            {tag}
+                          </Tag>
+                        ))}
+                      </div>
+                    )}
+                    <Input
+                      key={item.caption}
+                      size="small"
+                      defaultValue={item.caption}
+                      placeholder="图注（可选）"
+                      maxLength={60}
+                      disabled={running || previewingFuture}
+                      onPressEnter={(event) =>
+                        (event.target as HTMLInputElement).blur()
+                      }
+                      onBlur={(event) =>
+                        void handleSaveImageCaption(
+                          item.id,
+                          event.target.value,
+                        )
+                      }
+                    />
+                    {job ? (
+                      <Select
+                        size="small"
+                        className="w-full"
+                        value={item.page ?? "none"}
+                        disabled={running || previewingFuture}
+                        onChange={(value) =>
+                          void handleAssignImagePage(
+                            item.id,
+                            value === "none" ? null : Number(value),
+                          )
+                        }
+                        options={[
+                          { value: "none", label: "未分配" },
+                          ...(plan?.slides ?? []).map((slide) => ({
+                            value: slide.page,
+                            label: `P${slide.page} ${slide.title || ""}`.slice(
+                              0,
+                              22,
+                            ),
+                          })),
+                        ]}
+                      />
+                    ) : (
+                      <Tag color="default" className="!me-0 text-[11px]">
+                        生成大纲后分配页面
+                      </Tag>
+                    )}
+                  </div>
+                </div>
+              ))}
+              <button
+                type="button"
+                disabled={running || previewingFuture}
+                onClick={() => void handleAddImages()}
+                className="flex min-h-[140px] flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-slate-500 transition hover:border-blue-400 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Plus size={18} />
+                <span className="text-xs">添加图片</span>
+              </button>
             </div>
-          </div>
-        )}
+          )}
+        </Card>
+        <StepLogPanel
+          title="素材处理日志"
+          lines={materialLogs}
+          active={creating || regenerating || understandingLoading}
+          emptyHint="等待素材处理日志…"
+        />
       </div>
       )}
 
@@ -3617,34 +4664,16 @@ export default function PptPage() {
                   : "在左侧选择页面，右侧编辑标题与要点",
               showPreview: false,
             })}
-            {(creating || regenerating || planLogs.length > 0) && (
-              <div className="rounded-md border border-slate-200 bg-slate-50 p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <Space size={6}>
-                    <Text strong>大纲生成日志</Text>
-                    <Tag
-                      color={creating || regenerating ? "processing" : "default"}
-                    >
-                      {creating || regenerating
-                        ? planningPaused
-                          ? "已暂停"
-                          : "进行中"
-                        : "已结束"}
-                    </Tag>
-                  </Space>
-                  <Text type="secondary" className="text-xs">
-                    {planningPaused
-                      ? "已暂停：当前阶段完成后停止推进"
-                      : "暂停在当前阶段/分块结束后生效"}
-                  </Text>
-                </div>
-                {(creating || regenerating) && planProgress && (
-                  <div className="mt-2">
-                    <Progress
-                      size="small"
-                      status="active"
-                      percent={
-                        planProgress.total > 0
+            <StepLogPanel
+              title="大纲生成日志"
+              lines={planLogs}
+              active={creating || regenerating}
+              emptyHint="等待大纲日志…"
+              progress={
+                creating || regenerating
+                  ? {
+                      percent:
+                        planProgress && planProgress.total > 0
                           ? Math.min(
                               100,
                               Math.round(
@@ -3652,30 +4681,15 @@ export default function PptPage() {
                                   100,
                               ),
                             )
-                          : 0
-                      }
-                    />
-                    <Text type="secondary" className="text-xs">
-                      {planProgress.message}
-                    </Text>
-                  </div>
-                )}
-                <div className="mt-2 max-h-[180px] overflow-y-auto rounded border border-slate-200 bg-white p-2 font-mono text-xs">
-                  {planLogs.length === 0 ? (
-                    <Text type="secondary">等待大纲日志…</Text>
-                  ) : (
-                    planLogs.map((line, index) => (
-                      <div
-                        key={`${index}-${line.slice(0, 12)}`}
-                        className="whitespace-pre-wrap break-all"
-                      >
-                        {line}
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            )}
+                          : 0,
+                      message: planningPaused
+                        ? "已暂停：当前阶段完成后停止推进"
+                        : (planProgress?.message ??
+                          "暂停在当前阶段/分块结束后生效"),
+                    }
+                  : null
+              }
+            />
           </Space>
         </Card>
       )}
@@ -3687,8 +4701,8 @@ export default function PptPage() {
             <StepTitle
               title={
                 selectedLayoutLabel
-                  ? `效果与模板 · ${selectedLayoutLabel}`
-                  : "效果与模板 · 中性"
+                  ? `模板预览 · ${selectedLayoutLabel}`
+                  : "模板预览 · 中性"
               }
               short={PPT_STEP_META[2].short}
               tip={PPT_STEP_META[2].tip}
@@ -3714,21 +4728,29 @@ export default function PptPage() {
                 disabled={previewingFuture || running}
                 onClick={() => changeLayout(undefined)}
                 className={`flex w-full items-center gap-2 border-b border-slate-100 px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-70 ${
-                  !layoutId ? "bg-blue-50" : "hover:bg-slate-50"
+                  !pendingLayoutId ? "bg-blue-50" : "hover:bg-slate-50"
                 }`}
               >
                 <span className="flex h-8 w-12 shrink-0 items-center justify-center rounded bg-slate-100 text-xs text-slate-500">
                   中性
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm">不使用模板</span>
+                  <span className="flex items-center gap-1">
+                    <span className="block truncate text-sm">不使用模板</span>
+                    {!layoutId && (
+                      <Tag color="blue" className="!mr-0">
+                        已应用
+                      </Tag>
+                    )}
+                  </span>
                   <span className="block truncate text-xs text-slate-500">
                     内置结构与配色
                   </span>
                 </span>
               </button>
               {layoutOptions.map((option) => {
-                const selected = layoutId === option.value;
+                const selected = pendingLayoutId === option.value;
+                const applied = layoutId === option.value;
                 const preview = layoutPreviews[option.value];
                 return (
                   <button
@@ -3763,6 +4785,11 @@ export default function PptPage() {
                             用户
                           </Tag>
                         )}
+                        {applied && (
+                          <Tag color="blue" className="!mr-0">
+                            已应用
+                          </Tag>
+                        )}
                       </span>
                       <span className="block truncate text-xs text-slate-500">
                         {option.description ||
@@ -3779,6 +4806,24 @@ export default function PptPage() {
                   扩展包未提供版式索引，将使用内置渲染器。
                 </div>
               )}
+              <div className="sticky bottom-0 border-t border-slate-100 bg-white/95 p-2">
+                <Button
+                  block
+                  size="small"
+                  type="primary"
+                  disabled={
+                    running || previewingFuture || pendingLayoutId === layoutId
+                  }
+                  onClick={applyPendingLayout}
+                >
+                  应用此模板
+                </Button>
+                {pendingLayoutId !== layoutId && (
+                  <Text type="secondary" className="mt-1 block text-xs">
+                    已选择「{pendingLayoutLabel || "中性"}」，应用后生效
+                  </Text>
+                )}
+              </div>
             </div>
 
             {/* 右：模板生成预览 */}
@@ -3937,27 +4982,12 @@ export default function PptPage() {
               )}
             </div>
           </div>
-          {(running || logs.length > 0) && (
-            <div className="mt-4">
-              <Text type="secondary" className="mb-1 block text-xs">
-                引擎日志
-              </Text>
-              <div className="max-h-[200px] overflow-y-auto rounded border border-slate-200 bg-slate-50 p-2 font-mono text-xs">
-                {logs.length === 0 ? (
-                  <Text type="secondary">等待引擎输出…</Text>
-                ) : (
-                  logs.map((line, index) => (
-                    <div
-                      key={`${index}-${line.slice(0, 12)}`}
-                      className="whitespace-pre-wrap break-all"
-                    >
-                      {line}
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
+          <StepLogPanel
+            title="模板预览日志"
+            lines={previewLogs}
+            active={previewLoading}
+            emptyHint="等待引擎输出…"
+          />
         </Card>
       )}
 
@@ -3966,7 +4996,7 @@ export default function PptPage() {
           className="mt-4"
           title={
             <StepTitle
-              title="草稿预览"
+              title="渲染生成"
               short={PPT_STEP_META[3].short}
               tip={PPT_STEP_META[3].tip}
             />
@@ -4023,6 +5053,21 @@ export default function PptPage() {
               mode: "formal",
               emptyHint: "选择生成方式后点击「生成预览」开始渲染",
             })}
+            <StepLogPanel
+              title="正式草稿日志"
+              lines={formalLogs}
+              active={running}
+              emptyHint="等待引擎输出…"
+            />
+            {selectedDraftSlide && (
+              <StepLogPanel
+                title={`P${String(selectedDraftSlide.page).padStart(2, "0")} 本页日志`}
+                lines={pageLogs[selectedDraftSlide.page] ?? []}
+                active={regenPage === selectedDraftSlide.page}
+                emptyHint="本页尚未单独重新生成过"
+                maxHeight={160}
+              />
+            )}
           </Space>
         </Card>
       )}
@@ -4078,7 +5123,7 @@ export default function PptPage() {
                 type="warning"
                 showIcon
                 message="当前是程序化预览草稿"
-                description="建议先在「草稿预览」生成正式草稿再导出；也可以直接导出当前程序化排版的结果。"
+                description="建议先在「渲染生成」生成正式草稿再导出；也可以直接导出当前程序化排版的结果。"
               />
             )}
             {!running &&
@@ -4097,10 +5142,18 @@ export default function PptPage() {
                         (page) =>
                           `P${String(page.page).padStart(2, "0")} ${page.message}`,
                       )
-                      .join("；") || "请先在「草稿预览」生成正式草稿"
+                      .join("；") || "请先在「渲染生成」生成正式草稿"
                   }
                 />
               )}
+            {jobImages.length > 0 && (
+              <Alert
+                type="info"
+                showIcon
+                message={`本册含 ${jobImages.length} 张配图`}
+                description={`已绑定 ${jobImages.filter((item) => item.page != null).length} 页；导出时会嵌入 PPT 媒体。`}
+              />
+            )}
             <div>
               <Text className="mb-1 block">导出目录</Text>
               <Space.Compact className="w-full">
@@ -4164,20 +5217,6 @@ export default function PptPage() {
                 工程目录：{job.projectPath}
               </Paragraph>
             )}
-            <div className="max-h-[240px] overflow-y-auto rounded border border-slate-200 bg-slate-50 p-2 font-mono text-xs">
-              {logs.length === 0 ? (
-                <Text type="secondary">等待引擎输出…</Text>
-              ) : (
-                logs.map((line, index) => (
-                  <div
-                    key={`${index}-${line.slice(0, 12)}`}
-                    className="whitespace-pre-wrap break-all"
-                  >
-                    {line}
-                  </div>
-                ))
-              )}
-            </div>
             <div className="sticky bottom-0 z-10 mt-2 flex justify-end bg-white/95 py-2">
               <Button
                 size="large"
@@ -4189,6 +5228,13 @@ export default function PptPage() {
                 {job?.stage === "done" ? "重新导出" : "导出 PPTX"}
               </Button>
             </div>
+            <StepLogPanel
+              title="导出日志"
+              lines={exportLogs}
+              active={running && job?.stage === "exporting"}
+              emptyHint="等待引擎输出…"
+              maxHeight={240}
+            />
           </Space>
         </Card>
       )}
@@ -4235,6 +5281,19 @@ export default function PptPage() {
               ),
             },
             {
+              title: "模板预览",
+              width: 160,
+              render: (_, record) => (
+                <HistoryPreviewThumb
+                  record={record}
+                  onOpen={() => {
+                    setHistoryOpen(false);
+                    void resumeJob(record, { focusPreview: true });
+                  }}
+                />
+              ),
+            },
+            {
               title: "状态",
               dataIndex: "status",
               width: 110,
@@ -4257,6 +5316,15 @@ export default function PptPage() {
                     onClick={() => void resumeJob(record)}
                   >
                     继续
+                  </Button>
+                  <Button
+                    size="small"
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      void resumeJob(record, { focusPreview: true });
+                    }}
+                  >
+                    查看预览
                   </Button>
                   <Button
                     size="small"
@@ -4378,6 +5446,390 @@ export default function PptPage() {
                 {regenProgress?.message ?? "正在准备重新生成…"}
               </Text>
             </div>
+          )}
+        </Space>
+      </Modal>
+
+      <Modal
+        open={imagePickerPage !== null}
+        title={
+          imagePickerPage ? `为 P${imagePickerPage} 选择配图` : "选择配图"
+        }
+        footer={null}
+        width={720}
+        onCancel={() => setImagePickerPage(null)}
+      >
+        {(() => {
+          const page = imagePickerPage;
+          const slide = page
+            ? plan?.slides.find((item) => item.page === page)
+            : undefined;
+          const used = new Set(slide?.images ?? []);
+          const available = jobImages.filter(
+            (item) => !used.has(item.filename),
+          );
+          if (available.length === 0) {
+            return (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="没有可添加的配图，请先在步骤 0 添加"
+              />
+            );
+          }
+          return (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+              {available.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void handlePickSlideImage(item)}
+                  className="overflow-hidden rounded-lg border border-slate-200 bg-white text-left transition hover:border-blue-400 hover:shadow"
+                >
+                  <div className="aspect-[4/3] bg-slate-100">
+                    {item.previewDataUrl ? (
+                      <img
+                        src={item.previewDataUrl}
+                        alt={item.filename}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-slate-400">
+                        <ImageIcon size={20} />
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-2">
+                    <Text
+                      className="block text-xs"
+                      ellipsis={{
+                        tooltip: item.originalName
+                          ? `${item.originalName}（${item.filename}）`
+                          : item.filename,
+                      }}
+                    >
+                      {item.originalName || item.filename}
+                    </Text>
+                    <Text type="secondary" className="block text-[11px]">
+                      {item.caption || `${item.width}×${item.height}`}
+                    </Text>
+                  </div>
+                </button>
+              ))}
+            </div>
+          );
+        })()}
+      </Modal>
+
+      <Modal
+        open={imageHelpOpen}
+        title="配图素材使用说明"
+        width={720}
+        onCancel={() => setImageHelpOpen(false)}
+        footer={
+          <Button type="primary" onClick={() => setImageHelpOpen(false)}>
+            知道了
+          </Button>
+        }
+      >
+        <div className="space-y-4 text-sm">
+          <Alert
+            type="info"
+            showIcon
+            message="基础配图不需要视觉模型"
+            description="按文件名/图注分配页面只需文本模型；「AI 识别配图」需要支持视觉的模型，AI 生图与网络搜图需要对应的服务配置。"
+          />
+
+          <section>
+            <div className="mb-1.5 font-medium text-slate-800">使用流程</div>
+            <ol className="list-decimal space-y-1 pl-5 text-slate-600">
+              <li>
+                在步骤 0 点击「添加图片」，支持 PNG / JPG / WebP，单张
+                ≤20MB，最多 50 张。
+              </li>
+              <li>
+                在图片卡片里填写图注，例如「产品架构图：三层微服务架构」。
+                图注和原始文件名是自动分配的主要依据。
+              </li>
+              <li>
+                点击「生成大纲」后，规划 prompt 会带上配图清单，AI
+                在合适的页面写入配图引用。
+              </li>
+              <li>
+                生成后可用图片卡片的下拉框逐张指定页面，或点「自动分配」让
+                AI 处理所有未绑定图片；手动绑定不会被覆盖。
+              </li>
+              <li>
+                在步骤 1「本页配图」可逐页增删；配图页会优先使用全幅、分栏或网格图文版式。
+              </li>
+              <li>
+                更多操作里还可以：从 Word 抽图、AI 识别配图、AI 生成配图、网络搜图。
+              </li>
+              <li>
+                导出时图片会嵌入 PPTX 的媒体文件；修改配图后，对应页草稿会失效，需要重新生成该页。
+              </li>
+            </ol>
+          </section>
+
+          <section>
+            <div className="mb-1.5 font-medium text-slate-800">
+              提高 AI 分配准确率
+            </div>
+            <ul className="list-disc space-y-1 pl-5 text-slate-600">
+              <li>图注写清「主体 + 用途」，不要只写“图片 1”。</li>
+              <li>
+                页标题或主题里出现相同关键词（如“架构”“现场”“对比”）时匹配更好。
+              </li>
+              <li>文件名尽量保留可读名称，例如「产品架构图.png」。</li>
+              <li>分配不理想时手动指定，或修改图注后重新点「自动分配」。</li>
+            </ul>
+          </section>
+
+          <section>
+            <div className="mb-1.5 font-medium text-slate-800">常见情况</div>
+            <div className="space-y-2 text-slate-600">
+              <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                <span className="font-medium text-slate-700">AI 没有分配：</span>
+                检查图注是否为空、页标题是否包含对应主题、模型是否可用；也可以手动绑定或点「自动分配」补漏。
+              </div>
+              <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                <span className="font-medium text-slate-700">显示未分配但页面已有图：</span>
+                通常是大纲重新生成后尚未同步；点一次「自动分配」或在下拉框重新选择页面即可。
+              </div>
+              <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                <span className="font-medium text-slate-700">配图页没有更新：</span>
+                配图变化会让该页草稿失效，请在步骤 3 点击「重新生成此页」。
+              </div>
+              <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                <span className="font-medium text-slate-700">想让 AI 理解图片内容：</span>
+                在「更多操作 → AI 识别配图」中使用支持视觉的模型；不支持的模型会提示更换。
+              </div>
+            </div>
+          </section>
+        </div>
+      </Modal>
+
+      <Modal
+        open={genOpen}
+        title="AI 生成配图"
+        width={560}
+        confirmLoading={genBusy}
+        okText="生成"
+        onOk={() => void handleGenerateImage()}
+        onCancel={() => setGenOpen(false)}
+      >
+        <Space direction="vertical" size="middle" className="w-full">
+          <Alert
+            type="warning"
+            showIcon
+            message="需要 Python 3.10+ 与生图 API Key"
+            description="在扩展脚本目录或系统环境变量中配置 OPENAI_API_KEY / GEMINI_API_KEY；生成按张计费。"
+          />
+          <div>
+            <Text className="mb-1 block">提示词</Text>
+            <Input.TextArea
+              rows={3}
+              value={genPrompt}
+              onChange={(event) => setGenPrompt(event.target.value)}
+              placeholder="留空则根据页面标题与核心信息自动生成"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <Text className="mb-1 block">绑定页面</Text>
+              <Select
+                allowClear
+                className="w-full"
+                placeholder="生成后不绑定"
+                value={genPage ?? undefined}
+                onChange={(value) => setGenPage(value ?? null)}
+                options={(plan?.slides ?? []).map((slide) => ({
+                  value: slide.page,
+                  label: `P${slide.page} ${slide.title || ""}`.slice(0, 24),
+                }))}
+              />
+            </div>
+            <div>
+              <Text className="mb-1 block">服务商</Text>
+              <Select
+                className="w-full"
+                value={genBackend}
+                onChange={setGenBackend}
+                options={[
+                  { value: "openai", label: "OpenAI" },
+                  { value: "gemini", label: "Gemini" },
+                  { value: "qwen", label: "通义千问" },
+                  { value: "zhipu", label: "智谱" },
+                ]}
+              />
+            </div>
+            <div>
+              <Text className="mb-1 block">比例</Text>
+              <Select
+                className="w-full"
+                value={genAspect}
+                onChange={setGenAspect}
+                options={["16:9", "4:3", "1:1", "3:4", "9:16"].map(
+                  (value) => ({ value, label: value }),
+                )}
+              />
+            </div>
+            <div>
+              <Text className="mb-1 block">尺寸</Text>
+              <Select
+                className="w-full"
+                value={genSize}
+                onChange={setGenSize}
+                options={["1K", "2K", "4K"].map((value) => ({
+                  value,
+                  label: value,
+                }))}
+              />
+            </div>
+          </div>
+        </Space>
+      </Modal>
+
+      <Modal
+        open={searchOpen}
+        title="网络搜图"
+        width={860}
+        footer={null}
+        onCancel={() => setSearchOpen(false)}
+      >
+        <Space direction="vertical" size="middle" className="w-full">
+          <Alert
+            type="info"
+            showIcon
+            message="只展示许可明确的图片"
+            description="Openverse / Wikimedia 无需 Key；Pexels / Pixabay 需对应 API Key。需署名的图片会在导出时保留署名信息。"
+          />
+          <div className="flex flex-wrap items-end gap-2">
+            <Input
+              className="min-w-[220px] flex-1"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              onPressEnter={() => void handleSearchImages()}
+              placeholder="例如：海上风电 航拍"
+            />
+            <Select
+              className="w-28"
+              value={searchOrientation}
+              onChange={setSearchOrientation}
+              options={[
+                { value: "landscape", label: "横图" },
+                { value: "portrait", label: "竖图" },
+                { value: "square", label: "方图" },
+                { value: "any", label: "不限" },
+              ]}
+            />
+            <Select
+              className="w-32"
+              allowClear
+              placeholder="自动 provider"
+              value={searchProvider}
+              onChange={setSearchProvider}
+              options={[
+                { value: "openverse", label: "Openverse" },
+                { value: "wikimedia", label: "Wikimedia" },
+                { value: "pexels", label: "Pexels" },
+                { value: "pixabay", label: "Pixabay" },
+              ]}
+            />
+            <Button
+              type="primary"
+              icon={<Search size={14} />}
+              loading={searchBusy}
+              disabled={!searchQuery.trim()}
+              onClick={() => void handleSearchImages()}
+            >
+              搜索
+            </Button>
+          </div>
+          <div className="flex items-center gap-2">
+            <Text type="secondary">插入到</Text>
+            <Select
+              className="w-56"
+              allowClear
+              placeholder="不绑定页面"
+              value={searchPage ?? undefined}
+              onChange={(value) => setSearchPage(value ?? null)}
+              options={(plan?.slides ?? []).map((slide) => ({
+                value: slide.page,
+                label: `P${slide.page} ${slide.title || ""}`.slice(0, 24),
+              }))}
+            />
+          </div>
+          {searchResult ? (
+            searchResult.candidates.length === 0 ? (
+              <Empty
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+                description="没有可用的候选图片"
+              />
+            ) : (
+              <div className="grid max-h-[420px] grid-cols-2 gap-3 overflow-y-auto sm:grid-cols-3">
+                {searchResult.candidates.map((candidate) => (
+                  <div
+                    key={candidate.filename}
+                    className="overflow-hidden rounded-lg border border-slate-200 bg-white"
+                  >
+                    <div className="aspect-[4/3] bg-slate-100">
+                      {candidate.previewDataUrl ? (
+                        <img
+                          src={candidate.previewDataUrl}
+                          alt={candidate.title || candidate.filename}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full items-center justify-center text-slate-400">
+                          <ImageIcon size={20} />
+                        </div>
+                      )}
+                    </div>
+                    <div className="space-y-1 p-2">
+                      <Text
+                        className="block text-xs"
+                        ellipsis={{ tooltip: candidate.title }}
+                      >
+                        {candidate.title || candidate.filename}
+                      </Text>
+                      <Text type="secondary" className="block text-[11px]">
+                        {candidate.provider}
+                        {candidate.author ? ` · ${candidate.author}` : ""}
+                      </Text>
+                      <div className="flex items-center gap-1">
+                        <Tag
+                          className="!me-0 text-[10px]"
+                          color={
+                            candidate.licenseTier === "attribution-required"
+                              ? "gold"
+                              : "green"
+                          }
+                        >
+                          {candidate.licenseTier === "attribution-required"
+                            ? "需署名"
+                            : "免署名"}
+                        </Tag>
+                        <Button
+                          size="small"
+                          type="primary"
+                          loading={searchImporting === candidate.filename}
+                          onClick={() =>
+                            void handleImportSearchCandidate(candidate.filename)
+                          }
+                        >
+                          插入
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          ) : (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description="输入关键词后搜索"
+            />
           )}
         </Space>
       </Modal>

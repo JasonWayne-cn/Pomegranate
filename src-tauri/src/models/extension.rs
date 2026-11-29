@@ -163,6 +163,111 @@ pub struct PptMetaSuggestion {
     pub audience: String,
 }
 
+/// 创建作业时的配图绑定（导入后按内容哈希落盘）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptImageAssignmentInput {
+    pub path: String,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub caption: String,
+}
+
+/// 作业配图资产（input/images_manifest.json）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptImageAsset {
+    /// 内容哈希短码，同时是文件名主干
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub bytes: u64,
+    /// 用户原始文件名，用于自动分配与界面提示
+    #[serde(default)]
+    pub original_name: String,
+    #[serde(default)]
+    pub caption: String,
+    /// 来源：user / docx / ai / web
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_text: Option<String>,
+    /// 视觉识别标签
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// 视觉模型建议页
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// 仅返回给前端用于展示，不写入清单
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
+}
+
+/// 网络搜图候选。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptSearchCandidate {
+    pub filename: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub source_page_url: String,
+    #[serde(default)]
+    pub license_name: String,
+    #[serde(default)]
+    pub license_url: String,
+    #[serde(default)]
+    pub license_tier: String,
+    #[serde(default)]
+    pub attribution_text: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_data_url: Option<String>,
+}
+
+/// 一次网络搜图结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptSearchResponse {
+    pub search_id: String,
+    pub target_filename: String,
+    pub candidates: Vec<PptSearchCandidate>,
+}
+
+/// 上传前的图片预览元信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptImagePreview {
+    pub path: String,
+    pub filename: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub data_url: String,
+}
+
 /// PPT 作业输入（前端）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +311,12 @@ pub struct PptJobInput {
     /// 是否优先导出 PowerPoint 原生图表（默认关闭，保持现有版式导出）
     #[serde(default)]
     pub native_charts: Option<bool>,
+    /// 用户在步骤 0 选择、创建作业时一并导入的图片路径
+    #[serde(default)]
+    pub image_paths: Vec<String>,
+    /// 图片与页面的初始绑定
+    #[serde(default)]
+    pub image_assignments: Vec<PptImageAssignmentInput>,
 }
 
 /// PPT 单页内容块（结构化规划的最小单元）
