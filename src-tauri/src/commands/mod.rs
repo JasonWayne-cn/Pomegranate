@@ -41,6 +41,7 @@ pub mod plugin_runtime;
 pub mod plugins;
 pub mod ppt_extension;
 pub mod ppt_template;
+pub mod ppt_web;
 pub mod pptx_spike;
 pub mod print;
 pub mod projects;
@@ -48,6 +49,7 @@ pub mod prompt;
 pub mod push;
 pub mod reminder_sound;
 pub mod research;
+pub mod research_search;
 pub mod search;
 pub mod session;
 // 全局快捷键仅桌面端可用（移动端无此概念）

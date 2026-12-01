@@ -11,6 +11,7 @@ import {
   Alert,
   Button,
   Card,
+  Checkbox,
   Drawer,
   Dropdown,
   Empty,
@@ -61,6 +62,7 @@ import {
   Square,
   Sparkles,
   Trash2,
+  Video,
   Wand2,
 } from "lucide-react";
 import { aiModelApi, folderApi, noteApi } from "@/lib/api";
@@ -99,11 +101,49 @@ import type {
   PptPlanSnapshotEvent,
   PptSlide,
   PptSourceMeta,
+  WebAudioProgress,
+  WebAudioResult,
+  WebDeckMeta,
+  WebTtsVoice,
+  WebVideoProgress,
+  WebVideoResult,
 } from "@/types/extension";
 import type { PptTemplateCatalog } from "@/types/pptTemplate";
+import { pptWebApi } from "@/lib/api/pptWeb";
 
 const { Text, Paragraph } = Typography;
 const PAGE_SIZE = 5;
+
+function formatClock(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return minutes > 0 ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
+}
+
+/** 按中文/英文句末标点拆分口播节拍（每行/每句一步）。 */
+function splitNarrationSentences(text: string): string[] {
+  const parts = text
+    .split(/(?<=[。！？；!?;])|\n+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [text.trim()].filter(Boolean);
+}
+
+/** 中文口播估算秒数（约 4 字/秒）。 */
+function estimateSpeechSeconds(text: string): number {
+  const chars = Array.from(text).filter((ch) => !/\s/.test(ch)).length;
+  return Math.max(2, Math.ceil(chars / 4));
+}
+
+/** 该页实际生效的口播节拍：优先显式 narrations，缺失时按演讲备注拆分。 */
+function effectiveNarrationText(slide: PptSlide): string[] {
+  const explicit = (slide.narrations ?? [])
+    .map((text) => text.trim())
+    .filter(Boolean);
+  return explicit.length > 0
+    ? explicit
+    : splitNarrationSentences(slide.speakerNote ?? "");
+}
 
 function baseName(path: string): string {
   const parts = path.split(/[\\/]/);
@@ -153,7 +193,7 @@ const PPT_STEP_TITLES = [
   "设置与素材",
   "制定大纲",
   "模板预览",
-  "渲染生成",
+  "AI渲染增强",
   "导出",
 ] as const;
 
@@ -173,7 +213,7 @@ const PPT_STEP_META = [
   },
   {
     short: "AI 生成并确认正式草稿",
-    tip: "进入本步骤不会自动生成。选择单候选或三候选后点击「生成预览」，按所选模板与效果逐页渲染，确认后进入导出。",
+    tip: "进入本步骤不会自动生成。选择单候选或三候选后点击「开始生成」，按所选模板与效果逐页渲染；中断后可「继续生成」，全部完成后可「清除草稿」重做。",
   },
   {
     short: "导出可编辑 PPTX",
@@ -371,6 +411,10 @@ function FieldLabel({ label, tip }: { label: string; tip?: string }) {
   );
 }
 
+const RAIL_WIDTH_KEY = "ppt-rail-width";
+const RAIL_MIN = 56;
+const RAIL_MAX = 360;
+
 function StepRail({
   items,
   current,
@@ -392,8 +436,59 @@ function StepRail({
   currentJobId?: string;
   onOpenJob: (job: PptJob) => void;
 }) {
+  // 可左右拖拽调整宽度；宽度持久化到 localStorage。
+  const [width, setWidth] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+    return Number.isFinite(saved) && saved >= RAIL_MIN && saved <= RAIL_MAX
+      ? saved
+      : 176;
+  });
+  const [dragging, setDragging] = useState(false);
+  const showLabels = width >= 140;
+
+  function startDrag(event: { clientX: number; preventDefault: () => void }) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startW = width;
+    setDragging(true);
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.min(
+        RAIL_MAX,
+        Math.max(RAIL_MIN, startW + (startX - ev.clientX)),
+      );
+      setWidth(next);
+      try {
+        localStorage.setItem(RAIL_WIDTH_KEY, String(Math.round(next)));
+      } catch {
+        // 存储不可用不影响拖拽
+      }
+    };
+    const onUp = () => {
+      setDragging(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
   return (
-    <aside className="flex h-full w-14 shrink-0 flex-col gap-1.5 overflow-y-auto border-l border-slate-200 bg-white/70 px-2 py-3 xl:w-44">
+    <aside
+      style={{ width }}
+      className={`relative flex h-full shrink-0 flex-col gap-1.5 overflow-y-auto border-l border-slate-200 bg-white/70 px-2 py-3 ${
+        dragging ? "select-none" : ""
+      }`}
+    >
+      {/* 左缘拖拽手柄：左右拖动调整面板宽度 */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        title="拖动调整流程面板宽度"
+        onPointerDown={startDrag}
+        className={`absolute left-0 top-0 z-10 h-full w-1.5 cursor-col-resize transition-colors ${
+          dragging ? "bg-blue-400/60" : "hover:bg-blue-400/40"
+        }`}
+      />
       <button
         type="button"
         title="新建PPT作业"
@@ -401,7 +496,9 @@ function StepRail({
         className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-2 py-2 text-left text-sm text-blue-600 transition hover:border-blue-300"
       >
         <Plus size={16} className="shrink-0" />
-        <span className="hidden truncate xl:block">新建PPT作业</span>
+        <span className={`truncate ${showLabels ? "" : "hidden"}`}>
+          新建PPT作业
+        </span>
       </button>
       <button
         type="button"
@@ -410,10 +507,14 @@ function StepRail({
         className="flex items-center gap-2 rounded-lg border border-slate-200 px-2 py-2 text-left text-sm text-slate-600 transition hover:border-blue-300 hover:text-blue-600"
       >
         <History size={16} className="shrink-0" />
-        <span className="hidden truncate xl:block">历史PPT作业</span>
+        <span className={`truncate ${showLabels ? "" : "hidden"}`}>
+          历史PPT作业
+        </span>
       </button>
       {recentJobs.length > 0 && (
-        <div className="mb-1 hidden flex-col gap-0.5 xl:flex">
+        <div
+          className={`mb-1 flex-col gap-0.5 ${showLabels ? "flex" : "hidden"}`}
+        >
           {recentJobs.map((record) => (
             <button
               key={record.id}
@@ -430,10 +531,18 @@ function StepRail({
           ))}
         </div>
       )}
-      <div className="mb-0.5 mt-3 hidden border-t border-slate-200 px-2 pt-2 text-xs font-medium text-slate-400 xl:block">
+      <div
+        className={`mb-0.5 mt-3 border-t border-slate-200 px-2 pt-2 text-xs font-medium text-slate-400 ${
+          showLabels ? "block" : "hidden"
+        }`}
+      >
         PPT制作流程
       </div>
-      <div className="mx-1 my-1 border-t border-slate-200 xl:hidden" />
+      <div
+        className={`mx-1 my-1 border-t border-slate-200 ${
+          showLabels ? "hidden" : ""
+        }`}
+      />
       {items.map((item, index) => {
         const done = index < current;
         const isCurrent = index === current;
@@ -462,7 +571,9 @@ function StepRail({
             >
               {done ? <CheckCircle2 size={14} /> : index + 1}
             </span>
-            <span className="hidden min-w-0 flex-1 xl:block">
+            <span
+              className={`min-w-0 flex-1 ${showLabels ? "block" : "hidden"}`}
+            >
               <span className="flex items-center gap-1 text-sm font-medium text-slate-700">
                 <span className="truncate">{item.title}</span>
                 {viewing && !isCurrent && (
@@ -714,6 +825,21 @@ export default function PptPage() {
   const [understandingLoading, setUnderstandingLoading] = useState(false);
   /** 素材/理解阶段的截断与降级提示 */
   const [jobWarnings, setJobWarnings] = useState<string[]>([]);
+  /** 网页演示脚本（P0） */
+  const [webDeck, setWebDeck] = useState<WebDeckMeta | null>(null);
+  const [webLoading, setWebLoading] = useState(false);
+  const [webAudio, setWebAudio] = useState<WebAudioResult | null>(null);
+  const [webAudioLoading, setWebAudioLoading] = useState(false);
+  const [audioProgress, setAudioProgress] = useState<WebAudioProgress | null>(
+    null,
+  );
+  const [audioPaused, setAudioPaused] = useState(false);
+  const [webVideo, setWebVideo] = useState<WebVideoResult | null>(null);
+  const [webVideoLoading, setWebVideoLoading] = useState(false);
+  const [videoProgress, setVideoProgress] = useState<WebVideoProgress | null>(null);
+  const [ttsVoices, setTtsVoices] = useState<WebTtsVoice[]>([]);
+  const [ttsVoice, setTtsVoice] = useState<string | null>(null);
+  const [ttsRate, setTtsRate] = useState(0);
   /** 补充素材文件 manual.md 的路径（存在时显示查看链接） */
   const [manualPath, setManualPath] = useState<string | null>(null);
 
@@ -759,6 +885,8 @@ export default function PptPage() {
   const [plan, setPlan] = useState<PptPlan | null>(null);
   const [planningId, setPlanningId] = useState<string | null>(null);
   const [nativeCharts, setNativeCharts] = useState(false);
+  /** 页内动画：auto = 按 SVG 分组自动入场；none = 仅页切换。 */
+  const [animationMode, setAnimationMode] = useState<"auto" | "none">("auto");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [history, setHistory] = useState<PptJob[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -794,6 +922,14 @@ export default function PptPage() {
   const [planningPaused, setPlanningPaused] = useState(false);
   const [draftProgress, setDraftProgress] = useState<PptDraftPageEvent | null>(null);
   const [draftDoneCount, setDraftDoneCount] = useState(0);
+  const [clearingDraft, setClearingDraft] = useState(false);
+  /** 清除草稿时是否一并删除导出的 PPT / 网页演示（视频）产物。 */
+  const [clearExportedPpt, setClearExportedPpt] = useState(true);
+  const [clearWebOutput, setClearWebOutput] = useState(true);
+  /** 画面来源（网页工程 / 视频 / PPTX 导出共用）：formal / preview。 */
+  const [videoSource, setVideoSource] = useState<"formal" | "preview">(
+    "formal",
+  );
   // 正式生成方式（正式草稿预览步骤）：快速预览固定使用程序化排版
   const [formalMode, setFormalMode] =
     useState<PptDraftGenerationMode>("oneShot");
@@ -1050,6 +1186,13 @@ export default function PptPage() {
       }
     };
   }, [catalog, layoutKey, status?.installed, status?.enabled]);
+
+  useEffect(() => {
+    pptWebApi
+      .ttsVoices()
+      .then(setTtsVoices)
+      .catch(() => setTtsVoices([]));
+  }, []);
 
   const refreshDraftStatus = useCallback(async (jobId: string) => {
     try {
@@ -1426,6 +1569,11 @@ export default function PptPage() {
       register(await listen<PptJobEvent>("ppt-extension://job", onJobEvent));
       register(await listen<PptJobEvent>("ppt-extension://done", onJobEvent));
       register(await listen<PptJobEvent>("ppt-extension://error", onJobEvent));
+      register(
+        await listen<WebVideoProgress>("ppt-web://video-progress", (event) => {
+          setVideoProgress(event.payload);
+        }),
+      );
     })();
     return () => {
       disposed = true;
@@ -1969,10 +2117,17 @@ export default function PptPage() {
     setStyleDirty(false);
     setFormalized(false);
     setJobWarnings([]);
+    setWebDeck(null);
+    setWebAudio(null);
+    setWebVideo(null);
+    setVideoProgress(null);
+    setTtsVoice(null);
+    setTtsRate(0);
     // 新作业从快速预览开始，模板与图表效果留到「效果与模板」步骤再选
     setLayoutId(undefined);
     setChartIds([]);
     setNativeCharts(false);
+    setAnimationMode("auto");
     const requestId = newPlanningId();
     setPlanningId(requestId);
     try {
@@ -2208,6 +2363,11 @@ export default function PptPage() {
       const normalized = await pptExtensionApi.updatePlan(job.id, currentPlan);
       applySavedPlan(normalized);
       setPlanDirty(false);
+      // 刷新 web 元信息，让“大纲/口播已修改”的过期警告立即出现。
+      pptWebApi
+        .getMeta(job.id)
+        .then((meta) => setWebDeck(meta))
+        .catch(() => undefined);
       return normalized;
     } catch (e) {
       message.error(`保存大纲失败：${String(e)}`);
@@ -2241,6 +2401,7 @@ export default function PptPage() {
           layoutId: effectiveLayoutId ?? "",
           chartIds,
           nativeCharts,
+          animationMode,
         });
         setJob(updated);
         setStyleDirty(false);
@@ -2271,6 +2432,7 @@ export default function PptPage() {
         chartIds,
         nativeCharts,
         modelId: modelId ?? null,
+        animationMode,
       });
       setJob(updatedJob);
       setStyleDirty(false);
@@ -2285,6 +2447,44 @@ export default function PptPage() {
       startDraftRender(updatedJob.id, mode);
     } catch (e) {
       message.error(`启动正式生成失败：${String(e)}`);
+    }
+  }
+
+  /** 清除预览与正式草稿，让作业回到「开始生成」前的状态。 */
+  async function handleClearDraft() {
+    if (!job) return;
+    setClearingDraft(true);
+    try {
+      const updated = await pptExtensionApi.clearDraft(job.id, {
+        clearPptx: clearExportedPpt,
+        clearWeb: clearWebOutput,
+      });
+      setJob(updated);
+      renderPurposeRef.current = null;
+      activeRunKindRef.current = null;
+      activePageRef.current = null;
+      setRunning(false);
+      setPaused(false);
+      setFormalized(false);
+      setDraftSvgs({});
+      setDraftDoneCount(0);
+      setSelectedDraftFile(null);
+      setPageCandidates(null);
+      setPageSelection(null);
+      setDraftProgress(null);
+      setDraftStatus(null);
+      setPreviewPages([]);
+      setPreviewSvgs({});
+      setPreviewSelectedFile(null);
+      setPreviewStale(true);
+      setWebDeck(null);
+      setWebAudio(null);
+      setWebVideo(null);
+      message.success("已清除全部草稿，可重新开始生成");
+    } catch (error) {
+      message.error(`清除草稿失败：${String(error)}`);
+    } finally {
+      setClearingDraft(false);
     }
   }
 
@@ -2385,6 +2585,22 @@ export default function PptPage() {
     if (ok) setInlineRegenText("");
   }
 
+  /** 由预览更新：把本页当前文案同步到后端，并按当前文案重新生成本页正式稿。 */
+  async function handleApplyPreviewToFormal(slide: PptSlide) {
+    if (!job) return;
+    try {
+      await pptExtensionApi.patchPlanSlide(job.id, slide);
+      const baseline = planBaselineRef.current;
+      if (baseline) baseline.set(slide.page, slideSignature(slide));
+      recomputePlanDirty(plan);
+    } catch (e) {
+      message.error(`保存本页文案失败：${String(e)}`);
+      return;
+    }
+    const ok = await handleRegeneratePage(slide.page);
+    if (ok) message.success(`P${slide.page} 已按预览文案更新正式稿`);
+  }
+
   async function handleSelectCandidate(index: number) {
     if (!job || !selectedDraftSlide) return;
     try {
@@ -2411,40 +2627,157 @@ export default function PptPage() {
     }
   }
 
+  /** 生成网页工程（预览 + 可选 React 工程；音视频也不再依赖脚本文件）。 */
+  async function handlePrepareWeb() {
+    if (!job) return;
+    setWebLoading(true);
+    try {
+      const deck = await pptWebApi.prepare(job.id, videoSource);
+      setWebDeck(deck);
+      setWebAudio(null);
+      setWebVideo(null);
+      message.success(`已生成网页工程：${deck.chapters.length} 章`);
+    } catch (error) {
+      message.error(`生成网页工程失败：${String(error)}`);
+    } finally {
+      setWebLoading(false);
+    }
+  }
+
+  /** P3：按 step 合成口播音频（Windows 系统 TTS）。 */
+  async function handleSynthesizeAudio() {
+    if (!job) return;
+    setWebAudioLoading(true);
+    setAudioProgress(null);
+    setAudioPaused(false);
+    try {
+      const result = await pptWebApi.synthesizeAudio(
+        job.id,
+        ttsVoice,
+        ttsRate,
+      );
+      setWebAudio(result);
+      if (result.cancelled) {
+        message.info(
+          `已取消合成（本次完成 ${result.synthesized} 段，跳过 ${result.skipped} 段）`,
+        );
+      } else if (result.failed > 0) {
+        message.warning(
+          `音频合成完成：成功 ${result.synthesized}，跳过 ${result.skipped}，失败 ${result.failed}`,
+        );
+      } else {
+        message.success(
+          `音频已合成：${result.synthesized} 段，跳过 ${result.skipped} 段`,
+        );
+      }
+    } catch (error) {
+      message.error(`合成音频失败：${String(error)}`);
+    } finally {
+      setWebAudioLoading(false);
+      setAudioPaused(false);
+    }
+  }
+
+  async function handleCancelAudio() {
+    if (!job) return;
+    try {
+      await pptWebApi.cancelAudio(job.id);
+      message.info("已请求取消合成");
+    } catch (error) {
+      message.error(`取消失败：${String(error)}`);
+    }
+  }
+
+  async function handleTogglePauseAudio() {
+    if (!job) return;
+    try {
+      if (audioPaused) {
+        await pptWebApi.resumeAudio(job.id);
+        setAudioPaused(false);
+        message.success("已继续合成");
+      } else {
+        await pptWebApi.pauseAudio(job.id);
+        setAudioPaused(true);
+        message.info("已暂停：当前句完成后停止推进");
+      }
+    } catch (error) {
+      message.error(`操作失败：${String(error)}`);
+    }
+  }
+
+  /** 方案 B：逐帧渲染网页并合成 mp4。 */
+  async function handleExportVideo() {
+    if (!job) return;
+    setWebVideoLoading(true);
+    setVideoProgress(null);
+    try {
+      const result = await pptWebApi.exportVideo(
+        job.id,
+        exportDir ?? null,
+        videoSource,
+      );
+      setWebVideo(result);
+      message.success(
+        `视频已生成：${result.frames} 帧 / 约 ${formatClock(Math.round(result.durationSeconds))}`,
+      );
+    } catch (error) {
+      message.error(`导出视频失败：${String(error)}`);
+    } finally {
+      setWebVideoLoading(false);
+    }
+  }
+
+  async function handleCancelVideo() {
+    if (!job) return;
+    try {
+      await pptWebApi.cancelVideo(job.id);
+      message.info("已请求取消视频导出");
+    } catch (error) {
+      message.error(`取消失败：${String(error)}`);
+    }
+  }
+
   async function handleExport() {
     if (!job) return;
     if (job.status === "paused") {
       message.warning("生成已暂停，请先继续生成并完成后再导出");
       return;
     }
-    if (!formalized) {
-      message.warning("请先在「渲染生成」生成正式草稿再导出");
-      return;
-    }
-    // 以后端页级指纹状态为准：加页后又删页（内容未变）仍视为可导出。
-    let status = draftStatus;
-    try {
-      status = await pptExtensionApi.draftStatus(job.id);
-      setDraftStatus(status);
-    } catch {
-      // 状态读取失败时退回 formalized 检查，由后端导出前再次把关。
-      status = draftStatus;
-    }
-    if (
-      status &&
-      status.status !== "fresh" &&
-      status.status !== "order_stale"
-    ) {
-      const detail = status.pages
-        .filter((page) => page.status !== "ready")
-        .slice(0, 4)
-        .map(
-          (page) =>
-            `P${String(page.page).padStart(2, "0")} ${page.message}`,
-        )
-        .join("；");
-      message.warning(detail ? `草稿未就绪：${detail}` : "请先生成草稿后再导出");
-      return;
+    if (videoSource === "preview") {
+      if (previewPages.length === 0) {
+        message.warning("请先在「效果与模板」生成模板预览再导出");
+        return;
+      }
+    } else {
+      if (!formalized) {
+        message.warning("请先在「AI渲染增强」生成正式草稿再导出");
+        return;
+      }
+      // 以后端页级指纹状态为准：加页后又删页（内容未变）仍视为可导出。
+      let status = draftStatus;
+      try {
+        status = await pptExtensionApi.draftStatus(job.id);
+        setDraftStatus(status);
+      } catch {
+        // 状态读取失败时退回 formalized 检查，由后端导出前再次把关。
+        status = draftStatus;
+      }
+      if (
+        status &&
+        status.status !== "fresh" &&
+        status.status !== "order_stale"
+      ) {
+        const detail = status.pages
+          .filter((page) => page.status !== "ready")
+          .slice(0, 4)
+          .map(
+            (page) =>
+              `P${String(page.page).padStart(2, "0")} ${page.message}`,
+          )
+          .join("；");
+        message.warning(detail ? `草稿未就绪：${detail}` : "请先生成草稿后再导出");
+        return;
+      }
     }
     setRunning(true);
     setExportLogs([]);
@@ -2453,7 +2786,7 @@ export default function PptPage() {
     setEngineProgress(0);
     setStep(4);
     try {
-      await pptExtensionApi.exportDraft(job.id, exportDir);
+      await pptExtensionApi.exportDraft(job.id, exportDir, videoSource);
     } catch (e) {
       setRunning(false);
       activeRunKindRef.current = null;
@@ -2619,13 +2952,14 @@ export default function PptPage() {
     resumeOptions?: { focusPreview?: boolean },
   ) {
     try {
-      const [nextPlan, options, sources, images] = await Promise.all([
+      const [nextPlan, options, sources, images, webMeta] = await Promise.all([
         pptExtensionApi.getPlan(record.id),
         pptExtensionApi.getJobOptions(record.id).catch(() => null),
         pptExtensionApi
           .jobSources(record.id)
           .catch(() => [] as PptSourceMeta[]),
         pptExtensionApi.listImages(record.id).catch(() => [] as PptImageAsset[]),
+        pptWebApi.getMeta(record.id).catch(() => null),
       ]);
       setJob(record);
       setJobImages(images);
@@ -2639,6 +2973,9 @@ export default function PptPage() {
         .jobWarnings(record.id)
         .then((result) => setJobWarnings(result.warnings ?? []))
         .catch(() => setJobWarnings([]));
+      setWebDeck(webMeta);
+      setWebAudio(null);
+      setWebVideo(null);
       setPlanDirty(false);
       setStyleDirty(false);
       setHistoryOpen(false);
@@ -2651,6 +2988,15 @@ export default function PptPage() {
         }
         if (typeof options.nativeCharts === "boolean") {
           setNativeCharts(options.nativeCharts);
+        }
+        if (options.animationMode === "auto" || options.animationMode === "none") {
+          setAnimationMode(options.animationMode);
+        }
+        if (typeof options.ttsVoice === "string") {
+          setTtsVoice(options.ttsVoice);
+        }
+        if (typeof options.ttsRate === "number") {
+          setTtsRate(options.ttsRate);
         }
         if (typeof options.slideCount === "number") {
           setSlideCount(options.slideCount);
@@ -2727,18 +3073,17 @@ export default function PptPage() {
 
   function handleStepChange(next: number) {
     if (next === viewStep) return;
-    if (busy) {
-      message.info("正在生成中，暂不能切换步骤");
-      return;
-    }
-    // 向后导航：前置条件满足就真正推进流程，否则只读预览。
-    if (next > step) {
+    // 生成中：允许只读浏览其它步骤（仅切换视图），不推进真实流程。
+    if (!busy && next > step) {
       const reachable =
         next <= 1
           ? true
           : next <= 3
             ? !!plan
-            : formalized && !planDirty && !styleDirty;
+            : (formalized ||
+                (videoSource === "preview" && previewPages.length > 0)) &&
+              !planDirty &&
+              !styleDirty;
       if (reachable) {
         setStep(next);
         return;
@@ -2857,6 +3202,27 @@ export default function PptPage() {
     setNativeCharts(next);
     setStyleDirty(true);
     setPreviewStale(true);
+  }
+
+  /** 页内动画开关：立即写回作业选项，仅影响导出。 */
+  async function changeAnimationMode(next: boolean) {
+    const mode: "auto" | "none" = next ? "auto" : "none";
+    const previous = animationMode;
+    setAnimationMode(mode);
+    if (!job) return;
+    try {
+      const updated = await pptExtensionApi.updateJobOptions(job.id, {
+        layoutId: layoutId ?? job.templateId ?? "",
+        chartIds,
+        nativeCharts,
+        modelId: modelId ?? null,
+        animationMode: mode,
+      });
+      setJob(updated);
+    } catch (error) {
+      setAnimationMode(previous);
+      message.error(`保存页内动画设置失败：${String(error)}`);
+    }
   }
 
   const loadHistory = useCallback(async () => {
@@ -2989,6 +3355,7 @@ export default function PptPage() {
     setLayoutId(undefined);
     setChartIds([]);
     setNativeCharts(false);
+    setAnimationMode("auto");
     setPlanDirty(false);
     setStyleDirty(false);
     setFormalized(false);
@@ -3068,16 +3435,6 @@ export default function PptPage() {
     }
   }
 
-  async function handleCancel() {
-    if (!job) return;
-    try {
-      await pptExtensionApi.cancelJob(job.id);
-      message.info("已请求取消");
-    } catch (e) {
-      message.error(String(e));
-    }
-  }
-
   /** 暂停 / 继续 AI 草稿生成（后端在页块边界生效，已完成页保留） */
   async function handleTogglePause() {
     if (!job) return;
@@ -3130,17 +3487,24 @@ export default function PptPage() {
       : (plan?.slides.findIndex((slide) => slide.page === selectedPageNumber) ?? -1);
   const selectedDraftSlide =
     selectedDraftIndex >= 0 ? plan?.slides[selectedDraftIndex] : undefined;
-  // 制定大纲页默认选中第一页，便于直接编辑
+  // 制定大纲 / 模板预览页默认选中第一页，便于直接编辑
   useEffect(() => {
-    if (viewStep !== 1 || !plan?.slides.length || selectedDraftFile) return;
+    if (
+      (viewStep !== 1 && viewStep !== 2) ||
+      !plan?.slides.length ||
+      selectedDraftFile
+    )
+      return;
     setSelectedDraftFile(
       `P${String(plan.slides[0].page).padStart(2, "0")}.svg`,
     );
   }, [viewStep, plan, selectedDraftFile]);
 
-  const previewCandidatePage = previewSelectedFile
-    ? pageFromDraftFile(previewSelectedFile)
-    : previewPages[0]?.page ?? null;
+  const previewCandidatePage = selectedDraftFile
+    ? pageFromDraftFile(selectedDraftFile)
+    : previewSelectedFile
+      ? pageFromDraftFile(previewSelectedFile)
+      : previewPages[0]?.page ?? null;
   const candidatePage =
     viewStep === 2 ? previewCandidatePage : selectedDraftSlide?.page;
 
@@ -3170,12 +3534,32 @@ export default function PptPage() {
   const busy = running || creating || regenerating;
   const previewingFuture = viewStep > step;
   // 预览后续步骤时，隐藏会触发生成/导出的操作，避免误触
-  const previewLock = previewingFuture ? { disabled: true } : {};
+  // 预览后续步骤或生成进行中：大纲编辑字段只读，避免与生成中的写盘冲突；
+  // 仅浏览/切换页面不受影响。
+  const previewLock = previewingFuture || running ? { disabled: true } : {};
 
   // 真实流程推进时，视图自动跟随到该步骤
   useEffect(() => {
     setViewStep(step);
   }, [step]);
+
+  // 监听口播音频合成进度事件。
+  useEffect(() => {
+    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+    void listen<WebAudioProgress>("ppt-web://audio", (event) => {
+      if (currentJobIdRef.current && event.payload.jobId === currentJobIdRef.current) {
+        setAudioProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   // 按内容签名判断大纲是否真的改动（增页后删回不再误判为已修改）。
   useEffect(() => {
@@ -3240,10 +3624,13 @@ export default function PptPage() {
     mode,
     emptyHint,
     showPreview = true,
+    source = "formal",
   }: {
     mode: "preview" | "formal";
     emptyHint: string;
     showPreview?: boolean;
+    /** 视觉来源：模板预览(svg_preview) 或 正式草稿(svg_output)。 */
+    source?: "preview" | "formal";
   }) {
     // 大纲规划中优先展示快照（标题清单/逐页扩展），不必等最终 plan
     const slides =
@@ -3259,8 +3646,9 @@ export default function PptPage() {
       : undefined;
     // 只有当前页文案改动/新增页时才隐藏该页预览；其他页继续显示。
     const activeDirty = activeSlide ? isSlideDirty(activeSlide) : planDirty;
+    const svgMap = source === "preview" ? previewSvgs : draftSvgs;
     const activeSvg =
-      activeFile && !activeDirty ? draftSvgs[activeFile] : undefined;
+      activeFile && !activeDirty ? svgMap[activeFile] : undefined;
     const activeRendering =
       !!activeSlide && running && draftProgress?.page === activeSlide.page;
     return (
@@ -3326,7 +3714,7 @@ export default function PptPage() {
                 renderItem={(slide) => {
                   const file = `P${String(slide.page).padStart(2, "0")}.svg`;
                   const rendered =
-                    !isSlideDirty(slide) && Boolean(draftSvgs[file]);
+                    !isSlideDirty(slide) && Boolean(svgMap[file]);
                   // 评分只属于已渲染且未改动的页面；新增页/改动后不继承旧评分。
                   const selectionEntry = rendered
                     ? pageSelection?.pages.find(
@@ -3516,6 +3904,22 @@ export default function PptPage() {
                       <Tag color="blue">只读预览</Tag>
                     ) : (
                       <Space size={4}>
+                        {source === "formal" && (
+                          <Tooltip title="用预览中修改的文案重新生成此页正式稿（先保存本页文案）">
+                            <Button
+                              size="small"
+                              icon={<Sparkles size={14} />}
+                              loading={regenPage === selectedDraftSlide.page}
+                              onClick={() =>
+                                void handleApplyPreviewToFormal(
+                                  selectedDraftSlide,
+                                )
+                              }
+                            >
+                              由预览更新
+                            </Button>
+                          </Tooltip>
+                        )}
                         <Tooltip title="在当前页之后新增一页">
                           <Button
                             icon={<Plus size={14} />}
@@ -3620,6 +4024,73 @@ export default function PptPage() {
                     </div>
                     <div>
                       <FieldLabel
+                        label="演讲备注（PPT）"
+                        tip="写入 PPT 的演讲者备注；同时也是口播稿的默认来源。"
+                      />
+                      <Input.TextArea
+                        rows={2}
+                        value={selectedDraftSlide.speakerNote ?? ""}
+                        {...previewLock}
+                        onChange={(event) =>
+                          updateSlide(selectedDraftIndex, {
+                            speakerNote: event.target.value,
+                          })
+                        }
+                        placeholder="例如：这页先讲输入边界，再说明三项输出…"
+                      />
+                    </div>
+                    {(source === "preview" || mode === "formal") && (
+                    <div>
+                      <FieldLabel
+                        label="语音讲稿（每行一步，可编辑）"
+                        tip="驱动本页语音合成/视频口播；留空则按上方演讲备注自动拆分。"
+                      />
+                      <Input.TextArea
+                        rows={3}
+                        value={effectiveNarrationText(selectedDraftSlide).join(
+                          "\n",
+                        )}
+                        {...previewLock}
+                        onChange={(event) =>
+                          updateSlide(selectedDraftIndex, {
+                            narrations: event.target.value
+                              .split("\n")
+                              .map((value) => value.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                        placeholder={"第一句口播\n第二句口播\n（留空则按上方演讲备注自动拆分）"}
+                      />
+                      <Space size={8} className="mt-1" wrap>
+                        <Button
+                          size="small"
+                          disabled={
+                            previewingFuture ||
+                            !(selectedDraftSlide.speakerNote ?? "").trim()
+                          }
+                          onClick={() =>
+                            updateSlide(selectedDraftIndex, {
+                              narrations: splitNarrationSentences(
+                                selectedDraftSlide.speakerNote ?? "",
+                              ),
+                            })
+                          }
+                        >
+                          按演讲备注拆分
+                        </Button>
+                        <Text type="secondary" className="text-xs">
+                          {effectiveNarrationText(selectedDraftSlide).length} 步 · 约{" "}
+                          {effectiveNarrationText(selectedDraftSlide).reduce(
+                            (sum, text) => sum + estimateSpeechSeconds(text),
+                            0,
+                          )}{" "}
+                          秒
+                        </Text>
+                      </Space>
+                    </div>
+                    )}
+                    <div>
+                      <FieldLabel
                         label="本页配图"
                         tip="为本页添加用户配图；生成时会自动选择全幅、分栏或网格版式，导出时嵌入 PPT。"
                       />
@@ -3644,12 +4115,10 @@ export default function PptPage() {
                                   <ImageIcon size={18} />
                                 </div>
                               )}
-                              <Button
-                                size="small"
-                                danger
-                                type="primary"
-                                icon={<Trash2 size={12} />}
-                                className="absolute right-1 top-1 h-6 min-w-6 px-1 opacity-0 transition group-hover:opacity-100"
+                              <button
+                                type="button"
+                                title="删除本页该配图"
+                                aria-label="删除本页该配图"
                                 disabled={previewingFuture}
                                 onClick={() =>
                                   void handleRemoveSlideImage(
@@ -3657,7 +4126,10 @@ export default function PptPage() {
                                     name,
                                   )
                                 }
-                              />
+                                className="absolute right-1 top-1 z-10 flex h-6 w-6 items-center justify-center rounded-full bg-red-500 text-white shadow-md transition hover:bg-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <Trash2 size={13} />
+                              </button>
                             </div>
                           );
                         })}
@@ -3712,12 +4184,6 @@ export default function PptPage() {
     ...(job && manualPath ? [{ key: "manual", kind: "manual" as const }] : []),
   ];
 
-  const previewActiveFile =
-    previewSelectedFile ?? previewPages[0]?.file ?? null;
-  const previewActiveSvg = previewActiveFile
-    ? previewSvgs[previewActiveFile]
-    : undefined;
-
   const displayImages: PptImageCardItem[] = job
     ? jobImages.map((item) => ({
         id: item.id,
@@ -3743,6 +4209,22 @@ export default function PptPage() {
         page: item.page,
         previewDataUrl: item.dataUrl,
       }));
+
+  const totalDraftPages = plan?.slides.length ?? 0;
+  const hasAnyFormalDraft = draftDoneCount > 0;
+  // 清除草稿同时覆盖模板预览与正式草稿，因此预览页也算“有草稿”。
+  const hasAnyDraft = hasAnyFormalDraft || previewPages.length > 0;
+  const allDraftsDone =
+    totalDraftPages > 0 && draftDoneCount >= totalDraftPages;
+  const draftPrimaryLabel = running
+    ? "生成中"
+    : job?.status === "paused"
+      ? "继续生成"
+      : !hasAnyFormalDraft
+        ? "开始生成"
+        : allDraftsDone
+          ? "已全部生成"
+          : "继续生成";
 
   const stepItems: StepRailItem[] = [
     {
@@ -4700,9 +5182,12 @@ export default function PptPage() {
           title={
             <StepTitle
               title={
-                selectedLayoutLabel
+                (selectedLayoutLabel
                   ? `模板预览 · ${selectedLayoutLabel}`
-                  : "模板预览 · 中性"
+                  : "模板预览 · 中性") +
+                (pendingLayoutId !== layoutId
+                  ? `　待应用：${pendingLayoutLabel || "中性"}`
+                  : "")
               }
               short={PPT_STEP_META[2].short}
               tip={PPT_STEP_META[2].tip}
@@ -4720,267 +5205,183 @@ export default function PptPage() {
             </Space>
           }
         >
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1fr)]">
-            {/* 左：模板列表 */}
-            <div className="max-h-[560px] overflow-y-auto rounded-md border border-slate-200">
-              <button
-                type="button"
-                disabled={previewingFuture || running}
-                onClick={() => changeLayout(undefined)}
-                className={`flex w-full items-center gap-2 border-b border-slate-100 px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-70 ${
-                  !pendingLayoutId ? "bg-blue-50" : "hover:bg-slate-50"
-                }`}
-              >
-                <span className="flex h-8 w-12 shrink-0 items-center justify-center rounded bg-slate-100 text-xs text-slate-500">
-                  中性
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1">
-                    <span className="block truncate text-sm">不使用模板</span>
-                    {!layoutId && (
-                      <Tag color="blue" className="!mr-0">
-                        已应用
-                      </Tag>
-                    )}
-                  </span>
-                  <span className="block truncate text-xs text-slate-500">
-                    内置结构与配色
-                  </span>
-                </span>
-              </button>
-              {layoutOptions.map((option) => {
-                const selected = pendingLayoutId === option.value;
-                const applied = layoutId === option.value;
-                const preview = layoutPreviews[option.value];
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    disabled={previewingFuture || running}
-                    onClick={() =>
-                      changeLayout(selected ? undefined : option.value)
-                    }
-                    className={`flex w-full items-center gap-2 border-b border-slate-100 px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-70 ${
-                      selected ? "bg-blue-50" : "hover:bg-slate-50"
-                    }`}
-                  >
-                    <span className="flex h-8 w-12 shrink-0 items-center justify-center overflow-hidden rounded bg-slate-50">
-                      {preview ? (
-                        <img
-                          src={svgDataUrl(preview)}
-                          alt={option.label}
-                          className="h-full w-full object-contain"
-                        />
-                      ) : (
-                        <span className="text-[10px] text-slate-400">
-                          {previewFailed[option.value] ? "无图" : "…"}
+          <div className="space-y-3">
+            {/* 工具栏：模板下拉 + 应用此模板（位于图表模板之前） */}
+            <div className="flex flex-wrap items-center gap-3 rounded-md border border-slate-200 px-3 py-2">
+              <Text className="shrink-0 text-sm">页面模板</Text>
+              <Select
+                className="min-w-[225px] max-w-[315px]"
+                listHeight={420}
+                popupMatchSelectWidth={false}
+                value={pendingLayoutId ?? ""}
+                onChange={(value) =>
+                  changeLayout(value ? String(value) : undefined)
+                }
+                disabled={running || previewingFuture}
+                optionFilterProp="label"
+                options={[
+                  {
+                    value: "",
+                    label: "不使用模板（中性）",
+                    description: "内置结构与配色",
+                  },
+                  ...layoutOptions.map((option) => ({
+                    value: option.value,
+                    label: option.label,
+                    description: option.description,
+                  })),
+                ]}
+                optionRender={(option) => {
+                  const value = String(option.value ?? "");
+                  const preview = layoutPreviews[value];
+                  const description = (option.data as { description?: string })
+                    .description;
+                  return (
+                    <div className="flex items-start gap-3 py-2">
+                      <span className="flex h-24 w-40 shrink-0 items-center justify-center overflow-hidden rounded border border-slate-100 bg-slate-50">
+                        {preview ? (
+                          <img
+                            src={svgDataUrl(preview)}
+                            alt=""
+                            className="h-full w-full object-contain"
+                          />
+                        ) : (
+                          <span className="text-xs text-slate-400">
+                            {value && previewFailed[value] ? "无图" : "…"}
+                          </span>
+                        )}
+                      </span>
+                      <span className="w-40 shrink-0">
+                        <span className="block truncate text-sm text-slate-700">
+                          {String(option.label)}
                         </span>
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1">
-                        <span className="truncate text-sm">{option.label}</span>
-                        {option.source === "user" && (
-                          <Tag color="green" className="!mr-0">
-                            用户
-                          </Tag>
-                        )}
-                        {applied && (
-                          <Tag color="blue" className="!mr-0">
-                            已应用
-                          </Tag>
+                        {description && (
+                          <span className="mt-0.5 line-clamp-3 break-words text-xs text-slate-400">
+                            {description}
+                          </span>
                         )}
                       </span>
-                      <span className="block truncate text-xs text-slate-500">
-                        {option.description ||
-                          (option.support?.supportsStructured
-                            ? `结构化占位 ${option.support.structured} 页`
-                            : "")}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
-              {layoutOptions.length === 0 && (
-                <div className="px-3 py-2 text-xs text-amber-600">
-                  扩展包未提供版式索引，将使用内置渲染器。
-                </div>
-              )}
-              <div className="sticky bottom-0 border-t border-slate-100 bg-white/95 p-2">
+                    </div>
+                  );
+                }}
+              />
+              {pendingLayoutId !== layoutId ? (
                 <Button
-                  block
-                  size="small"
                   type="primary"
-                  disabled={
-                    running || previewingFuture || pendingLayoutId === layoutId
-                  }
+                  disabled={running || previewingFuture}
                   onClick={applyPendingLayout}
                 >
                   应用此模板
                 </Button>
-                {pendingLayoutId !== layoutId && (
-                  <Text type="secondary" className="mt-1 block text-xs">
-                    已选择「{pendingLayoutLabel || "中性"}」，应用后生效
-                  </Text>
-                )}
-              </div>
+              ) : (
+                <Button disabled>已应用</Button>
+              )}
+              <Text className="shrink-0 text-sm">图表模板</Text>
+              <Select
+                mode="multiple"
+                allowClear
+                className="min-w-[180px] max-w-[320px] flex-1"
+                placeholder={
+                  chartOptions.length ? "选择图表模板（可选）" : "无图表索引"
+                }
+                options={chartOptions}
+                value={chartIds}
+                onChange={changeChartIds}
+                disabled={running}
+                optionFilterProp="label"
+                optionRender={(option) => {
+                  const data = option.data as {
+                    label: string;
+                    description?: string;
+                  };
+                  return (
+                    <div className="py-0.5">
+                      <div>{data.label}</div>
+                      {data.description && (
+                        <div className="text-xs text-slate-500">
+                          {data.description}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }}
+              />
+              <Tooltip title="开启后优先用 python-pptx 生成可编辑图表；图表页可能不沿用版式模板">
+                <span className="flex shrink-0 items-center gap-1 text-xs text-slate-500">
+                  原生图表
+                  <Switch
+                    size="small"
+                    checked={nativeCharts}
+                    onChange={changeNativeCharts}
+                    disabled={running || previewingFuture}
+                  />
+                </span>
+              </Tooltip>
+              <Button
+                className="ml-auto"
+                type="primary"
+                size="large"
+                icon={<Sparkles size={16} />}
+                loading={previewLoading && running}
+                disabled={running || previewingFuture || !job}
+                onClick={() => void handleTemplatePreview()}
+              >
+                模板生成预览
+              </Button>
             </div>
 
-            {/* 右：模板生成预览 */}
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center gap-3 rounded-md border border-slate-200 px-3 py-2">
-                <Text strong className="shrink-0">
-                  {selectedLayoutLabel ?? "中性"}
-                </Text>
-                <Text className="shrink-0 text-sm">图表模板</Text>
-                <Select
-                  mode="multiple"
-                  allowClear
-                  className="min-w-[180px] max-w-[320px] flex-1"
-                  placeholder={
-                    chartOptions.length ? "选择图表模板（可选）" : "无图表索引"
-                  }
-                  options={chartOptions}
-                  value={chartIds}
-                  onChange={changeChartIds}
-                  disabled={running}
-                  optionFilterProp="label"
-                  optionRender={(option) => {
-                    const data = option.data as {
-                      label: string;
-                      description?: string;
-                    };
-                    return (
-                      <div className="py-0.5">
-                        <div>{data.label}</div>
-                        {data.description && (
-                          <div className="text-xs text-slate-500">
-                            {data.description}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }}
-                />
-                <Tooltip title="开启后优先用 python-pptx 生成可编辑图表；图表页可能不沿用版式模板">
-                  <span className="flex shrink-0 items-center gap-1 text-xs text-slate-500">
-                    原生图表
-                    <Switch
-                      size="small"
-                      checked={nativeCharts}
-                      onChange={changeNativeCharts}
-                      disabled={running || previewingFuture}
-                    />
-                  </span>
-                </Tooltip>
-                <Button
-                  className="ml-auto"
-                  type="primary"
-                  size="large"
-                  icon={<Sparkles size={16} />}
-                  loading={previewLoading && running}
-                  disabled={running || previewingFuture || !job}
-                  onClick={() => void handleTemplatePreview()}
-                >
-                  模板生成预览
-                </Button>
-              </div>
+            {styleDirty && job && !running && (
+              <Alert
+                type="warning"
+                showIcon
+                message="模板或效果已修改"
+                description="点击「模板生成预览」按新模板刷新；正式草稿需在下一步重新生成。"
+              />
+            )}
 
-              {styleDirty && job && !running && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="模板或效果已修改"
-                  description="点击「模板生成预览」按新模板刷新；正式草稿需在下一步重新生成。"
-                />
-              )}
+            {/* 与 AI渲染增强 一致：复用工作区（源=模板预览），含预览 + 逐页编辑 + 语音讲稿 */}
+            {renderDraftWorkspace({
+              mode: "preview",
+              source: "preview",
+              showPreview: true,
+              emptyHint: "选择模板后点击「模板生成预览」查看效果",
+            })}
 
-              <div className="flex min-h-[320px] items-center justify-center rounded-md border border-slate-200 bg-slate-50 p-2">
-                {previewLoading ? (
-                  <Text type="secondary">正在生成模板预览…</Text>
-                ) : previewActiveSvg ? (
-                  <img
-                    src={svgDataUrl(previewActiveSvg)}
-                    alt="模板预览"
-                    className="max-h-[420px] w-full object-contain"
-                  />
-                ) : (
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description="选择模板后点击「模板生成预览」查看效果"
-                  />
-                )}
-              </div>
-
-              {previewPages.length > 1 && (
-                <div className="flex flex-wrap gap-1">
-                  {previewPages.map((page) => (
+            {pageCandidates && pageCandidates.candidates.length > 1 && (
+              <Card size="small" loading={candidateLoading} title="页面候选">
+                <div className="grid grid-cols-3 gap-2">
+                  {pageCandidates.candidates.map((candidate) => (
                     <button
-                      key={page.file}
+                      key={candidate.index}
                       type="button"
-                      onClick={() => setPreviewSelectedFile(page.file)}
-                      className={`rounded border px-2 py-0.5 text-xs ${
-                        previewActiveFile === page.file
-                          ? "border-blue-500 bg-blue-50 text-blue-600"
-                          : "border-slate-200 text-slate-600 hover:border-blue-300"
+                      disabled={previewingFuture || running}
+                      onClick={() => void handleSelectCandidate(candidate.index)}
+                      className={`rounded border p-1 text-left disabled:cursor-not-allowed disabled:opacity-70 ${
+                        candidate.index === pageCandidates.selected
+                          ? "border-blue-500 ring-2 ring-blue-200"
+                          : "border-slate-200"
                       }`}
                     >
-                      P{page.page}
+                      <img
+                        src={svgDataUrl(candidate.svg)}
+                        alt={candidate.motif}
+                        className="w-full"
+                      />
+                      <div className="mt-1 flex items-center justify-between text-xs">
+                        <Tooltip title={candidate.note || undefined}>
+                          <span className="truncate">
+                            {candidate.label || candidate.motif}
+                          </span>
+                        </Tooltip>
+                        <Tag color={candidate.score >= 70 ? "green" : "gold"}>
+                          {candidate.score}
+                        </Tag>
+                      </div>
                     </button>
                   ))}
                 </div>
-              )}
-
-              <Text type="secondary" className="text-xs">
-                {previewStale
-                  ? "模板已改，预览为旧版本"
-                  : "模板生成预览只写入 svg_preview，不影响正式草稿。"}
-              </Text>
-
-              {pageCandidates && pageCandidates.candidates.length > 1 && (
-                <Card
-                  size="small"
-                  loading={candidateLoading}
-                  title="页面候选"
-                >
-                  <div className="grid grid-cols-3 gap-2">
-                    {pageCandidates.candidates.map((candidate) => (
-                      <button
-                        key={candidate.index}
-                        type="button"
-                        disabled={previewingFuture || running}
-                        onClick={() =>
-                          void handleSelectCandidate(candidate.index)
-                        }
-                        className={`rounded border p-1 text-left disabled:cursor-not-allowed disabled:opacity-70 ${
-                          candidate.index === pageCandidates.selected
-                            ? "border-blue-500 ring-2 ring-blue-200"
-                            : "border-slate-200"
-                        }`}
-                      >
-                        <img
-                          src={svgDataUrl(candidate.svg)}
-                          alt={candidate.motif}
-                          className="w-full"
-                        />
-                        <div className="mt-1 flex items-center justify-between text-xs">
-                          <Tooltip title={candidate.note || undefined}>
-                            <span className="truncate">
-                              {candidate.label || candidate.motif}
-                            </span>
-                          </Tooltip>
-                          <Tag
-                            color={candidate.score >= 70 ? "green" : "gold"}
-                          >
-                            {candidate.score}
-                          </Tag>
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </Card>
-              )}
-            </div>
+              </Card>
+            )}
           </div>
           <StepLogPanel
             title="模板预览日志"
@@ -4996,7 +5397,7 @@ export default function PptPage() {
           className="mt-4"
           title={
             <StepTitle
-              title="渲染生成"
+              title="AI渲染增强"
               short={PPT_STEP_META[3].short}
               tip={PPT_STEP_META[3].tip}
             />
@@ -5033,25 +5434,67 @@ export default function PptPage() {
                   : "每页生成 1 个候选，速度与质量平衡"}
               </Text>
               {job?.status === "paused" && <Tag color="gold">已暂停</Tag>}
+              <Text type="secondary" className="ml-auto text-xs">
+                已完成 {draftDoneCount}/{totalDraftPages || "-"} 页
+              </Text>
               <Button
-                className="ml-auto"
                 type="primary"
                 size="large"
                 icon={<Sparkles size={16} />}
                 loading={running}
-                disabled={previewingFuture}
+                disabled={
+                  previewingFuture ||
+                  (allDraftsDone && job?.status !== "paused")
+                }
                 onClick={() => void handleRenderFormal()}
               >
-                {job?.status === "paused"
-                  ? "继续生成"
-                  : formalized
-                    ? "重新生成预览"
-                    : "生成预览"}
+                {draftPrimaryLabel}
               </Button>
+              <Popconfirm
+                title="清除全部草稿？"
+                description={
+                  <div className="w-64 space-y-2">
+                    <div>
+                      将删除预览与正式草稿、候选与草稿指纹；素材、大纲与素材理解会保留。
+                    </div>
+                    <Checkbox
+                      checked={clearExportedPpt}
+                      onChange={(event) =>
+                        setClearExportedPpt(event.target.checked)
+                      }
+                    >
+                      同时删除已导出的 PPT
+                    </Checkbox>
+                    <Checkbox
+                      checked={clearWebOutput}
+                      onChange={(event) =>
+                        setClearWebOutput(event.target.checked)
+                      }
+                    >
+                      同时删除网页演示/视频产物
+                    </Checkbox>
+                  </div>
+                }
+                okText="清除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                disabled={!hasAnyDraft || running || previewingFuture}
+                onConfirm={() => void handleClearDraft()}
+              >
+                <Button
+                  danger
+                  size="large"
+                  icon={<Trash2 size={16} />}
+                  loading={clearingDraft}
+                  disabled={!hasAnyDraft || running || previewingFuture}
+                >
+                  清除草稿
+                </Button>
+              </Popconfirm>
             </div>
             {renderDraftWorkspace({
               mode: "formal",
-              emptyHint: "选择生成方式后点击「生成预览」开始渲染",
+              emptyHint: "选择生成方式后点击「开始生成」开始渲染",
             })}
             <StepLogPanel
               title="正式草稿日志"
@@ -5075,7 +5518,7 @@ export default function PptPage() {
       {viewStep === 3 && !(job || running || formalized) && (
         <StepPreviewPlaceholder
           step={3}
-          description="先完成「设置与素材」并生成大纲；进入本步骤后选择生成方式，点击「生成预览」按正式模板逐页渲染草稿，确认后再进入导出。"
+          description="先完成「设置与素材」并生成大纲；进入本步骤后选择生成方式，点击「开始生成」按正式模板逐页渲染草稿，确认后再进入导出。"
           hints={["选择生成方式", "正式模板逐页预览", "确认后进入导出"]}
         />
       )}
@@ -5083,151 +5526,447 @@ export default function PptPage() {
       {viewStep === 4 && (running || job) && (
         <Card
           className="mt-4"
-          title={running ? "正在导出 PPTX" : "导出 PPTX"}
+          title="导出网页工程、音视频、PPTX文件"
           extra={
-            <Space size={8} wrap>
+            <Space size={8}>
               <ModelPicker
                 models={models}
                 value={modelId}
                 onChange={setModelId}
                 disabled={busy}
               />
-              {running ? (
-                <Button
-                  danger
-                  size="small"
-                  icon={<Square size={14} />}
-                  onClick={() => void handleCancel()}
-                >
-                  取消导出
-                </Button>
-              ) : (
-                previewingFuture && <Tag color="blue">只读预览</Tag>
-              )}
+              <Segmented
+                size="small"
+                value={videoSource}
+                onChange={(value) =>
+                  setVideoSource(value as "formal" | "preview")
+                }
+                disabled={!job || previewingFuture || webLoading}
+                options={[
+                  {
+                    value: "formal",
+                    label: (
+                      <Tooltip title="按正式草稿渲染网页/视频；需先在「AI渲染增强」生成正式草稿">
+                        <span>正式草稿</span>
+                      </Tooltip>
+                    ),
+                    disabled: !(
+                      formalized || Object.keys(draftSvgs).length > 0
+                    ),
+                  },
+                  {
+                    value: "preview",
+                    label: (
+                      <Tooltip title="按模板预览稿渲染网页/视频；需先在「模板预览」生成预览">
+                        <span>模板预览</span>
+                      </Tooltip>
+                    ),
+                    disabled: previewPages.length === 0,
+                  },
+                ]}
+              />
             </Space>
           }
         >
-          <Space direction="vertical" size="middle" className="w-full">
-            <Progress
-              percent={progressPercent}
-              status={
-                running
-                  ? "active"
-                  : job?.status === "failed"
-                    ? "exception"
-                    : "normal"
-              }
-            />
-            {!formalized && !running && (
-              <Alert
-                type="warning"
-                showIcon
-                message="当前是程序化预览草稿"
-                description="建议先在「渲染生成」生成正式草稿再导出；也可以直接导出当前程序化排版的结果。"
-              />
-            )}
-            {!running &&
-              draftStatus &&
-              draftStatus.status !== "fresh" &&
-              draftStatus.status !== "order_stale" && (
-                <Alert
-                  type="warning"
-                  showIcon
-                  message="草稿未就绪"
-                  description={
-                    draftStatus.pages
-                      .filter((page) => page.status !== "ready")
-                      .slice(0, 6)
-                      .map(
-                        (page) =>
-                          `P${String(page.page).padStart(2, "0")} ${page.message}`,
-                      )
-                      .join("；") || "请先在「渲染生成」生成正式草稿"
+          <Space direction="vertical" size="small" className="w-full">
+            <div className="flex flex-wrap items-center gap-2">
+              <Text type="secondary" className="text-xs">
+                按所选画面来源生成网页工程
+              </Text>
+              {webDeck && (
+                <Space size={8} wrap>
+                  <Tag color="blue">{webDeck.chapters.length} 章</Tag>
+                  <Tag>
+                    {webDeck.chapters.reduce(
+                      (total, chapter) => total + chapter.steps,
+                      0,
+                    )}{" "}
+                    步
+                  </Tag>
+                  <Tag>约 {formatClock(webDeck.totalSeconds)}</Tag>
+                  {webDeck.visualSource === "formal" && (
+                    <Tag color="green">按正式草稿渲染</Tag>
+                  )}
+                  {webDeck.visualSource === "preview" && (
+                    <Tag color="gold">按预览稿渲染</Tag>
+                  )}
+                  {webDeck.animation?.enabled && (
+                    <Tag color="blue">页内动画</Tag>
+                  )}
+                  {webDeck.capacity.truncated && (
+                    <Tag color="orange">理解阶段有截断</Tag>
+                  )}
+                </Space>
+              )}
+              <Space size={8} wrap className="ml-auto">
+                <Button
+                  size="small"
+                  icon={<Sparkles size={14} />}
+                  loading={webLoading}
+                  disabled={!job || previewingFuture}
+                  onClick={() => void handlePrepareWeb()}
+                >
+                  生成网页工程
+                </Button>
+                <Tooltip title="打开自包含网页预览（视频帧渲染面）。自动播放：打开网页预览后按 A（或地址加 ?auto=1），按音频结束自动推进；按 ← → 手动切换。">
+                  <Button
+                    size="small"
+                    type="primary"
+                    style={{ width: 150 }}
+                    icon={<Eye size={14} />}
+                    disabled={!webDeck}
+                    onClick={() => {
+                      if (webDeck) void openPath(webDeck.files.previewPath);
+                    }}
+                  >
+                    打开网页预览
+                  </Button>
+                </Tooltip>
+              </Space>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Text type="secondary" className="text-xs">
+                为网页工程和PPT添加语音
+              </Text>
+              <Text className="text-xs">音色</Text>
+                  <Select
+                    size="small"
+                    allowClear
+                    value={ttsVoice ?? undefined}
+                    placeholder="系统默认"
+                    style={{ minWidth: 220 }}
+                    disabled={webAudioLoading || webVideoLoading}
+                    onChange={(value) => {
+                      const next = value ?? null;
+                      setTtsVoice(next);
+                      setWebAudio(null);
+                      if (job) {
+                        void pptWebApi
+                          .setTtsConfig(job.id, next, ttsRate)
+                          .catch(() => undefined);
+                      }
+                    }}
+                    options={[
+                      {
+                        label: "本地（系统）",
+                        options: ttsVoices
+                          .filter(
+                            (voice) =>
+                              voice.enabled && voice.kind !== "online",
+                          )
+                          .map((voice) => ({
+                            value: voice.name,
+                            label: `${voice.name}（${voice.culture}）`,
+                          })),
+                      },
+                      {
+                        label: "在线（Edge 神经语音）",
+                        options: ttsVoices
+                          .filter(
+                            (voice) =>
+                              voice.enabled && voice.kind === "online",
+                          )
+                          .map((voice) => ({
+                            value: voice.name,
+                            label: `${voice.name}（${voice.culture}）`,
+                          })),
+                      },
+                    ].filter((group) => group.options.length > 0)}
+                  />
+                  <Text className="text-xs">语速</Text>
+                  <Select
+                    size="small"
+                    style={{ width: 92 }}
+                    value={
+                      ttsRate >= 5 ? "fast" : ttsRate >= 2 ? "slight" : "normal"
+                    }
+                    disabled={webAudioLoading || webVideoLoading}
+                    onChange={(value) => {
+                      const next =
+                        value === "fast" ? 6 : value === "slight" ? 3 : 0;
+                      setTtsRate(next);
+                      setWebAudio(null);
+                      if (job) {
+                        void pptWebApi
+                          .setTtsConfig(job.id, ttsVoice, next)
+                          .catch(() => undefined);
+                      }
+                    }}
+                    options={[
+                      { value: "fast", label: "快" },
+                      { value: "slight", label: "稍快" },
+                      { value: "normal", label: "正常" },
+                    ]}
+                  />
+                  <div className="ml-auto flex items-center gap-2">
+                    <Button
+                      size="small"
+                      icon={<Play size={14} />}
+                      loading={webAudioLoading}
+                      disabled={webVideoLoading}
+                      onClick={() => void handleSynthesizeAudio()}
+                    >
+                      合成口播音频
+                    </Button>
+                    <Tooltip title="把当前网页工程导出为 mp4；需已合成口播音频">
+                      <Button
+                        size="small"
+                        type="primary"
+                        style={{ width: 150 }}
+                        icon={<Video size={14} />}
+                        loading={webVideoLoading}
+                        disabled={!webDeck}
+                        onClick={() => void handleExportVideo()}
+                      >
+                        导出视频
+                      </Button>
+                    </Tooltip>
+                  </div>
+                </div>
+                {webAudioLoading && (
+                  <div className="space-y-1 rounded-md border border-slate-200 bg-slate-50 p-2">
+                    <Progress
+                      size="small"
+                      percent={
+                        audioProgress && audioProgress.total > 0
+                          ? Math.round(
+                              (audioProgress.done / audioProgress.total) * 100,
+                            )
+                          : 0
+                      }
+                      status={audioPaused ? "normal" : "active"}
+                    />
+                    <Text type="secondary" className="block text-xs">
+                      {audioPaused ? "已暂停" : "正在合成口播音频"}：
+                      {audioProgress
+                        ? `${audioProgress.done}/${audioProgress.total}（成功 ${audioProgress.synthesized} · 跳过 ${audioProgress.skipped} · 失败 ${audioProgress.failed}）`
+                        : "准备中…"}
+                    </Text>
+                    <Space size={8} wrap>
+                      <Button
+                        size="small"
+                        icon={
+                          audioPaused ? (
+                            <Play size={14} />
+                          ) : (
+                            <Pause size={14} />
+                          )
+                        }
+                        onClick={() => void handleTogglePauseAudio()}
+                      >
+                        {audioPaused ? "继续" : "暂停"}
+                      </Button>
+                      <Button
+                        size="small"
+                        danger
+                        onClick={() => void handleCancelAudio()}
+                      >
+                        取消合成
+                      </Button>
+                    </Space>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Text type="secondary" className="text-xs">
+                    可直接导出PPTX文件，无需先建网页工程
+                  </Text>
+                  <Text className="shrink-0 text-xs">导出目录</Text>
+                  <Space.Compact className="min-w-[240px] flex-1">
+                    <Input
+                      value={exportDir ?? ""}
+                      readOnly
+                      placeholder="默认保存在作业目录的 output/ 下"
+                    />
+                    <Button
+                      icon={<FolderOpen size={14} />}
+                      disabled={running || previewingFuture}
+                      onClick={() => void pickExportDir()}
+                    >
+                      选择
+                    </Button>
+                  </Space.Compact>
+                  <Tooltip title="导出时按 SVG 顶层分组依次入场。需要草稿包含 <g id> 分组：新生成的草稿会自动分组，旧草稿请重新生成后再启用。">
+                    <span className="flex items-center gap-1 text-xs text-slate-500">
+                      页内动画
+                      <Switch
+                        size="small"
+                        checked={animationMode === "auto"}
+                        onChange={(checked) => void changeAnimationMode(checked)}
+                        disabled={running || previewingFuture}
+                      />
+                    </span>
+                  </Tooltip>
+                  <Button
+                    size="small"
+                    type="primary"
+                    style={{ width: 150 }}
+                    icon={<Download size={14} />}
+                    disabled={
+                      running ||
+                      (previewingFuture &&
+                        !(
+                          videoSource === "preview" &&
+                          previewPages.length > 0
+                        ))
+                    }
+                    onClick={() => void handleExport()}
+                  >
+                    {job?.stage === "done" ? "重新导出 PPTX" : "导出 PPTX"}
+                  </Button>
+                </div>
+                <Progress
+                  percent={progressPercent}
+                  status={
+                    running
+                      ? "active"
+                      : job?.status === "failed"
+                        ? "exception"
+                        : "normal"
                   }
                 />
-              )}
-            {jobImages.length > 0 && (
-              <Alert
-                type="info"
-                showIcon
-                message={`本册含 ${jobImages.length} 张配图`}
-                description={`已绑定 ${jobImages.filter((item) => item.page != null).length} 页；导出时会嵌入 PPT 媒体。`}
-              />
-            )}
-            <div>
-              <Text className="mb-1 block">导出目录</Text>
-              <Space.Compact className="w-full">
-                <Input
-                  value={exportDir ?? ""}
-                  readOnly
-                  placeholder="默认保存在作业目录的 output/ 下"
-                />
-                <Button
-                  icon={<FolderOpen size={14} />}
-                  disabled={running || previewingFuture}
-                  onClick={() => void pickExportDir()}
-                >
-                  选择
-                </Button>
-              </Space.Compact>
-            </div>
-            {job?.status === "succeeded" && job.stage === "done" && (
-              <Alert
-                type="success"
-                showIcon
-                message="导出完成"
-                description={job.finalPptxPath ?? job.pptxPath ?? ""}
-                action={
-                  <Space>
-                    <Button
+                {webDeck && planDirty && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message="大纲/口播已修改"
+                    description="请重新生成网页工程，再合成音频/导出视频，避免内容不一致。"
+                  />
+                )}
+                {webVideoLoading && (
+                  <div className="space-y-1">
+                    <Progress
                       size="small"
-                      onClick={() => {
-                        const path = job.finalPptxPath ?? job.pptxPath;
-                        if (path) void openPath(path);
-                      }}
-                    >
-                      打开 PPT
+                      percent={videoProgress?.percent ?? 0}
+                      status="active"
+                    />
+                    <Text type="secondary" className="block text-xs">
+                      {videoProgress?.message ?? "正在导出视频…"}
+                      {videoProgress?.durationSeconds
+                        ? ` · 预计 ${formatClock(Math.round(videoProgress.durationSeconds))}`
+                        : ""}
+                    </Text>
+                    <Button size="small" danger onClick={() => void handleCancelVideo()}>
+                      取消导出
                     </Button>
+                  </div>
+                )}
+                {webAudio && (
+                  <Space size={8} wrap>
+                    <Tag color="green">已合成 {webAudio.synthesized}</Tag>
+                    <Tag>跳过 {webAudio.skipped}</Tag>
+                    {webAudio.failed > 0 && (
+                      <Tag color="red">失败 {webAudio.failed}</Tag>
+                    )}
                     <Button
                       size="small"
-                      onClick={() => {
-                        if (job.projectPath) void revealItemInDir(job.projectPath);
-                      }}
+                      onClick={() => void openPath(webAudio.directory)}
                     >
-                      打开工程目录
+                      打开音频目录
                     </Button>
                   </Space>
-                }
-              />
+                )}
+                {webVideo && (
+                  <Space size={8} wrap>
+                    <Tag color="purple">
+                      视频 {formatClock(Math.round(webVideo.durationSeconds))}
+                    </Tag>
+                    <Tag>{webVideo.frames} 帧</Tag>
+                    <Button
+                      size="small"
+                      onClick={() => void openPath(webVideo.path)}
+                    >
+                      打开视频
+                    </Button>
+                    <Button
+                      size="small"
+                      onClick={() => void revealItemInDir(webVideo.path)}
+                    >
+                      在目录中显示
+                    </Button>
+                    {webVideo.exportedPath && (
+                      <Button
+                        size="small"
+                        type="link"
+                        onClick={() =>
+                          void openPath(webVideo.exportedPath as string)
+                        }
+                      >
+                        打开导出目录中的视频
+                      </Button>
+                    )}
+                  </Space>
+                )}
+          </Space>
+        </Card>
+      )}
+
+      {viewStep === 4 && (running || job) && (
+        <Card className="mt-4" title="工程信息">
+          <Space direction="vertical" size="small" className="w-full">
+            {job?.projectPath ? (
+              <div className="flex items-center gap-1">
+                <Paragraph
+                  className="!mb-0 !mr-0 min-w-0"
+                  copyable={{ text: job.projectPath }}
+                  type="secondary"
+                >
+                  工程目录：{job.projectPath}
+                </Paragraph>
+                <Tooltip title="打开工程目录">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<FolderOpen size={14} />}
+                    onClick={() => {
+                      if (job?.projectPath)
+                        void revealItemInDir(job.projectPath);
+                    }}
+                  />
+                </Tooltip>
+              </div>
+            ) : (
+              <Text type="secondary" className="block text-xs">
+                工程目录将在生成后显示
+              </Text>
             )}
-            {job && ["failed", "cancelled"].includes(job.status) && (
-              <Alert
-                type="error"
-                showIcon
-                message={`导出${job.status === "cancelled" ? "已取消" : "失败"}`}
-                description={job.errorMessage ?? job.errorCode ?? "未知错误"}
-              />
+            {webDeck && (
+              <>
+                <div className="flex items-center gap-1">
+                  <Paragraph
+                    className="!mb-0 !mr-0 min-w-0"
+                    copyable={{ text: webDeck.files.directory }}
+                    type="secondary"
+                  >
+                    网页工程目录：{webDeck.files.directory}
+                  </Paragraph>
+                  <Tooltip title="打开网页工程目录">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<FolderOpen size={14} />}
+                      onClick={() => void openPath(webDeck.files.directory)}
+                    />
+                  </Tooltip>
+                </div>
+                <div className="flex items-center gap-1">
+                  <Paragraph
+                    className="!mb-0 !mr-0 min-w-0"
+                    copyable={{ text: webDeck.files.siteDirectory }}
+                    type="secondary"
+                  >
+                    React 工程目录：{webDeck.files.siteDirectory}
+                  </Paragraph>
+                  <Tooltip title="打开 React 工程目录">
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<FolderOpen size={14} />}
+                      onClick={() => void openPath(webDeck.files.siteDirectory)}
+                    />
+                  </Tooltip>
+                </div>
+              </>
             )}
-            {job?.projectPath && (
-              <Paragraph
-                className="!mb-0"
-                copyable={{ text: job.projectPath }}
-                type="secondary"
-              >
-                工程目录：{job.projectPath}
-              </Paragraph>
-            )}
-            <div className="sticky bottom-0 z-10 mt-2 flex justify-end bg-white/95 py-2">
-              <Button
-                size="large"
-                type="primary"
-                icon={<Download size={16} />}
-                disabled={running || previewingFuture}
-                onClick={() => void handleExport()}
-              >
-                {job?.stage === "done" ? "重新导出" : "导出 PPTX"}
-              </Button>
-            </div>
             <StepLogPanel
               title="导出日志"
               lines={exportLogs}
@@ -5833,6 +6572,7 @@ export default function PptPage() {
           )}
         </Space>
       </Modal>
+
     </div>
     </main>
     <StepRail

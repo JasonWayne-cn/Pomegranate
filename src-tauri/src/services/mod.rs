@@ -41,6 +41,7 @@ pub mod ppt_images;
 pub mod ppt_plan;
 pub mod ppt_programmatic_renderer;
 pub mod ppt_python;
+pub mod ppt_web;
 pub mod export_merge;
 // Word 导出仅桌面端：docx_rs 在 Android target 编译失败
 pub mod doc_extract;
@@ -106,6 +107,7 @@ pub mod office_preview;
 pub mod ppt_template;
 pub mod pptx_spike;
 pub mod research;
+pub mod research_search;
 pub mod safe_archive;
 pub mod safe_filename;
 pub mod search;

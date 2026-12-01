@@ -226,6 +226,7 @@ fn normalize_slide(value: &Value, page: usize) -> Option<PptSlide> {
         .unwrap_or_default();
 
     let evidence = string_list(object, "evidence", "evidence", 240, 8);
+    let narrations = string_list(object, "narrations", "narrations", 600, 6);
 
     Some(PptSlide {
         page: page as u32,
@@ -264,6 +265,7 @@ fn normalize_slide(value: &Value, page: usize) -> Option<PptSlide> {
         ),
         visual_intent: text_field(object, "visualIntent", "visual_intent", 400),
         speaker_note: text_field(object, "speakerNote", "speaker_note", 800),
+        narrations,
     })
 }
 

@@ -2218,11 +2218,13 @@ def render_image_svg(slide: dict, total: int, layout: str) -> str:
     def F(value: float) -> int:
         return max(10, int(round(value * scale)))
 
-    def image_tag(name: str, x: float, y: float, w: float, h: float) -> str:
+    def image_tag(
+        name: str, x: float, y: float, w: float, h: float, fit: str = "slice"
+    ) -> str:
         safe = escape(name)
         return (
             f'<image x="{X(x)}" y="{Y(y)}" width="{X(w)}" height="{Y(h)}" '
-            f'preserveAspectRatio="xMidYMid slice" '
+            f'preserveAspectRatio="xMidYMid {fit}" '
             f'href="../images/{safe}"/>'
         )
 
@@ -2250,7 +2252,7 @@ def render_image_svg(slide: dict, total: int, layout: str) -> str:
                     f'<text x="{X(96)}" y="{Y(560)}" font-size="{F(20)}" fill="#FFFFFF">{core}</text>'
                 )
         else:
-            parts.append(image_tag(images[0], 0, 0, 620, 720))
+            parts.append(image_tag(images[0], 0, 0, 620, 720, fit="meet"))
             parts.append(f'<rect x="0" y="0" width="{X(8)}" height="{canvas_h}" fill="{accent}"/>')
             parts.append(
                 f'<text x="{X(660)}" y="{Y(170)}" font-size="{F(36)}" font-weight="700" fill="{ink}">{title}</text>'
@@ -2281,14 +2283,20 @@ def render_image_svg(slide: dict, total: int, layout: str) -> str:
             f'<text x="{X(60)}" y="{Y(100)}" font-size="{F(36)}" font-weight="700" fill="{ink}">{title}</text>'
         )
         parts.append(f'<rect x="{X(60)}" y="{Y(120)}" width="{X(1160)}" height="{F(2)}" fill="{surface}"/>')
-        grid = [
-            (60.0, 160.0, 560.0, 200.0),
-            (660.0, 160.0, 560.0, 200.0),
-            (60.0, 390.0, 560.0, 200.0),
-            (660.0, 390.0, 560.0, 200.0),
-        ]
+        if len(images) == 2:
+            grid = [
+                (60.0, 150.0, 560.0, 420.0),
+                (660.0, 150.0, 560.0, 420.0),
+            ]
+        else:
+            grid = [
+                (60.0, 150.0, 560.0, 220.0),
+                (660.0, 150.0, 560.0, 220.0),
+                (60.0, 400.0, 560.0, 220.0),
+                (660.0, 400.0, 560.0, 220.0),
+            ]
         for name, (x, y, w, h) in zip(images[:4], grid):
-            parts.append(image_tag(name, x, y, w, h))
+            parts.append(image_tag(name, x, y, w, h, fit="meet"))
         if core:
             parts.append(
                 f'<text x="{X(60)}" y="{Y(642)}" font-size="{F(16)}" fill="{ink}" opacity="0.75">{core}</text>'
@@ -2838,6 +2846,38 @@ def resolve_stage(job: dict) -> str:
     return stage if stage in ("render", "export", "full") else "full"
 
 
+def _install_export_source(project: Path) -> dict[str, dict[str, bytes]]:
+    """把 svg_preview / svg_native_preview 临时映射到 svg_output / svg_native。
+
+    这样无需改动上游 svg_to_pptx.py（它固定读 project/svg_output），
+    即可用模板预览页作为导出源；返回正式草稿备份供恢复。
+    """
+    mapping = [
+        (project / "svg_preview", project / "svg_output"),
+        (project / "svg_native_preview", project / "svg_native"),
+    ]
+    backup: dict[str, dict[str, bytes]] = {}
+    for src, dst in mapping:
+        dst.mkdir(parents=True, exist_ok=True)
+        backup[str(dst)] = {p.name: p.read_bytes() for p in dst.glob("*.svg")}
+        for p in dst.glob("*.svg"):
+            p.unlink()
+        if src.is_dir():
+            for p in src.glob("*.svg"):
+                (dst / p.name).write_bytes(p.read_bytes())
+    return backup
+
+
+def _restore_export_source(project: Path, backup: dict[str, dict[str, bytes]]) -> None:
+    for dst_str, files in backup.items():
+        dst = Path(dst_str)
+        dst.mkdir(parents=True, exist_ok=True)
+        for p in dst.glob("*.svg"):
+            p.unlink()
+        for name, data in files.items():
+            (dst / name).write_bytes(data)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True)
@@ -2885,55 +2925,65 @@ def main() -> int:
     log(f"执行阶段: {stage}")
 
     if stage == "export":
-        draft_pages = sorted((project / "svg_output").glob("*.svg"))
-        if not draft_pages:
-            fail("NO_DRAFT", "草稿目录为空，请先生成草稿")
-        log(f"导出阶段：复用现有草稿 {len(draft_pages)} 页")
-        progress("export", 70, "读取已确认草稿")
-        # AI 页面是整页绝对坐标，不能携带模板 master/layout/bounds 元数据；
-        # 否则 flat 导出会因结构校验失败回退纯文本（图表/表格丢失）。
-        selection_path = project / "page_selection.json"
-        ai_pages: set[int] = set()
-        if selection_path.is_file():
-            try:
-                selection = json.loads(selection_path.read_text(encoding="utf-8"))
-                ai_pages = {
-                    int(item["page"])
-                    for item in selection.get("pages", [])
-                    if isinstance(item, dict) and "page" in item
-                }
-            except Exception:
-                ai_pages = set()
-        for page in draft_pages:
-            match = re.match(r"P(\d+)\.svg$", page.name, re.I)
-            if not match or int(match.group(1)) not in ai_pages:
-                continue
-            text = page.read_text(encoding="utf-8")
-            cleaned = re.sub(r'\s+data-pptx-[A-Za-z0-9_-]+="[^"]*"', "", text)
-            for pattern in (
-                r'\s+dominant-baseline="[^"]*"',
-                r'\s+alignment-baseline="[^"]*"',
-                r'\s+paint-order="[^"]*"',
-                r'\s+vector-effect="[^"]*"',
-                r'\s+mix-blend-mode="[^"]*"',
-                r'\s+isolation="[^"]*"',
-            ):
-                cleaned = re.sub(pattern, "", cleaned)
-            if cleaned != text:
-                page.write_text(cleaned, encoding="utf-8")
-                log(f"已清理 {page.name} 的不兼容 SVG 属性")
-        # 复用已有 SVG 时仍补齐模板图片等资源，避免 svg_to_pptx 因缺图回退。
-        layout = (job.get("templates") or {}).get("layoutId") or "default"
-        pages = layout_pages(layout)
-        if pages:
-            copy_layout_assets(pages, project, layout)
-        # 复用已有 SVG 时仍需把实际字号补进 spec_lock，避免质量门禁误判。
-        (project / "spec_lock.md").write_text(
-            build_spec_lock(plan, job, collect_font_sizes(project)),
-            encoding="utf-8",
+        # 模板预览导出：临时把 svg_preview/svg_native_preview 映射到
+        # svg_output/svg_native，复用既有导出链路，结束后恢复正式草稿。
+        preview_backup = (
+            _install_export_source(project) if render_target == "preview" else None
         )
-        restamp_native_fallbacks(project)
-        return export_pptx(plan, project, output, options)
+        try:
+            draft_pages = sorted((project / "svg_output").glob("*.svg"))
+            if not draft_pages:
+                fail("NO_DRAFT", "草稿目录为空，请先生成草稿")
+            log(f"导出阶段：复用现有草稿 {len(draft_pages)} 页")
+            progress("export", 70, "读取已确认草稿")
+            # AI 页面是整页绝对坐标，不能携带模板 master/layout/bounds 元数据；
+            # 否则 flat 导出会因结构校验失败回退纯文本（图表/表格丢失）。
+            selection_path = project / "page_selection.json"
+            ai_pages: set[int] = set()
+            if selection_path.is_file():
+                try:
+                    selection = json.loads(selection_path.read_text(encoding="utf-8"))
+                    ai_pages = {
+                        int(item["page"])
+                        for item in selection.get("pages", [])
+                        if isinstance(item, dict) and "page" in item
+                    }
+                except Exception:
+                    ai_pages = set()
+            for page in draft_pages:
+                match = re.match(r"P(\d+)\.svg$", page.name, re.I)
+                if not match or int(match.group(1)) not in ai_pages:
+                    continue
+                text = page.read_text(encoding="utf-8")
+                cleaned = re.sub(r'\s+data-pptx-[A-Za-z0-9_-]+="[^"]*"', "", text)
+                for pattern in (
+                    r'\s+dominant-baseline="[^"]*"',
+                    r'\s+alignment-baseline="[^"]*"',
+                    r'\s+paint-order="[^"]*"',
+                    r'\s+vector-effect="[^"]*"',
+                    r'\s+mix-blend-mode="[^"]*"',
+                    r'\s+isolation="[^"]*"',
+                ):
+                    cleaned = re.sub(pattern, "", cleaned)
+                if cleaned != text:
+                    page.write_text(cleaned, encoding="utf-8")
+                    log(f"已清理 {page.name} 的不兼容 SVG 属性")
+            # 复用已有 SVG 时仍补齐模板图片等资源，避免 svg_to_pptx 因缺图回退。
+            layout = (job.get("templates") or {}).get("layoutId") or "default"
+            pages = layout_pages(layout)
+            if pages:
+                copy_layout_assets(pages, project, layout)
+            # 复用已有 SVG 时仍需把实际字号补进 spec_lock，避免质量门禁误判。
+            (project / "spec_lock.md").write_text(
+                build_spec_lock(plan, job, collect_font_sizes(project)),
+                encoding="utf-8",
+            )
+            restamp_native_fallbacks(project)
+            artifact = export_pptx(plan, project, output, options)
+        finally:
+            if preview_backup is not None:
+                _restore_export_source(project, preview_backup)
+        return artifact
 
     progress("render", 40, "生成 SVG 页面")
     native_charts = bool(options.get("nativeCharts"))

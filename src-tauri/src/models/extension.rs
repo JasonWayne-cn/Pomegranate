@@ -378,6 +378,9 @@ pub struct PptSlide {
     /// 演讲备注
     #[serde(default)]
     pub speaker_note: String,
+    /// 页面内节拍口播：每个元素对应一个 step；为空时按 speakerNote 句子自动切分。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrations: Vec<String>,
 }
 
 /// PPT 大纲（plan.json）

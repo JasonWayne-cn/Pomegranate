@@ -23,6 +23,7 @@ pub mod ppt_templates;
 pub mod projects;
 pub mod prompt;
 pub mod push;
+pub mod reference_cache;
 pub mod research;
 pub mod schema;
 pub mod search;

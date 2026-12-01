@@ -696,9 +696,26 @@ fn circle(cx: f32, cy: f32, r: f32, fill: &str) -> String {
 }
 
 fn wrap_svg(body: &str) -> String {
+    // 整页背景保持静态，其余内容包成一个动画分组；
+    // 配合导出时写入的 animations.json，至少产生一次内容入场。
+    let (background, content) = split_page_background(body);
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1280\" height=\"720\" viewBox=\"0 0 1280 720\" font-family=\"Microsoft YaHei, PingFang SC, Arial, sans-serif\">{body}</svg>"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1280\" height=\"720\" viewBox=\"0 0 1280 720\" font-family=\"Microsoft YaHei, PingFang SC, Arial, sans-serif\">{background}<g id=\"blk-1\">{content}</g></svg>"
     )
+}
+
+/// 把开头的整页背景 rect 拆出来，避免它跟随内容一起入场。
+fn split_page_background(body: &str) -> (&str, &str) {
+    if let Some(start) = body.find("<rect") {
+        if let Some(offset) = body[start..].find("/>") {
+            let end = start + offset + 2;
+            let head = &body[..end];
+            if head.contains("width=\"1280\"") && head.contains("height=\"720\"") {
+                return (head, &body[end..]);
+            }
+        }
+    }
+    ("", body)
 }
 
 fn blocks(slide: &PptSlide) -> Vec<(String, String, String)> {
@@ -2401,6 +2418,16 @@ impl SlideSourceHint for PptSlide {
 mod tests {
     use super::*;
     use crate::models::extension::PptContentBlock;
+
+    #[test]
+    fn wrap_svg_groups_content_outside_background() {
+        let body = "<rect x=\"0\" y=\"0\" width=\"1280\" height=\"720\" fill=\"#fff\"/><text x=\"1\" y=\"1\">A</text>";
+        let svg = wrap_svg(body);
+        assert!(svg.contains("<g id=\"blk-1\"><text"));
+        let background = svg.find("width=\"1280\" height=\"720\"").unwrap();
+        let group = svg.find("<g id=\"blk-1\">").unwrap();
+        assert!(background < group);
+    }
 
     fn sample_plan() -> PptPlan {
         PptPlan {

@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 96;
+pub const SCHEMA_VERSION: i32 = 97;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -133,6 +133,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             93 => migrate_v93_to_v94(conn)?,
             94 => migrate_v94_to_v95(conn)?,
             95 => migrate_v95_to_v96(conn)?,
+            96 => migrate_v96_to_v97(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3571,6 +3572,30 @@ fn migrate_v95_to_v96(conn: &Connection) -> Result<(), AppError> {
     )?;
 
     set_version(conn, 96)?;
+    Ok(())
+}
+
+/// v96 -> v97：学术文献检索缓存。
+///
+/// 缓存开放学术 API（OpenAlex / Crossref / arXiv / Semantic Scholar）的分页结果，
+/// 24h 内同源同查询复用，降低请求量、遵守平台的速率约定。
+fn migrate_v96_to_v97(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v96 -> v97 (学术检索缓存)");
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS reference_cache (
+            source     TEXT NOT NULL,
+            query_hash TEXT NOT NULL,
+            page       INTEGER NOT NULL DEFAULT 1,
+            payload    TEXT NOT NULL,
+            fetched_at INTEGER NOT NULL,
+            PRIMARY KEY (source, query_hash, page)
+        );
+        CREATE INDEX IF NOT EXISTS idx_reference_cache_fetched
+            ON reference_cache(fetched_at);",
+    )?;
+
+    set_version(conn, 97)?;
     Ok(())
 }
 

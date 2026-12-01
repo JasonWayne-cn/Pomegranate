@@ -26,6 +26,7 @@ import {
   PenLine,
   Plus,
   Radar,
+  Search,
   Trash2,
 } from "lucide-react";
 import { researchApi } from "@/lib/api/research";
@@ -38,6 +39,7 @@ import type {
 import { AiWorkbench } from "./AiWorkbench";
 import { LiteraturePanel } from "./LiteraturePanel";
 import { OutputsPanel } from "./OutputsPanel";
+import { ReferenceSearchPanel } from "./ReferenceSearchPanel";
 
 const { Text, Paragraph } = Typography;
 const CURRENT_PROJECT_KEY = "research.currentProjectId";
@@ -404,6 +406,21 @@ export default function ResearchPage() {
               onSelectedChange={setSelectedLiteratureIds}
               onRefresh={refreshWorkspace}
               onGenerateReview={() => jumpToWriting("review")}
+            />
+          ),
+        },
+        {
+          key: "search",
+          label: (
+            <Space size={6}>
+              <Search size={14} />
+              文献检索
+            </Space>
+          ),
+          children: (
+            <ReferenceSearchPanel
+              projectId={currentProject.id}
+              onImported={refreshWorkspace}
             />
           ),
         },

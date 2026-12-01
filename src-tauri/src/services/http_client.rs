@@ -17,6 +17,7 @@ static SHARED: OnceLock<Client> = OnceLock::new();
 static SHARED_NO_PROXY: OnceLock<Client> = OnceLock::new();
 static SHARED_WEBDAV: OnceLock<Client> = OnceLock::new();
 static SHARED_GUARDED: OnceLock<Client> = OnceLock::new();
+static SHARED_SCHOLAR: OnceLock<Client> = OnceLock::new();
 
 /// 受控抓取（剪藏 / 外链图片）的连接超时。对方无响应时早点失败，别吊住用户。
 const GUARDED_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,6 +80,34 @@ pub fn shared_guarded() -> &'static Client {
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(GUARDED_CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| Client::new())
+    })
+}
+
+/// 学术检索专用 Client：带应用 UA 与简单超时，请求固定域名的开放学术 API。
+///
+/// 只访问 OpenAlex / Crossref / arXiv / Semantic Scholar 的官方端点，
+/// 用户输入仅作为 query 参数（已编码），不构成 SSRF 面。带 UA 便于对方识别流量来源。
+pub fn shared_scholar() -> &'static Client {
+    SHARED_SCHOLAR.get_or_init(|| {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static(
+                "intelligent-notebook/2.2.0 (academic-search)",
+            ),
+        );
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static(
+                "application/json, application/atom+xml, text/xml, */*",
+            ),
+        );
+        Client::builder()
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new())
     })

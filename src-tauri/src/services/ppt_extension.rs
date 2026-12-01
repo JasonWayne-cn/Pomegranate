@@ -1095,6 +1095,7 @@ impl PptExtensionService {
                 "manualText": input.manual_text,
                 "timeoutSecs": input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(30, 7200),
                 "nativeCharts": input.native_charts.unwrap_or(false),
+                "animationMode": "auto",
                 "modelId": input.model_id,
             },
             "templatesDir": "templates",
@@ -1177,20 +1178,30 @@ impl PptExtensionService {
             ));
         }
         if stage == PptRunStage::Export {
-            // 以页级指纹判定草稿是否就绪：fresh / order_stale 放行，
-            // 其余状态返回具体失效页号，避免导出旧草稿或缺页产物。
             let plan = ppt_plan::read_plan(&job_dir, &job.title)?;
             let spec = load_job_spec(&job_dir);
-            let status = ppt_draft_manifest::compare(&job_dir, &plan, &spec);
-            ppt_draft_manifest::export_guard(&status)?;
+            match draft_kind {
+                // 正式草稿：以页级指纹判定就绪（fresh / order_stale 放行）。
+                PptDraftKind::Formal => {
+                    let status = ppt_draft_manifest::compare(&job_dir, &plan, &spec);
+                    ppt_draft_manifest::export_guard(&status)?;
+                }
+                // 模板预览：无页级指纹，退化为「逐页文件存在且非空」校验。
+                PptDraftKind::Preview => preview_export_guard(&job_dir, &plan)?,
+            }
+            // 页内动画：上游 svg_to_pptx 会自动读取 project/animations.json。
+            let animation_mode = spec
+                .pointer("/options/animationMode")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            prepare_animation_config(&job_dir, animation_mode, draft_kind)?;
         }
         if stage != PptRunStage::Render {
             clear_output_pptx(&job_dir)?;
         }
         update_job_json_stage(&job_dir, stage.as_str())?;
-        if stage != PptRunStage::Export {
-            set_render_target(&job_dir, draft_kind)?;
-        }
+        // 导出阶段同样写入来源，供引擎选择 svg_output / svg_preview。
+        set_render_target(&job_dir, draft_kind)?;
 
         let previous_stage = job.stage.clone();
         job.status = "running".into();
@@ -1316,8 +1327,11 @@ impl PptExtensionService {
                                     job_dir.join("project").to_string_lossy().to_string(),
                                 );
                                 // 记录本次导出的整册指纹，便于区分「需要重新导出」。
-                                if let Ok(plan) = ppt_plan::read_plan(&job_dir, &job.title) {
-                                    let _ = ppt_draft_manifest::mark_exported(&job_dir, &plan);
+                                // 仅正式草稿维护指纹；模板预览不计入正式导出状态。
+                                if draft_kind == PptDraftKind::Formal {
+                                    if let Ok(plan) = ppt_plan::read_plan(&job_dir, &job.title) {
+                                        let _ = ppt_draft_manifest::mark_exported(&job_dir, &plan);
+                                    }
                                 }
                                 if let Some(dir) = export.as_deref().filter(|d| !d.trim().is_empty()) {
                                     match copy_to_export(&pptx, dir, &job.title) {
@@ -1435,13 +1449,16 @@ impl PptExtensionService {
         cancels: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
         job_id: String,
         export_dir: Option<String>,
+        kind: PptDraftKind,
     ) -> Result<(), AppError> {
-        if let Some(job) = db.get_ppt_job(&job_id)? {
-            let job_dir = PathBuf::from(&job.workspace_path);
-            Self::sanitize_selected_ai_pages(&job_dir)?;
-            // 清洗会改写 SVG 内容，同步哈希避免导出后误判为「文件被修改」。
-            if let Ok(plan) = ppt_plan::read_plan(&job_dir, &job.title) {
-                let _ = ppt_draft_manifest::refresh_svg_hashes(&job_dir, &plan);
+        if kind == PptDraftKind::Formal {
+            if let Some(job) = db.get_ppt_job(&job_id)? {
+                let job_dir = PathBuf::from(&job.workspace_path);
+                Self::sanitize_selected_ai_pages(&job_dir)?;
+                // 清洗会改写 SVG 内容，同步哈希避免导出后误判为「文件被修改」。
+                if let Ok(plan) = ppt_plan::read_plan(&job_dir, &job.title) {
+                    let _ = ppt_draft_manifest::refresh_svg_hashes(&job_dir, &plan);
+                }
             }
         }
         Self::start_job_stage(
@@ -1450,7 +1467,7 @@ impl PptExtensionService {
             cancels,
             job_id,
             PptRunStage::Export,
-            PptDraftKind::Formal,
+            kind,
             export_dir,
         )
     }
@@ -3142,6 +3159,7 @@ impl PptExtensionService {
         native_charts: bool,
         timeout_secs: Option<u64>,
         model_id: Option<i64>,
+        animation_mode: Option<String>,
     ) -> Result<PptJob, AppError> {
         let mut job = db
             .get_ppt_job(job_id)?
@@ -3200,6 +3218,15 @@ impl PptExtensionService {
         if let Some(model_id) = model_id {
             spec["options"]["modelId"] = json!(model_id);
         }
+        if let Some(mode) = animation_mode {
+            let normalized = mode.trim().to_ascii_lowercase();
+            if normalized != "auto" && normalized != "none" {
+                return Err(AppError::InvalidInput(
+                    "页内动画只支持 auto 或 none".into(),
+                ));
+            }
+            spec["options"]["animationMode"] = json!(normalized);
+        }
         write_json_atomic(&spec_path, &spec)?;
         if style_changed {
             // 模板/图表变化后预览与正式草稿都不再匹配当前设置。
@@ -3207,6 +3234,51 @@ impl PptExtensionService {
         }
 
         job.template_id = layout_id;
+        job.status = "ready".into();
+        job.stage = STAGE_OUTLINE_READY.into();
+        job.pptx_path = None;
+        job.final_pptx_path = None;
+        job.error_code = None;
+        job.error_message = None;
+        job.log_tail = None;
+        job.started_at = None;
+        job.finished_at = None;
+        db.update_ppt_job(&job)?;
+        Ok(job)
+    }
+
+    /// 清除全部草稿（预览 + 正式），让作业回到「大纲已就绪」状态。
+    ///
+    /// 只删除派生产物（SVG、候选、页选择、运行记录、草稿指纹、导出的 PPTX、
+    /// 网页演示产物），保留素材、理解与 `plan.json`。
+    pub fn clear_draft(
+        db: &Database,
+        job_id: &str,
+        clear_pptx: bool,
+        clear_web: bool,
+    ) -> Result<PptJob, AppError> {
+        let mut job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        if job.status == "running" {
+            return Err(AppError::InvalidInput("作业正在运行，不能清除草稿".into()));
+        }
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
+
+        clear_all_draft_pages(&job_dir)?;
+        let _ = fs::remove_file(project.join("page_selection.json"));
+        let _ = fs::remove_dir_all(project.join("candidates"));
+        let _ = fs::remove_dir_all(project.join("page_runs"));
+        let _ = fs::remove_file(ppt_draft_manifest::manifest_path(&job_dir));
+        if clear_pptx {
+            clear_output_pptx(&job_dir)?;
+        }
+        if clear_web {
+            // 网页演示是从 SVG 派生的；草稿清空后旧预览不再可信。
+            let _ = fs::remove_dir_all(project.join("web"));
+        }
+
         job.status = "ready".into();
         job.stage = STAGE_OUTLINE_READY.into();
         job.pptx_path = None;
@@ -5204,6 +5276,79 @@ fn fallback_meta_title(sources: &[PptMetaSource]) -> String {
     "未命名演示".to_string()
 }
 
+/// 模板预览导出前置校验：逐页文件存在且非空（预览无页级指纹清单）。
+fn preview_export_guard(job_dir: &Path, plan: &PptPlan) -> Result<(), AppError> {
+    let dir = job_dir.join("project").join("svg_preview");
+    let mut missing: Vec<u32> = Vec::new();
+    for slide in &plan.slides {
+        let path = dir.join(format!("P{:02}.svg", slide.page));
+        let ok = fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+        if !ok {
+            missing.push(slide.page);
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        let list = missing
+            .iter()
+            .take(6)
+            .map(|page| format!("P{page:02}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(AppError::InvalidInput(format!(
+            "模板预览未就绪，缺少页面：{list}，请先生成模板预览"
+        )))
+    }
+}
+
+/// 导出前写入/移除 `project/animations.json`。
+///
+/// 上游 `svg_to_pptx.py` 会自动读取该文件；`auto` 让每个顶层 `<g id="...">`
+/// 按入场动画依次出现。没有分组的旧页不会产生对象动画（仅页切换）。
+fn prepare_animation_config(
+    job_dir: &Path,
+    mode: &str,
+    kind: PptDraftKind,
+) -> Result<(), AppError> {
+    let path = job_dir.join("animations.json");
+    let normalized = mode.trim().to_ascii_lowercase();
+    if normalized == "none" || normalized.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    let config = json!({
+        "version": 1,
+        "defaults": {
+            "animation": {
+                "effect": "auto",
+                "duration": 0.4,
+                "stagger": 0.4
+            }
+        }
+    });
+    fs::write(&path, serde_json::to_vec_pretty(&config)?)?;
+
+    // 无分组时 auto 不会产生对象动画，提前在日志中说明原因。
+    let svg_dir = job_dir.join("project").join(kind.dir_name());
+    let has_groups = fs::read_dir(&svg_dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                fs::read_to_string(entry.path())
+                    .map(|text| text.contains("<g id=") || text.contains("<g id='"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if !has_groups {
+        log::warn!(
+            "页内动画：{} 中未发现 <g id> 分组，auto 模式不会产生对象动画；请重新生成草稿",
+            svg_dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn job_timeout_secs(job_dir: &Path) -> u64 {
     let Ok(text) = fs::read_to_string(job_dir.join("job.json")) else {
         return DEFAULT_TIMEOUT_SECS;
@@ -6515,7 +6660,8 @@ preserveAspectRatio=\"xMidYMid slice\"/>，并保证主体可辨识。\
          8. 本次采用方向：{}。\n\
          9. 必须优先复用【模板版式参考】中的栅格、装饰、字号层级与信息节奏；\
             模板中的示例文案与槽位只用于理解结构，最终内容必须来自当前页。\n\
-         10. 图片只能引用【本页配图】列出的 ../images/ 文件，禁止 http(s)、data: 与其他路径。\n\n\
+         10. 图片只能引用【本页配图】列出的 ../images/ 文件，禁止 http(s)、data: 与其他路径。\n\
+         11. 将可独立入场的内容块（每张卡片/每个列表项/图表区）包在直接位于 <svg> 下的 <g id=\"blk-1\">…</g> 中；背景、标题区、页脚不要使用 blk-* 命名；同页 id 唯一。\n\n\
          【spec_lock】\n{}\n\n\
          【模板版式参考】\n{}\n\n\
          【模板页面清单】\n{}\n\n\
@@ -9045,6 +9191,30 @@ mod tests {
     }
 
     #[test]
+    fn animation_config_writes_auto_and_removes_none() {
+        let dir = std::env::temp_dir().join(format!(
+            "ppt-anim-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        fs::create_dir_all(dir.join("project").join("svg_output")).unwrap();
+        fs::write(
+            dir.join("project").join("svg_output").join("P01.svg"),
+            "<svg><g id=\"blk-1\"></g></svg>",
+        )
+        .unwrap();
+
+        prepare_animation_config(&dir, "auto", PptDraftKind::Formal).unwrap();
+        let text = fs::read_to_string(dir.join("animations.json")).unwrap();
+        assert!(text.contains("\"effect\": \"auto\""));
+        assert!(text.contains("\"version\": 1"));
+
+        prepare_animation_config(&dir, "none", PptDraftKind::Formal).unwrap();
+        assert!(!dir.join("animations.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_candidate_path_traversal() {
         let project = std::env::temp_dir().join("ppt-safe-candidate-test");
         assert!(safe_candidate_path(&project, "../secret.svg").is_none());
@@ -9233,6 +9403,49 @@ mod tests {
         };
         db.insert_ppt_job(&job).unwrap();
         (db, root, job)
+    }
+
+    #[test]
+    fn clear_draft_removes_derived_artifacts_and_resets_stage() {
+        let (db, root, mut job) = setup_ppt_job("ppt-clear");
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
+        for dir in ["svg_output", "svg_preview", "candidates", "page_runs", "web"] {
+            fs::create_dir_all(project.join(dir)).unwrap();
+        }
+        fs::write(project.join("svg_output").join("P01.svg"), "<svg/>").unwrap();
+        fs::write(project.join("svg_preview").join("P01.svg"), "<svg/>").unwrap();
+        fs::write(project.join("page_selection.json"), "{}").unwrap();
+        fs::write(project.join("draft_manifest.json"), "{}").unwrap();
+        fs::create_dir_all(job_dir.join("output")).unwrap();
+        fs::write(job_dir.join("output").join("old.pptx"), "pptx").unwrap();
+        fs::write(project.join("web").join("preview.html"), "html").unwrap();
+        job.stage = "draft_ready".into();
+        job.pptx_path = Some("output.pptx".into());
+        db.update_ppt_job(&job).unwrap();
+
+        let cleared = PptExtensionService::clear_draft(&db, &job.id, true, true).unwrap();
+        assert_eq!(cleared.stage, STAGE_OUTLINE_READY);
+        assert_eq!(cleared.status, "ready");
+        assert!(cleared.pptx_path.is_none());
+        assert!(!project.join("svg_output").join("P01.svg").exists());
+        assert!(!project.join("svg_preview").join("P01.svg").exists());
+        assert!(!project.join("candidates").exists());
+        assert!(!project.join("page_runs").exists());
+        assert!(!project.join("page_selection.json").exists());
+        assert!(!project.join("draft_manifest.json").exists());
+        assert!(!project.join("web").exists());
+        assert!(!job_dir.join("output").join("old.pptx").exists());
+
+        // 只清草稿、保留导出与网页产物。
+        fs::create_dir_all(job_dir.join("output")).unwrap();
+        fs::write(job_dir.join("output").join("keep.pptx"), "pptx").unwrap();
+        fs::create_dir_all(project.join("web")).unwrap();
+        fs::write(project.join("web").join("preview.html"), "html").unwrap();
+        PptExtensionService::clear_draft(&db, &job.id, false, false).unwrap();
+        assert!(job_dir.join("output").join("keep.pptx").exists());
+        assert!(project.join("web").join("preview.html").exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

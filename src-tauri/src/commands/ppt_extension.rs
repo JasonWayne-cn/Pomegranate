@@ -565,6 +565,7 @@ pub fn ppt_extension_update_job_options(
     native_charts: bool,
     timeout_secs: Option<u64>,
     model_id: Option<i64>,
+    animation_mode: Option<String>,
 ) -> Result<PptJob, String> {
     PptExtensionService::update_job_options(
         &state.db,
@@ -574,6 +575,7 @@ pub fn ppt_extension_update_job_options(
         native_charts,
         timeout_secs,
         model_id,
+        animation_mode,
     )
     .map_err(Into::into)
 }
@@ -776,6 +778,18 @@ pub fn ppt_extension_job_warnings(
     PptExtensionService::job_warnings(&state.db, &job_id).map_err(Into::into)
 }
 
+/// 清除全部草稿（预览 + 正式）并回到大纲已就绪状态。
+#[tauri::command]
+pub fn ppt_extension_clear_draft(
+    state: State<'_, AppState>,
+    job_id: String,
+    clear_pptx: bool,
+    clear_web: bool,
+) -> Result<PptJob, String> {
+    PptExtensionService::clear_draft(&state.db, &job_id, clear_pptx, clear_web)
+        .map_err(Into::into)
+}
+
 /// 读取逐页候选与评分。
 #[tauri::command]
 pub fn ppt_extension_page_selection(
@@ -841,6 +855,7 @@ pub fn ppt_extension_export_draft(
     state: State<'_, AppState>,
     job_id: String,
     export_dir: Option<String>,
+    kind: Option<String>,
 ) -> Result<(), String> {
     PptExtensionService::export_draft(
         app,
@@ -848,6 +863,7 @@ pub fn ppt_extension_export_draft(
         state.ppt_job_cancel.clone(),
         job_id,
         export_dir,
+        crate::services::ppt_extension::PptDraftKind::parse(kind.as_deref()),
     )
     .map_err(Into::into)
 }

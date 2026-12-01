@@ -46,6 +46,8 @@ src-tauri/WebView2-FixedRuntime-109/
 
 # 设计稿/原型/临时输出（不进仓库）
 output/
+# ppt-master 扩展的运行时作业产物（plan/svg/校验报告，可随时重建）
+project/
 
 # B 站调试产物（本地保留，不进任何远程仓库）
 bili_*.json

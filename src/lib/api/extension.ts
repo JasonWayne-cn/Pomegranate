@@ -321,8 +321,22 @@ export const pptExtensionApi = {
       nativeCharts: options.nativeCharts ?? null,
       kind: options.kind ?? "formal",
     }),
-  exportDraft: (jobId: string, exportDir?: string | null) =>
-    invoke<void>("ppt_extension_export_draft", { jobId, exportDir }),
+  exportDraft: (
+    jobId: string,
+    exportDir?: string | null,
+    kind: PptDraftKind = "formal",
+  ) =>
+    invoke<void>("ppt_extension_export_draft", { jobId, exportDir, kind }),
+  /** 清除全部草稿（预览 + 正式），可选是否同时清除导出 PPT / 网页演示。 */
+  clearDraft: (
+    jobId: string,
+    options: { clearPptx?: boolean; clearWeb?: boolean } = {},
+  ) =>
+    invoke<PptJob>("ppt_extension_clear_draft", {
+      jobId,
+      clearPptx: options.clearPptx ?? true,
+      clearWeb: options.clearWeb ?? true,
+    }),
   listDraftPages: (jobId: string, kind: PptDraftKind = "formal") =>
     invoke<PptDraftPage[]>("ppt_extension_list_draft_pages", { jobId, kind }),
   readDraftPage: (jobId: string, file: string, kind: PptDraftKind = "formal") =>
@@ -387,6 +401,7 @@ export const pptExtensionApi = {
       nativeCharts: boolean;
       timeoutSecs?: number | null;
       modelId?: number | null;
+      animationMode?: "auto" | "none" | null;
     },
   ) =>
     invoke<PptJob>("ppt_extension_update_job_options", {
@@ -396,6 +411,7 @@ export const pptExtensionApi = {
       nativeCharts: options.nativeCharts,
       timeoutSecs: options.timeoutSecs ?? null,
       modelId: options.modelId ?? null,
+      animationMode: options.animationMode ?? null,
     }),
   retryJob: (jobId: string) =>
     invoke<PptJob>("ppt_extension_retry_job", { jobId }),

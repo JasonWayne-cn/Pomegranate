@@ -242,6 +242,8 @@ export interface PptSlide {
   visualIntent?: string;
   /** 演讲备注 */
   speakerNote?: string;
+  /** 页面内节拍口播（每项一个 step） */
+  narrations?: string[];
 }
 
 export interface PptPlan {
@@ -367,6 +369,116 @@ export interface PptPageRegenEvent {
 /** 素材/理解阶段的截断与降级提示。 */
 export interface PptJobWarnings {
   warnings: string[];
+}
+
+/** 网页演示（P0）容量信息。 */
+export interface WebCapacity {
+  understandingChars: number;
+  understandingBudget: number;
+  sourceChars: number;
+  truncated: boolean;
+}
+
+/** 网页演示章节（章 = 页，默认 1 step）。 */
+export interface WebChapterMeta {
+  id: string;
+  title: string;
+  page: number;
+  steps: number;
+  estimatedSeconds: number;
+  summary: string;
+}
+
+/** 文件位置；meta 等为相对 project/web/ 的路径。 */
+export interface WebDeckFiles {
+  directory: string;
+  meta: string;
+  /** 自包含网页预览（相对路径） */
+  preview: string;
+  /** 网页预览绝对路径，供“打开网页预览”使用 */
+  previewPath: string;
+  /** 主题 token */
+  theme: string;
+  tokens: string;
+  /** 可运行 React 工程目录（绝对路径） */
+  siteDirectory: string;
+  /** 口播音频目录（绝对路径） */
+  audioDirectory: string;
+}
+
+/** 口播音频合成结果。 */
+export interface WebAudioResult {
+  synthesized: number;
+  skipped: number;
+  failed: number;
+  directory: string;
+  warnings: string[];
+  cancelled: boolean;
+}
+
+/** 口播音频合成进度事件（ppt-web://audio）。 */
+export interface WebAudioProgress {
+  jobId: string;
+  done: number;
+  total: number;
+  synthesized: number;
+  skipped: number;
+  failed: number;
+}
+
+/** 网页演示视频导出结果。 */
+export interface WebVideoResult {
+  path: string;
+  exportedPath?: string | null;
+  frames: number;
+  durationSeconds: number;
+  warnings: string[];
+}
+
+/** 视频导出进度事件。 */
+export interface WebVideoProgress {
+  jobId: string;
+  stage: string;
+  current: number;
+  total: number;
+  percent: number;
+  message: string;
+  durationSeconds?: number | null;
+}
+
+/** 系统 TTS 音色。 */
+export interface WebTtsVoice {
+  name: string;
+  culture: string;
+  gender: string;
+  age: string;
+  enabled: boolean;
+  /** local = 系统桌面 SAPI；online = Edge 神经语音。 */
+  kind: "local" | "online";
+}
+
+/** 页内动画参数（与 PPT animations.json 同源）。 */
+export interface WebAnimation {
+  enabled: boolean;
+  duration: number;
+  stagger: number;
+  effect: string;
+}
+
+/** 网页演示脚本元信息。 */
+export interface WebDeckMeta {
+  jobId: string;
+  title: string;
+  generatedAt: string;
+  totalSeconds: number;
+  chapters: WebChapterMeta[];
+  warnings: string[];
+  capacity: WebCapacity;
+  /** formal / preview / none */
+  visualSource: string;
+  animation: WebAnimation;
+  planHash?: string;
+  files: WebDeckFiles;
 }
 
 export interface PptJob {
