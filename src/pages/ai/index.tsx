@@ -9,15 +9,15 @@ import {
   Popover,
   Select,
   Switch,
+  Checkbox,
+  TreeSelect,
   Tooltip,
   theme as antdTheme,
 } from "antd";
 import {
   Send,
-  Plus,
   StopCircle,
   BookOpen,
-  Bot,
   Edit3,
   Wrench,
   Paperclip,
@@ -27,18 +27,33 @@ import {
   Copy,
   Quote,
   GitBranch,
+  ChevronsDownUp,
+  FolderOpen,
+  UserRound,
 } from "lucide-react";
 import { CloseCircleFilled } from "@ant-design/icons";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useNavigate, useLocation } from "react-router-dom";
-import { aiChatApi, aiModelApi, noteApi, aiAttachmentApi } from "@/lib/api";
+import {
+  aiChatApi,
+  aiModelApi,
+  noteApi,
+  aiAttachmentApi,
+  folderApi,
+  dailyApi,
+  promptApi,
+} from "@/lib/api";
+import { useAppStore } from "@/store";
 import type {
   AiMessage,
   AiModel,
   AttachmentPreview,
+  DailyEntry,
+  Folder,
   MessageAttachment,
   Note,
+  PromptTemplate,
   SkillCall,
 } from "@/types";
 import { AttachmentChip } from "@/components/ai/AttachmentChip";
@@ -143,6 +158,11 @@ function DesktopAiChatPage() {
   const updateConversationModel = useAiChatStore((s) => s.updateConversationModel);
   const updateAgentSettings = useAiChatStore((s) => s.updateAgentSettings);
 
+  // AI 写权限：控制内置 MCP 写工具能否被 AI 调用（后端 app_config 为真相源）
+  const aiWritable = useAppStore((s) => s.aiWritable);
+  const setAiWritable = useAppStore((s) => s.setAiWritable);
+  const loadAiWritable = useAppStore((s) => s.loadAiWritable);
+
   const [messages, setMessages] = useState<AiMessage[]>([]);
   const [models, setModels] = useState<AiModel[]>([]);
   const [inputText, setInputText] = useState("");
@@ -176,6 +196,20 @@ function DesktopAiChatPage() {
     timeout: 30,
     mcp: true,
   });
+
+  // 角色预设（复用提示词库）：选中后由后端把正文追加到 system prompt 末尾
+  const [presets, setPresets] = useState<PromptTemplate[]>([]);
+
+  // 文件夹范围（scope_folder_id）：限定本对话的 RAG / 工具检索范围
+  const [scopeModalOpen, setScopeModalOpen] = useState(false);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [scopePick, setScopePick] = useState<number | undefined>(undefined);
+
+  // 「全部收起」按钮每点一次 +1，TurnCard 据此收起执行过程
+  const [collapseSignal, setCollapseSignal] = useState(0);
+
+  // 编辑重发：被编辑的提问；不为空时发送会先撤回它及之后的消息
+  const [editingFrom, setEditingFrom] = useState<AiMessage | null>(null);
 
   // ─── 消息气泡右键菜单 ────────────────────────
   const msgCtx = useContextMenu<AiMessage>();
@@ -306,6 +340,11 @@ function DesktopAiChatPage() {
   useEffect(() => {
     loadConversations().catch((e) => console.error("加载对话列表失败:", e));
     loadModels();
+    void loadAiWritable();
+    promptApi
+      .list(true)
+      .then(setPresets)
+      .catch(() => setPresets([]));
     return () => {
       mountedRef.current = false;
     };
@@ -568,6 +607,50 @@ function DesktopAiChatPage() {
     }
   }
 
+  /** 打开"限定文件夹"弹窗：加载文件夹树 + 回填当前范围 */
+  function openScopeModal() {
+    if (!activeConvId) return;
+    const conv = conversations.find((c) => c.id === activeConvId);
+    setScopePick(conv?.scope_folder_id ?? undefined);
+    folderApi.list().then(setFolders).catch(() => setFolders([]));
+    setScopeModalOpen(true);
+  }
+
+  /** 确认设置文件夹范围（含子孙）；留空则清除范围 */
+  async function handleConfirmScope() {
+    if (!activeConvId) return;
+    try {
+      await aiChatApi.setScopeFolder(activeConvId, scopePick ?? null);
+      await loadConversations();
+      setScopeModalOpen(false);
+      message.success(scopePick == null ? "已清除文件夹范围" : "已限定文件夹范围");
+    } catch (e) {
+      message.error(`设置范围失败: ${e}`);
+    }
+  }
+
+  /** 范围 chip 上的 ×：清除范围，恢复全库检索 */
+  async function handleClearScope() {
+    if (!activeConvId) return;
+    try {
+      await aiChatApi.setScopeFolder(activeConvId, null);
+      await loadConversations();
+    } catch (e) {
+      message.error(`清除范围失败: ${e}`);
+    }
+  }
+
+  /** 切换本会话的角色预设；null = 默认助手 */
+  async function handleSetPreset(presetId: number | null) {
+    if (!activeConvId) return;
+    try {
+      await aiChatApi.setPreset(activeConvId, presetId);
+      await loadConversations();
+    } catch (e) {
+      message.error(`设置角色失败: ${e}`);
+    }
+  }
+
   function handleOpenAgentSettings() {
     if (!activeConv) return;
     setAgentDraft({
@@ -597,55 +680,106 @@ function DesktopAiChatPage() {
     }
   }
 
-  const handleSend = useCallback(async (textOverride?: string) => {
+  /**
+   * 发送一条提问。
+   *
+   * @param textOverride 不传就取输入框
+   * @param opts.resendFrom 「重新生成 / 编辑重发」：先撤回这条提问及之后的所有消息再发
+   * @param opts.skipAttachments 重新生成时附件内容已经在原提问正文里了，别重复塞
+   */
+  const handleSend = useCallback(async (
+    textOverride?: string,
+    opts: { resendFrom?: AiMessage; skipAttachments?: boolean } = {},
+  ) => {
     const raw = textOverride ?? inputText;
     const text = raw.trim();
     if (!text || !activeConvId || streaming) return;
+    const convId = activeConvId;
+    const resendFrom = opts.resendFrom ?? editingFrom ?? undefined;
     if (!textOverride) setInputText("");
+    setEditingFrom(null);
     setStreaming(true);
     setContinuing(false);
-    setLiveTurn(newLiveTurn(activeConvId));
+    setLiveTurn(newLiveTurn(convId));
 
-    // 乐观添加用户消息
+    if (resendFrom) {
+      try {
+        await aiChatApi.truncateFrom(convId, resendFrom.id);
+      } catch (e) {
+        setStreaming(false);
+        setLiveTurn(null);
+        showAiError(e);
+        return;
+      }
+    }
+
+    // 乐观添加用户消息（撤回的那几条同时从列表里拿掉）
     const userMsg: AiMessage = {
       id: Date.now(),
-      conversation_id: activeConvId,
+      conversation_id: convId,
       role: "user",
       content: text,
       references: null,
       skill_calls: null,
       created_at: new Date().toISOString(),
     };
-    setMessages((prev) => [...prev, userMsg]);
+    setMessages((prev) => [
+      ...(resendFrom ? prev.filter((m) => m.id < resendFrom.id) : prev),
+      userMsg,
+    ]);
 
     // 注：ai:* 事件 listener 已经在顶层 useEffect 全局注册（mount once），
     // 这里只管发请求。事件流期间 liveTurn 会被
     // 全局 listener 持续刷新，无需再 register / cleanup。
 
     // 把 AttachmentPreview 按 kind 转成后端期望的 MessageAttachment
-    const attachmentsPayload: MessageAttachment[] = pendingAttachments.map(
-      previewToMessageAttachment,
-    );
+    const attachmentsPayload: MessageAttachment[] = opts.skipAttachments
+      ? []
+      : pendingAttachments.map(previewToMessageAttachment);
 
     try {
       // use_rag 永远传 false：智能模式下由 LLM 自己调 search_notes，
       // 不再走自动预召回（避免 token 浪费 + 让 LLM 有判断空间）。
       // 关掉智能模式时也不开 RAG，纯聊天体验最干净。
       await aiChatApi.sendMessage(
-        activeConvId,
+        convId,
         text,
         false,
         useSkills,
         attachmentsPayload.length > 0 ? attachmentsPayload : undefined,
       );
       // 发送成功后清空附件（失败时保留，让用户重试）
-      setPendingAttachments([]);
+      if (!opts.skipAttachments) setPendingAttachments([]);
     } catch (e) {
       setStreaming(false);
       setLiveTurn(null);
       showAiError(e);
     }
-  }, [inputText, activeConvId, streaming, useSkills, pendingAttachments]);
+  }, [inputText, activeConvId, streaming, useSkills, pendingAttachments, editingFrom]);
+
+  /** 重新生成：撤回这一轮的提问及回答，用原提问再问一次 */
+  function handleRegenerate(assistantIdx: number) {
+    const question = messages
+      .slice(0, assistantIdx)
+      .reverse()
+      .find((m) => m.role === "user");
+    if (!question) {
+      message.warning("找不到这条回答对应的提问");
+      return;
+    }
+    void handleSend(question.content, { resendFrom: question, skipAttachments: true });
+  }
+
+  /** 编辑重发：把提问放回输入框，发送时撤回它及之后的消息 */
+  function startEdit(msg: AiMessage) {
+    setEditingFrom(msg);
+    setInputText(msg.content);
+  }
+
+  function cancelEdit() {
+    setEditingFrom(null);
+    setInputText("");
+  }
 
   // handleSend 是 useCallback,闭包会随依赖变化重新生成；
   // pendingAutoSend 触发时需要拿最新的 handleSend,用 ref 桥接
@@ -777,33 +911,10 @@ function DesktopAiChatPage() {
     <div className="h-full flex flex-col min-h-0" style={{ overflow: "hidden" }}>
       {/* 右侧聊天区域（左侧历史记录由 SidePanel 的 AiPanel 提供） */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0">
-        {/* 页面级 Header：与待办一致，内容列 max-w-4xl 居中，右侧按钮自然留出边距 */}
-        <div className="px-4 pt-3 pb-2 shrink-0">
-          <div className="mx-auto flex w-full max-w-4xl items-end justify-between">
-            <div>
-              <h1 className="text-lg font-semibold flex items-center gap-2">
-                <Bot size={20} style={{ color: token.colorPrimary }} />
-                AI 问答
-              </h1>
-              <span className="text-xs" style={{ color: token.colorTextSecondary }}>
-                {conversations.length} 个对话 · {useSkills ? "智能模式" : "纯聊天"}
-              </span>
-            </div>
-            <Button
-              size="small"
-              type="primary"
-              icon={<Plus size={14} />}
-              onClick={handleNewConversation}
-            >
-              新对话
-            </Button>
-          </div>
-        </div>
-
         {!activeConvId ? (
           <div className="flex-1 flex items-center justify-center">
             <Empty
-              description="选择或创建一个对话开始 AI 问答"
+              description="选择或创建一个对话，开始与 AI 助手对话"
               image={Empty.PRESENTED_IMAGE_SIMPLE}
             >
               <Button type="primary" onClick={handleNewConversation}>
@@ -821,7 +932,7 @@ function DesktopAiChatPage() {
                 background: token.colorBgContainer,
               }}
             >
-              <div className="mx-auto flex w-full max-w-4xl items-center justify-between">
+              <div className="flex w-full items-center justify-between gap-3">
               <div className="flex items-center gap-2 min-w-0">
                 <span
                   className="font-medium truncate"
@@ -843,8 +954,29 @@ function DesktopAiChatPage() {
                     placeholder="选择模型"
                   />
                 </Tooltip>
+                {/* 角色预设：给本会话套一个身份（复用提示词库） */}
+                {presets.length > 0 && (
+                  <Tooltip title="给本会话套一个角色；角色只影响语气与视角，不改变检索与工具使用规则">
+                    <Select
+                      size="small"
+                      allowClear
+                      prefix={<UserRound size={12} />}
+                      popupMatchSelectWidth={false}
+                      placeholder="默认助手"
+                      style={{ minWidth: 120, maxWidth: 200 }}
+                      disabled={streaming}
+                      value={activeConv?.preset_id ?? undefined}
+                      onChange={(v) => void handleSetPreset(v ?? null)}
+                      options={presets.map((p) => ({
+                        value: p.id,
+                        label: p.title,
+                        title: p.description || p.prompt.slice(0, 60),
+                      }))}
+                    />
+                  </Tooltip>
+                )}
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 shrink-0">
                 <Tooltip
                   title={
                     useSkills
@@ -852,7 +984,7 @@ function DesktopAiChatPage() {
                       : "智能模式（已关闭）：纯聊天，AI 不会读取你的文档和外部工具"
                   }
                 >
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
                     <Wrench
                       size={14}
                       style={{
@@ -873,6 +1005,58 @@ function DesktopAiChatPage() {
                       onChange={setUseSkills}
                     />
                   </div>
+                </Tooltip>
+                {/* AI 写权限：控制内置 MCP 写工具（创建/修改/删除）能否被 AI 调用 */}
+                <Tooltip
+                  title={
+                    aiWritable
+                      ? "AI 写权限（已开启）：AI 可以创建/修改/删除你的文档、文件夹、标签、任务。关掉变只读，所有写操作会被后端拦截。"
+                      : "AI 写权限（已关闭，只读）：AI 只能读取知识库。打开后 AI 才能帮你建文档、改任务、加标签等。"
+                  }
+                >
+                  <div className="flex items-center gap-1.5 shrink-0 whitespace-nowrap">
+                    <Edit3
+                      size={14}
+                      style={{
+                        color: aiWritable
+                          ? token.colorPrimary
+                          : token.colorTextSecondary,
+                      }}
+                    />
+                    <span
+                      className="text-xs"
+                      style={{ color: token.colorTextSecondary }}
+                    >
+                      AI 写权限
+                    </span>
+                    <Switch
+                      size="small"
+                      checked={aiWritable}
+                      onChange={async (v) => {
+                        try {
+                          await setAiWritable(v);
+                          message.success(
+                            v ? "已允许 AI 修改知识库" : "已切换为只读，AI 写操作将被拦截",
+                          );
+                        } catch (e) {
+                          message.error(`切换失败：${e}`);
+                        }
+                      }}
+                    />
+                  </div>
+                </Tooltip>
+                {/* 把当前会话所有回复的执行过程收成一行摘要 */}
+                <Tooltip title="把所有回复的执行过程收成一行摘要">
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<ChevronsDownUp size={14} />}
+                    disabled={messages.length === 0}
+                    onClick={() => setCollapseSignal((n) => n + 1)}
+                    className="whitespace-nowrap"
+                  >
+                    收起过程
+                  </Button>
                 </Tooltip>
                 <Popover
                   open={agentOpen}
@@ -963,6 +1147,7 @@ function DesktopAiChatPage() {
                       setArchiveTitle(conv?.title ?? "");
                       setArchiveOpen(true);
                     }}
+                    className="whitespace-nowrap"
                   >
                     存为文档
                   </Button>
@@ -995,12 +1180,15 @@ function DesktopAiChatPage() {
                 </div>
               )}
 
-              {messages.map((msg) =>
+              {messages.map((msg, idx) =>
                 msg.role === "user" ? (
                   <MessageBubble
                     key={msg.id}
                     message={msg}
                     token={token}
+                    editing={editingFrom?.id === msg.id}
+                    canEdit={!streaming && !isOptimisticId(msg.id)}
+                    onEdit={() => startEdit(msg)}
                     onContextMenu={(e, m) => msgCtx.open(e.nativeEvent, m)}
                     contextActive={msgCtx.state.payload?.id === msg.id}
                   />
@@ -1009,9 +1197,10 @@ function DesktopAiChatPage() {
                   <div key={msg.id} className="mb-4 w-full">
                     <TurnCard
                       view={turnFromMessage(msg)}
-                      isLast={false}
+                      isLast={idx === messages.length - 1}
                       busy={streaming}
-                      collapseSignal={0}
+                      collapseSignal={collapseSignal}
+                      onRegenerate={() => handleRegenerate(idx)}
                       onContextMenu={(e, m) => msgCtx.open(e.nativeEvent, m)}
                       contextActive={msgCtx.state.payload?.id === msg.id}
                     />
@@ -1026,7 +1215,7 @@ function DesktopAiChatPage() {
                     view={turnFromLive(liveTurn)}
                     isLast
                     busy
-                    collapseSignal={0}
+                    collapseSignal={collapseSignal}
                     onStop={handleCancel}
                   />
                 </div>
@@ -1047,160 +1236,206 @@ function DesktopAiChatPage() {
               <AskNav questions={userQuestions} containerRef={listRef} />
             </div>
 
-            {/* 输入区域（上方为附加文档 chip 区，强制塞进上下文） */}
-            <div
-              className="shrink-0 px-4 py-3"
-              style={{
-                borderTop: `1px solid ${token.colorBorderSecondary}`,
-                background: token.colorBgContainer,
-              }}
-            >
+            {/* 输入区（对齐 KB composer）：一张卡片 = 顶部 chip 行 + 无框输入 + 底栏按钮 + 圆形发送 */}
+            <div className="shrink-0 px-4 pt-2 pb-4">
               <div className="mx-auto w-full max-w-4xl">
-              {/* 附加文档 chip 区：仅在挂载了文档时显示 */}
-              {attachedNotes.length > 0 && (
+              {editingFrom && (
                 <div
-                  className="flex flex-wrap items-center gap-1.5 mb-2 pb-2"
-                  style={{
-                    borderBottom: `1px dashed ${token.colorBorderSecondary}`,
-                  }}
+                  className="flex items-center gap-2 mb-2 text-xs px-2 py-1 rounded"
+                  style={{ background: token.colorWarningBg, color: token.colorWarningText }}
                 >
-                  <span
-                    className="inline-flex items-center gap-1 text-xs shrink-0"
-                    style={{ color: token.colorTextSecondary }}
-                  >
-                    <BookOpen size={12} />
-                    已附加：
+                  <Edit3 size={12} />
+                  <span className="flex-1">
+                    正在编辑一条提问：发送后会撤回它
+                    {(() => {
+                      const after = messages.filter((m) => m.id > editingFrom.id).length;
+                      return after > 0 ? `及之后的 ${after} 条消息` : "";
+                    })()}
+                    ，再用新内容重新提问
                   </span>
-                  {attachedNotes.map((n) => (
-                    <span
-                      key={n.id}
-                      className="inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded-full"
-                      style={{
-                        background: token.colorPrimaryBg,
-                        color: token.colorPrimary,
-                        maxWidth: 180,
-                      }}
-                    >
-                      <span className="truncate">{n.title || "未命名"}</span>
-                      <X
-                        size={11}
-                        style={{ cursor: "pointer", flexShrink: 0 }}
-                        onClick={() => handleRemoveAttached(n.id)}
+                  <Button size="small" type="link" className="!px-0" onClick={cancelEdit}>
+                    取消编辑
+                  </Button>
+                </div>
+              )}
+
+              <div
+                style={{
+                  borderRadius: 16,
+                  padding: "10px 12px 8px",
+                  background: token.colorBgElevated,
+                  boxShadow: `inset 0 0 0 1px ${token.colorBorder}, 0 10px 30px -12px rgba(0,0,0,0.18)`,
+                }}
+              >
+                {/* 顶部小标签行：文件夹范围 / 已附加文档 / 本次附件，有任一项才出现 */}
+                {(activeConv?.scope_folder_id != null ||
+                  attachedNotes.length > 0 ||
+                  pendingAttachments.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                    {activeConv?.scope_folder_id != null && (
+                      <span
+                        className="inline-flex items-center gap-1.5 text-xs"
+                        style={{
+                          height: 24,
+                          padding: "0 6px 0 9px",
+                          borderRadius: 7,
+                          background: token.colorFillTertiary,
+                          boxShadow: `inset 0 0 0 0.5px ${token.colorBorder}`,
+                          color: token.colorTextSecondary,
+                        }}
+                        title="本会话只在该文件夹及其子文件夹的文档里检索作答"
+                      >
+                        <FolderOpen size={12} />
+                        已限定在此文件夹（含子文件夹）范围内检索
+                        <X
+                          size={11}
+                          style={{ cursor: "pointer", flexShrink: 0, opacity: 0.6 }}
+                          onClick={handleClearScope}
+                        />
+                      </span>
+                    )}
+                    {attachedNotes.map((n) => (
+                      <span
+                        key={n.id}
+                        className="inline-flex items-center gap-1.5 text-xs"
+                        style={{
+                          height: 24,
+                          padding: "0 6px 0 9px",
+                          borderRadius: 7,
+                          background: token.colorFillTertiary,
+                          boxShadow: `inset 0 0 0 0.5px ${token.colorBorder}`,
+                          color: token.colorTextSecondary,
+                          maxWidth: 280,
+                        }}
+                        title={n.title || "未命名"}
+                      >
+                        <BookOpen size={12} />
+                        <span className="truncate">已附加：{n.title || "未命名"}</span>
+                        <X
+                          size={11}
+                          style={{ cursor: "pointer", flexShrink: 0, opacity: 0.6 }}
+                          onClick={() => handleRemoveAttached(n.id)}
+                        />
+                      </span>
+                    ))}
+                    {pendingAttachments.map((a) => (
+                      <AttachmentChip
+                        key={a.filePath}
+                        attachment={a}
+                        onRemove={() => handleRemoveAttachment(a.filePath)}
                       />
-                    </span>
-                  ))}
-                </div>
-              )}
+                    ))}
+                  </div>
+                )}
 
-              {/* 路线 A：本次发送的附件 chip 区（每条消息独立，发送后清空） */}
-              {pendingAttachments.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5 mb-2 pb-2"
-                  style={{
-                    borderBottom: `1px dashed ${token.colorBorderSecondary}`,
-                  }}
-                >
-                  <span
-                    className="inline-flex items-center gap-1 text-xs shrink-0"
-                    style={{ color: token.colorTextSecondary }}
-                  >
-                    <Paperclip size={12} />
-                    本次附件（{pendingAttachments.length}）：
-                  </span>
-                  {pendingAttachments.map((a) => (
-                    <AttachmentChip
-                      key={a.filePath}
-                      attachment={a}
-                      onRemove={() => handleRemoveAttachment(a.filePath)}
-                    />
-                  ))}
-                </div>
-              )}
-
-              <div className="flex gap-2 items-end">
-                <Tooltip title="附加文档到本对话上下文（整对话共享）">
-                  <Button
-                    icon={<BookOpen size={16} />}
-                    onClick={() => setAttachOpen(true)}
-                    disabled={streaming}
-                  />
-                </Tooltip>
-                <Tooltip title="附加文件作为本次提问的上下文（支持 Excel / PDF / Markdown / TXT 等，可多选）">
-                  <Button
-                    icon={<Paperclip size={16} />}
-                    loading={attachingFile}
-                    onClick={handleAddAttachment}
-                    disabled={streaming}
-                  />
-                </Tooltip>
-                {/* TextArea 包一层 relative，mic + clear 绝对定位浮在右下角，
-                    与各处带边框输入框「× 在 mic 左侧」的视觉规则一致。 */}
-                <div style={{ position: "relative", flex: 1 }}>
+                {/* 无框输入框：右侧浮动清空按钮 */}
+                <div style={{ position: "relative" }}>
                   <TextArea
+                    variant="borderless"
                     value={inputText}
                     onChange={(e) => setInputText(e.target.value)}
                     onKeyDown={handleKeyDown}
-                    placeholder="输入问题… (Enter 发送，Shift+Enter 换行)"
-                    autoSize={{ minRows: 1, maxRows: 4 }}
+                    placeholder="输入问题开始对话，AI 会参考你的笔记内容回答"
+                    autoSize={{ minRows: 2, maxRows: 8 }}
                     disabled={streaming}
-                    style={{ paddingRight: 64 }}
-                  />
-                  <div
                     style={{
-                      position: "absolute",
-                      right: 8,
-                      bottom: 6,
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
+                      padding: "6px 28px 4px 4px",
+                      fontSize: 14,
+                      lineHeight: 1.65,
+                      resize: "none",
                     }}
-                  >
-                    {inputText && !streaming && (
-                      <CloseCircleFilled
-                        onClick={() => setInputText("")}
-                        title="清空"
-                        style={{
-                          cursor: "pointer",
-                          fontSize: 14,
-                          color: token.colorTextTertiary,
-                          transition: "color 0.2s",
-                        }}
-                        onMouseEnter={(e) => {
-                          (e.currentTarget as unknown as HTMLElement).style.color =
-                            token.colorTextSecondary;
-                        }}
-                        onMouseLeave={(e) => {
-                          (e.currentTarget as unknown as HTMLElement).style.color =
-                            token.colorTextTertiary;
-                        }}
-                      />
-                    )}
-                    <MicButton
-                      disabled={streaming}
-                      onTranscribed={(text) =>
-                        setInputText((prev) => (prev ? `${prev} ${text}` : text))
-                      }
+                  />
+                  {inputText && !streaming && (
+                    <CloseCircleFilled
+                      onClick={() => setInputText("")}
+                      title="清空"
+                      style={{
+                        position: "absolute",
+                        top: 8,
+                        right: 4,
+                        fontSize: 14,
+                        color: token.colorTextTertiary,
+                        cursor: "pointer",
+                      }}
                     />
-                  </div>
+                  )}
                 </div>
-                {streaming ? (
-                  <Button
-                    danger
-                    icon={<StopCircle size={16} />}
-                    onClick={handleCancel}
+
+                {/* 底栏：功能按钮 + 快捷键提示 + 圆形发送 */}
+                <div className="flex items-center mt-1" style={{ gap: 4 }}>
+                  <Tooltip title="附加文档到本对话上下文（整对话共享）">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<BookOpen size={14} />}
+                      onClick={() => setAttachOpen(true)}
+                      disabled={streaming}
+                      style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
+                    >
+                      附加笔记
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="限定文件夹：只在某文件夹（含子文件夹）范围内检索作答">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<FolderOpen size={14} />}
+                      onClick={openScopeModal}
+                      disabled={streaming}
+                      style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
+                    >
+                      限定文件夹
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="附加文件作为本次提问的上下文（支持 Excel / PDF / Markdown / TXT 等，可多选）">
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<Paperclip size={14} />}
+                      loading={attachingFile}
+                      onClick={handleAddAttachment}
+                      disabled={streaming}
+                      style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
+                    >
+                      附件
+                    </Button>
+                  </Tooltip>
+                  <MicButton
+                    disabled={streaming}
+                    onTranscribed={(text) =>
+                      setInputText((prev) => (prev ? `${prev} ${text}` : text))
+                    }
+                  />
+                  <span className="flex-1" />
+                  <span
+                    className="text-xs whitespace-nowrap"
+                    style={{ marginRight: 8, color: token.colorTextTertiary }}
                   >
-                    停止
-                  </Button>
-                ) : (
-                  <Button
-                    type="primary"
-                    icon={<Send size={16} />}
-                    onClick={() => handleSend()}
-                    disabled={!inputText.trim()}
-                  >
-                    发送
-                  </Button>
-                )}
+                    Enter 发送 · Shift+Enter 换行
+                  </span>
+                  {streaming ? (
+                    <Tooltip title="停止生成">
+                      <Button
+                        danger
+                        shape="circle"
+                        icon={<StopCircle size={16} />}
+                        onClick={handleCancel}
+                        style={{ width: 36, height: 36, borderRadius: 10 }}
+                      />
+                    </Tooltip>
+                  ) : (
+                    <Tooltip title="发送">
+                      <Button
+                        type="primary"
+                        shape="circle"
+                        icon={<Send size={15} />}
+                        onClick={() => handleSend()}
+                        disabled={!inputText.trim()}
+                        style={{ width: 36, height: 36, borderRadius: 10 }}
+                      />
+                    </Tooltip>
+                  )}
+                </div>
               </div>
               </div>
             </div>
@@ -1215,6 +1450,33 @@ function DesktopAiChatPage() {
         onClose={() => setAttachOpen(false)}
         onConfirm={handleAttachConfirm}
       />
+
+      {/* 限定文件夹：选一个文件夹限定本对话的 RAG / 工具检索范围（含子文件夹） */}
+      <Modal
+        title="限定文件夹（检索范围）"
+        open={scopeModalOpen}
+        onOk={handleConfirmScope}
+        onCancel={() => setScopeModalOpen(false)}
+        okText="确定"
+        cancelText="取消"
+        destroyOnHidden
+      >
+        <p className="text-xs mb-2" style={{ color: token.colorTextSecondary }}>
+          选定后，本对话的 AI 只在该文件夹及其所有子文件夹的文档里检索作答；留空 = 全库检索。
+        </p>
+        <TreeSelect
+          style={{ width: "100%" }}
+          value={scopePick}
+          onChange={(v) => setScopePick(v as number | undefined)}
+          treeData={folders as unknown as Record<string, unknown>[]}
+          fieldNames={{ label: "name", value: "id", children: "children" }}
+          placeholder="选择文件夹（不选 = 全库）"
+          allowClear
+          treeDefaultExpandAll
+          showSearch
+          treeNodeFilterProp="name"
+        />
+      </Modal>
 
       {/* B 方向：归档对话 Modal */}
       <Modal
@@ -1264,24 +1526,68 @@ function AttachNotesModal({
   onConfirm: (ids: number[]) => void;
 }) {
   const [allNotes, setAllNotes] = useState<Note[]>([]);
+  const [allDailies, setAllDailies] = useState<DailyEntry[]>([]);
+  const [includeDaily, setIncludeDaily] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // 打开时拉全部文档 + 把当前已挂载的 ID 同步到选择器
+  // 打开时拉全部文档 + 日记，并把当前已挂载的 ID 同步到选择器
+  // 日记本质是 notes 表里 is_daily=1 的文档，id 与文档同一空间，后端 get_note 透明可拉
   useEffect(() => {
     if (!open) return;
     setSelected(currentIds);
     setLoading(true);
-    noteApi
-      .list({ page: 1, page_size: 500 })
-      .then((res) => setAllNotes(res.items))
-      .catch((e) => message.error(`加载文档失败: ${e}`))
+    Promise.all([noteApi.list({ page: 1, page_size: 500 }), dailyApi.listAll()])
+      .then(([notesRes, dailies]) => {
+        setAllNotes(notesRes.items);
+        setAllDailies(dailies);
+        const dailyIdSet = new Set(dailies.map((d) => d.id));
+        setIncludeDaily(currentIds.some((id) => dailyIdSet.has(id)));
+      })
+      .catch((e) => message.error(`加载失败: ${e}`))
       .finally(() => setLoading(false));
   }, [open, currentIds]);
 
+  // 取消勾选"附加日记"时，把已选中的日记从选择里剔除，避免遗留隐藏选择
+  function handleIncludeDailyChange(checked: boolean) {
+    setIncludeDaily(checked);
+    if (!checked) {
+      const dailyIdSet = new Set(allDailies.map((d) => d.id));
+      setSelected((prev) => prev.filter((id) => !dailyIdSet.has(id)));
+    }
+  }
+
+  // 日记选项：勾选时展示全部；不勾选时仅保留已选中的（避免 tag 显示成裸 id）
+  const visibleDailies = includeDaily
+    ? allDailies
+    : allDailies.filter((d) => selected.includes(d.id));
+
+  const groupedOptions = [
+    {
+      label: "文档",
+      options: allNotes.map((n) => ({
+        value: n.id,
+        label: n.title || `文档 #${n.id}`,
+      })),
+    },
+    ...(visibleDailies.length > 0
+      ? [
+          {
+            label: "日记",
+            options: visibleDailies.map((d) => ({
+              value: d.id,
+              label: `📅 ${d.daily_date}${
+                d.title && d.title !== d.daily_date ? ` ${d.title}` : ""
+              }`,
+            })),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <Modal
-      title="附加文档到对话上下文"
+      title="附加文档 / 日记到对话上下文"
       open={open}
       onCancel={onClose}
       onOk={() => onConfirm(selected)}
@@ -1292,16 +1598,22 @@ function AttachNotesModal({
     >
       <div className="flex flex-col gap-2">
         <div className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
-          被选中的文档会作为本对话的强制上下文（整个对话共享）。
+          被选中的内容会作为本对话的强制上下文（整个对话共享）。
           每篇按 60% 模型上下文的均分预算自动截断。
         </div>
+        <Checkbox
+          checked={includeDaily}
+          onChange={(e) => handleIncludeDailyChange(e.target.checked)}
+        >
+          同时附加日记
+        </Checkbox>
         <Select
           mode="multiple"
           showSearch
           value={selected}
           onChange={setSelected}
           loading={loading}
-          placeholder="搜索 / 选择文档…"
+          placeholder={includeDaily ? "搜索 / 选择文档或日记…" : "搜索 / 选择文档…"}
           style={{ width: "100%" }}
           maxTagCount={5}
           maxTagPlaceholder={(omitted) => `+${omitted.length}`}
@@ -1310,25 +1622,36 @@ function AttachNotesModal({
               .toLowerCase()
               .includes(input.toLowerCase())
           }
-          options={allNotes.map((n) => ({
-            value: n.id,
-            label: n.title || `文档 #${n.id}`,
-          }))}
+          options={groupedOptions}
         />
       </div>
     </Modal>
   );
 }
 
+/**
+ * 乐观插入的提问用 `Date.now()` 当临时 id（毫秒时间戳，13 位），真实 id 是自增主键。
+ * 临时 id 在库里不存在，不能拿来「编辑重发」—— 等 ai:done 重拉列表换成真 id 后再允许。
+ */
+function isOptimisticId(id: number): boolean {
+  return id >= 1_000_000_000_000;
+}
+
 /** 用户消息气泡（AI 回复由 TurnCard 渲染） */
 function MessageBubble({
   message: msg,
   token,
+  editing,
+  canEdit,
+  onEdit,
   onContextMenu,
   contextActive,
 }: {
   message: AiMessage;
   token: any;
+  editing?: boolean;
+  canEdit?: boolean;
+  onEdit?: () => void;
   onContextMenu?: (e: React.MouseEvent, m: AiMessage) => void;
   contextActive?: boolean;
 }) {
@@ -1367,13 +1690,25 @@ function MessageBubble({
             // （如 DOI / URL）也能在任意字符处断行，避免气泡被撑开溢出聊天区
             overflowWrap: "anywhere",
             maxWidth: "100%",
-            outline: contextActive ? `1px solid ${token.colorPrimary}` : "none",
+            outline: contextActive || editing ? `2px solid ${token.colorPrimaryBorder}` : "none",
             outlineOffset: 2,
-            transition: "outline .1s",
+            opacity: editing ? 0.7 : 1,
+            transition: "outline .1s, opacity .1s",
           }}
         >
           {msg.content}
         </div>
+        {canEdit && onEdit && !editing && (
+          <button
+            type="button"
+            onClick={onEdit}
+            className="inline-flex items-center gap-1 text-xs px-1"
+            style={{ color: token.colorTextTertiary, background: "transparent", border: "none", cursor: "pointer" }}
+          >
+            <Edit3 size={11} />
+            编辑
+          </button>
+        )}
       </div>
     </div>
   );

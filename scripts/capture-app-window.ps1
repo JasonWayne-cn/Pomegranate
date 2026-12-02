@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory = $true)][string]$Path,
-  [string]$ProcessName = "intelligent_notebook"
+  [string]$ProcessName = "pomegranate"
 )
 
 Add-Type -AssemblyName System.Drawing

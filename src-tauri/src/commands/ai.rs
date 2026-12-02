@@ -96,6 +96,7 @@ pub fn create_ai_conversation(
     state: State<'_, AppState>,
     title: Option<String>,
     model_id: Option<i64>,
+    scope_folder_id: Option<i64>,
 ) -> Result<AiConversation, String> {
     let title = title.unwrap_or_else(|| "新对话".to_string());
     let model_id = match model_id {
@@ -110,7 +111,44 @@ pub fn create_ai_conversation(
     };
     state
         .db
-        .create_ai_conversation(&title, model_id)
+        .create_ai_conversation(&title, model_id, scope_folder_id)
+        .map_err(|e| e.to_string())
+}
+
+/// 设置对话的 RAG 文件夹范围（AI 页"限定文件夹"）；None = 恢复全库。
+#[tauri::command]
+pub fn set_ai_conversation_scope_folder(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+    scope_folder_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_conversation_scope_folder(conversation_id, scope_folder_id)
+        .map_err(|e| e.to_string())
+}
+
+/// 设置对话的角色预设（提示词库里的一条）；None = 取消角色（默认助手）。
+#[tauri::command]
+pub fn set_ai_conversation_preset(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+    preset_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .db
+        .set_conversation_preset(conversation_id, preset_id)
+        .map_err(|e| e.to_string())
+}
+
+/// 从某条提问开始截断会话（编辑重发 / 重新生成）。返回删除条数。
+#[tauri::command]
+pub fn delete_ai_messages_from(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+    from_message_id: i64,
+) -> Result<usize, String> {
+    AiService::truncate_conversation_from(&state.db, conversation_id, from_message_id)
         .map_err(|e| e.to_string())
 }
 
@@ -541,7 +579,7 @@ pub fn get_or_create_companion_conversation(
     };
     let default_model = db.get_default_ai_model().map_err(|e| e.to_string())?;
     let conv = db
-        .create_ai_conversation(&title, default_model.id)
+        .create_ai_conversation(&title, default_model.id, None)
         .map_err(|e| e.to_string())?;
     // 自动把本文档挂上去作为附加上下文
     db.set_conversation_attached_notes(conv.id, &[note_id])

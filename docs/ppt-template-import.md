@@ -1,18 +1,18 @@
 # PPT 用户模板导入
 
-> 状态：P0/P1 已实施\
-> 决策日期：2026-11-02\
-> 目标：用户在 PPT-Master 中生成模板后，可以不修改主程序、不重打扩展包，直接把模板导入 Pomegranate 并使用。
+> 状态：P0/P1 已实施；v1.3.0 起支持从 PPTX 制作模板\
+> 决策日期：2026-11-02（导入）、2026-12-02（制作模板）\
+> 目标：用户在 PPT-Master 中生成模板后，可以不修改主程序、不重打扩展包，直接把模板导入 Pomegranate 并使用；也可以直接在应用内把一份 PPTX 转成可复用模板。
 
 ## 1. 范围
 
 | 做 | 不做 |
 | --- | --- |
-| 用户在 PPT-Master 中生成模板 | 在应用内从 PPTX 生成模板 |
-| 导入文件夹 / zip 到用户模板库 | 调用 AI 写 SVG |
-| 解析 `design_spec.md` + SVG，自动建索引 | 运行上游 `pptx_template_import.py` |
-| 模板库列出、预览、启停、删除、更新 | 依赖 Python |
-| 导入后立即被 PPT 生成使用 | 修改 `ppt-master` 扩展包 |
+| 用户在 PPT-Master 中生成模板 | 用 AI 重写/提炼模板（standard/fidelity 模式） |
+| 导入文件夹 / zip 到用户模板库 | 在应用内手工编辑 SVG |
+| **从 PPTX 制作模板**（镜像流水线，见 §15） | 上传模板中的脚本执行 |
+| 解析 `design_spec.md` + SVG，自动建索引 | 联网请求源文件内容 |
+| 模板库列出、预览、启停、删除、更新 | 修改已安装的 `ppt-master` 扩展包 |
 
 模板是数据。导入功能随应用发布一次，之后新增模板只需拷贝文件或点击导入。
 
@@ -580,3 +580,45 @@ app_data/ppt-templates/my_layout/
 - 不修改 `ppt-master` 扩展包
 - 不需要重新生成扩展 zip
 - 扩展包升级/卸载不会影响用户模板
+
+## 15. 从 PPTX 制作模板（扩展包 v1.3.0+）
+
+入口：扩展中心 → 模板库 → 「制作模板」→「从 PPTX 制作模板」。
+
+### 15.1 流水线
+
+扩展包内的 `template_entry.py` 按顺序调用上游脚本，主程序只负责作业目录、进度与安装：
+
+```text
+pptx_template_import.py <source.pptx> -o <import> --inheritance-mode both
+mirror_template_materialize.py <import> <workspace> --kind deck|layout
+svg_quality_checker.py <workspace>/templates --template-mode --canonical-authoring
+→ 补全 design_spec.md（页型/画布/主题色/字体）
+→ 复用 PptTemplateService 安装到 app_data/ppt-templates/<id>/
+```
+
+- `kind=deck`（默认）：按整份稿镜像，一页一个原型。
+- `kind=layout`：记录为品牌中性的版式。
+- 质量检查失败只作为警告，不阻断导入。
+- 图表/SmartArt 等无法矢量化的对象会降级为占位符或预览图，并写入警告。
+
+### 15.2 运行要求
+
+| 环境 | 要求 |
+| --- | --- |
+| 运行时 | Python **3.10+**（上游脚本使用 PEP 604，3.8 无法执行） |
+| 内置运行时 | 打包时传 `--template-python-runtime <dir>`，会放入 `runtime/python-templates/` 并写入清单 |
+| 未内置时 | 回退系统 Python 3.10+（可用 `PPT_MASTER_PYTHON` 指定解释器） |
+| Win7 | 不支持该功能（Win7 最高 Python 3.8），界面/命令会返回明确提示 |
+| 源文件 | 仅支持 `.pptx`，单文件 ≤ 300MB，全程本地处理 |
+
+### 15.3 作业与诊断
+
+- 作业目录：`<data_dir>/ppt-template-import/<jobId>/`（成功后删除，失败保留）。
+- 进度事件：`ppt-template-import://progress`（`jobId/stage/percent/message`）。
+- 取消：`ppt_template_cancel_create`，在当前阶段结束后停止子进程。
+- 冲突策略：默认 `rename`（同名另存为新 id），可选覆盖或跳过。
+
+### 15.4 与手工导入的关系
+
+制作完成后直接走既有安装链路，产物与手工导入的模板完全一致；可导出 zip 分享，也可继续用「导入文件夹 / 导入 zip」分发。

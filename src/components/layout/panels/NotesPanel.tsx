@@ -34,6 +34,7 @@ import {
   Pin,
   PinOff,
   Inbox,
+  Sparkles,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderFilled } from "@ant-design/icons";
@@ -44,6 +45,7 @@ import { MicButton } from "@/components/MicButton";
 import { useTabsStore } from "@/store/tabs";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
 import {
+  aiChatApi,
   folderApi,
   importApi,
   noteApi,
@@ -1344,6 +1346,26 @@ export function NotesPanel() {
         onClick: () => {
           startCreateChild(key);
           close();
+        },
+      },
+      { type: "divider" },
+      // ─── 对此文件夹问 AI：新建一个检索范围限定到本文件夹（含子孙）的会话并跳转 ───
+      {
+        key: "ask-ai-folder",
+        icon: <Sparkles size={14} />,
+        label: "对此文件夹问 AI",
+        onClick: async () => {
+          close();
+          try {
+            const conv = await aiChatApi.createConversation(
+              `📁 ${name}`,
+              undefined,
+              folderId,
+            );
+            navigate("/ai", { state: { activeConvId: conv.id } });
+          } catch (e) {
+            message.error(`发起文件夹问答失败: ${e}`);
+          }
         },
       },
       { type: "divider" },

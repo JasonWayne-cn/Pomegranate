@@ -23,13 +23,21 @@ import type {
   ExternalMountInput,
   ExternalMountUpdate,
   MountScanProgress,
+  MountSyncScope,
 } from "@/types";
 import { SyncTypeFields } from "./SyncTypeFields";
+import { MountScopeSelector } from "./MountScopeSelector";
 import { MountFileBrowser } from "@/components/mounts/MountFileBrowser";
 
 interface Props {
   compact?: boolean;
 }
+
+const DEFAULT_SCOPE: MountSyncScope = {
+  mode: "all",
+  paths: [],
+  rootFiles: true,
+};
 
 /** Windows canonicalize 会带 \\?\ 前缀，展示时去掉 */
 function displayPath(path: string): string {
@@ -63,6 +71,7 @@ export function MountSettingsSection({ compact }: Props) {
   const [editOpen, setEditOpen] = useState(false);
   const [editingMount, setEditingMount] = useState<ExternalMount | null>(null);
   const [editForm] = Form.useForm<ExternalMountUpdate>();
+  const [editScope, setEditScope] = useState<MountSyncScope>(DEFAULT_SCOPE);
   // 当前在下方内嵌浏览的挂载点；null = 收起文件列表
   const [browseMountId, setBrowseMountId] = useState<number | null>(null);
 
@@ -147,6 +156,7 @@ export function MountSettingsSection({ compact }: Props) {
 
   function openEdit(mount: ExternalMount) {
     setEditingMount(mount);
+    setEditScope(mount.syncScope ?? DEFAULT_SCOPE);
     editForm.setFieldsValue({
       name: mount.name,
       readOnly: mount.readOnly,
@@ -160,13 +170,29 @@ export function MountSettingsSection({ compact }: Props) {
 
   async function submitEdit() {
     if (!editingMount) return;
+    if (
+      editScope.mode === "include" &&
+      editScope.paths.length === 0 &&
+      !editScope.rootFiles
+    ) {
+      message.error(
+        "白名单模式至少选择一个子文件夹，或开启「同步根目录直属文件」。",
+      );
+      return;
+    }
     try {
       const values = await editForm.validateFields();
-      await mountApi.update(editingMount.id, values);
+      const scopeChanged =
+        JSON.stringify(editingMount.syncScope ?? DEFAULT_SCOPE) !==
+        JSON.stringify(editScope);
+      const id = editingMount.id;
+      await mountApi.update(id, { ...values, syncScope: editScope });
       message.success("同步设置已更新");
       setEditOpen(false);
       setEditingMount(null);
       await loadMounts(true);
+      // 新纳入的文件夹需要重扫才会出现在程序里；移出范围的由后端立即删除。
+      if (scopeChanged) void runScan(id);
     } catch (e) {
       if (e && typeof e === "object" && "errorFields" in e) return;
       message.error(`保存失败: ${e}`);
@@ -426,7 +452,7 @@ export function MountSettingsSection({ compact }: Props) {
             <div className="mb-2 text-sm">同步文件类型</div>
             <SyncTypeFields />
             <div className="mt-2 text-xs opacity-60">
-              关闭的类型不会扫描新文件。
+              关闭的类型不会扫描新文件。子文件夹同步范围可在创建后的「同步设置」中选择。
             </div>
           </div>
           <Space size="large" wrap>
@@ -481,6 +507,13 @@ export function MountSettingsSection({ compact }: Props) {
               关闭类型后已索引的文档会保留，但停止同步。
             </div>
           </div>
+          {editingMount && (
+            <MountScopeSelector
+              mountId={editingMount.id}
+              value={editScope}
+              onChange={setEditScope}
+            />
+          )}
           <Space size="large" wrap>
             <Form.Item name="readOnly" label="只读" valuePropName="checked">
               <Switch />

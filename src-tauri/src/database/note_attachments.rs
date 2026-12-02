@@ -156,6 +156,22 @@ impl Database {
         Ok(rows)
     }
 
+    /// 全库 `(note_id, sha256_hex)` 引用对，供同步范围过滤附件用。
+    ///
+    /// 不走 GROUP BY：范围判定需要知道"每个 hash 还被哪些笔记引用"，
+    /// 共享附件只要有一篇允许同步的笔记引用就必须保留。
+    pub fn list_note_attachment_hash_pairs(&self) -> Result<Vec<(i64, String)>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare("SELECT note_id, sha256_hex FROM note_attachments")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 按 sha256 列出**所有**本地路径（一附件可能被多文档引用）。
     ///
     /// 给 push 端构造 `AttachmentEntry.paths` 用：让 manifest 携带"这个 hash 在写端的所有原路径"，

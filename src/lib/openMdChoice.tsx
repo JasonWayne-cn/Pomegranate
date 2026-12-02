@@ -91,7 +91,7 @@ export function resolveOpenMdMode(fileName: string): Promise<OpenMdMode> {
           <div>
             <div className="font-medium">加入知识库</div>
             <div className="text-xs opacity-65">
-              参与全文搜索、双向链接、AI 问答，出现在文档列表里。
+              参与全文搜索、双向链接、AI 助手，出现在文档列表里。
             </div>
           </div>
           <div>

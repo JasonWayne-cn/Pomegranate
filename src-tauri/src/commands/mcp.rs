@@ -385,12 +385,12 @@ pub async fn mcp_internal_call_tool(
     name: String,
     arguments: Option<JsonValue>,
 ) -> Result<String, String> {
-    // 写工具拦截：用户在设置页/AI 问答页关掉了"允许 AI 修改"时，写工具一律拒掉
+    // 写工具拦截：用户在设置页/AI 助手页关掉了"允许 AI 修改"时，写工具一律拒掉
     // 不去重启 KbServer（成本高），而是在 in-memory client 调用前网关拦截
     if is_kb_write_tool(&name) && !read_ai_writable(&state) {
         return Err(format!(
             "AI 写权限已关闭。要让 AI 修改你的知识库，请到 设置 → MCP 服务器 \
-             或 AI 问答页顶部 打开「允许 AI 修改我的知识库」开关。\
+             或 AI 助手页顶部 打开「允许 AI 修改我的知识库」开关。\
              被拦截的工具：{name}"
         ));
     }

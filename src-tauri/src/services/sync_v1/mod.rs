@@ -29,6 +29,7 @@ pub mod note_md;
 pub mod pull;
 pub mod push;
 pub mod runtime;
+pub mod scope;
 
 pub use manifest::compute_local_manifest;
 

@@ -65,6 +65,98 @@ pub fn office_file_size(path: String) -> Result<u64, String> {
     pptx_spike::file_size(&path).map_err(|e| e.to_string())
 }
 
+/// 文件指纹（size + mtime 秒）。文件不存在时返回 `null`。
+///
+/// 前端在成功打开时记录指纹；文件被重命名后据此在同目录里找回同一文件
+/// （Windows/Linux 重命名不会改变 size 与 mtime）。
+#[derive(serde::Serialize)]
+pub struct OfficeFileStat {
+    pub size: u64,
+    pub mtime: i64,
+}
+
+fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub fn office_file_stat(path: String) -> Result<Option<OfficeFileStat>, String> {
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(Some(OfficeFileStat {
+            size: meta.len(),
+            mtime: mtime_secs(&meta),
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// 文件被重命名/移动后，在**原目录**里按 (扩展名, size, mtime) 找唯一候选。
+///
+/// 只覆盖「原地改名」这个最常见场景；多个候选时返回 None，交给用户手动重选。
+#[tauri::command]
+pub fn office_find_renamed(
+    path: String,
+    size: u64,
+    mtime: i64,
+) -> Result<Option<String>, String> {
+    let original = std::path::Path::new(&path);
+    let Some(parent) = original.parent() else {
+        return Ok(None);
+    };
+    let ext = original
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut hits: Vec<String> = Vec::new();
+    let Ok(reader) = std::fs::read_dir(parent) else {
+        return Ok(None);
+    };
+    for entry in reader.flatten() {
+        let candidate = entry.path();
+        if candidate == original {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        // Office 临时锁文件 / 隐藏文件不参与匹配
+        if name.starts_with("~$") || name.starts_with('.') || name.starts_with("~WRL") {
+            continue;
+        }
+        let cext = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if cext != ext {
+            continue;
+        }
+        if meta.len() != size {
+            continue;
+        }
+        if mtime > 0 && mtime_secs(&meta) != mtime {
+            continue;
+        }
+        hits.push(candidate.to_string_lossy().to_string());
+    }
+
+    if hits.len() == 1 {
+        Ok(hits.pop())
+    } else {
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 pub fn office_xlsx_preview(
     path: String,

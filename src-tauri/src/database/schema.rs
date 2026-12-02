@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 97;
+pub const SCHEMA_VERSION: i32 = 98;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -134,6 +134,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             94 => migrate_v94_to_v95(conn)?,
             95 => migrate_v95_to_v96(conn)?,
             96 => migrate_v96_to_v97(conn)?,
+            97 => migrate_v97_to_v98(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3596,6 +3597,22 @@ fn migrate_v96_to_v97(conn: &Connection) -> Result<(), AppError> {
     )?;
 
     set_version(conn, 97)?;
+    Ok(())
+}
+
+/// v97 -> v98：外部目录挂载支持子文件夹同步范围。
+fn migrate_v97_to_v98(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v97 -> v98 (外部挂载子文件夹同步范围)");
+
+    let cols = list_columns(conn, "external_mounts")?;
+    if !cols.iter().any(|c| c == "sync_scope") {
+        conn.execute_batch(
+            "ALTER TABLE external_mounts ADD COLUMN sync_scope TEXT NOT NULL
+             DEFAULT '{\"mode\":\"all\",\"paths\":[],\"rootFiles\":true}';",
+        )?;
+    }
+
+    set_version(conn, 98)?;
     Ok(())
 }
 

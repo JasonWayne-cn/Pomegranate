@@ -99,3 +99,32 @@ export interface PptTemplateCatalog {
   layouts: Record<string, PptTemplateCatalogEntry>;
   charts?: PptChartsIndex | Record<string, PptChartMeta> | null;
 }
+
+/** 从用户 PPTX 制作模板的类型。 */
+export type PptxTemplateKind = "deck" | "layout";
+
+/** 从 PPTX 制作模板的请求。 */
+export interface PptxTemplateCreateInput {
+  sourcePath: string;
+  templateId: string;
+  displayName: string;
+  description?: string | null;
+  kind?: PptxTemplateKind;
+  conflict?: PptTemplateConflictPolicy | null;
+  keepImages?: boolean | null;
+}
+
+/** 制作模板进度事件。 */
+export interface PptxTemplateProgress {
+  jobId: string;
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+/** 制作模板结果。 */
+export interface PptxTemplateCreateResult {
+  jobId: string;
+  template: PptUserTemplate;
+  warnings: string[];
+}

@@ -71,8 +71,6 @@ pub fn push<R: Runtime, E: Emitter<R>>(
             message: "计算本地 manifest…".into(),
         },
     );
-    let mut local = manifest::compute_local_manifest(db, app_version, device)?;
-
     let _ = emitter.emit(
         event_name,
         ProgressEvent {
@@ -139,10 +137,13 @@ pub fn push<R: Runtime, E: Emitter<R>>(
     });
 
     // v91：升级后第一次同步的文件夹配对（同 pull）。只推不拉时也要配，否则会把另一套 uuid
-    // 写上远端，别的设备拉下来就是两份同名文件夹。配上了就重算本地 manifest。
-    if super::folder_sync::adopt_remote_folder_ids(db, &remote.folders)? > 0 {
-        local = manifest::compute_local_manifest(db, app_version, device)?;
-    }
+    // 写上远端，别的设备拉下来就是两份同名文件夹。
+    super::folder_sync::adopt_remote_folder_ids(db, &remote.folders)?;
+
+    // 同步范围必须在配对之后加载：配对可能改写本地文件夹的 stable_uuid。
+    let scope = super::scope::SyncScope::load(db)?;
+    let mut local = manifest::compute_local_manifest(db, app_version, device)?;
+    scope.apply_to_local_manifest(db, &mut local)?;
 
     let diff = manifest::diff_manifests(&local, &remote);
 
@@ -437,7 +438,19 @@ pub fn push<R: Runtime, E: Emitter<R>>(
     // 本机所有 unique sha256 → has_attachment 远端 → 缺失的 put_attachment 上传。
     // 顺序在 manifest 写入之前：保证 manifest 公布的 hash 都已经在远端，
     // 避免拉端拿到 manifest 后 get_attachment 失败。
-    let local_attachments = db.list_all_unique_attachments().unwrap_or_default();
+    // 只上传「同步范围内」的附件：manifest.attachments 已被 scope 过滤，
+    // 共享附件只要还有一篇允许同步的文档引用就会保留。
+    let allowed_attachment_hashes: std::collections::HashSet<String> = local
+        .attachments
+        .iter()
+        .map(|attachment| attachment.hash.clone())
+        .collect();
+    let local_attachments: Vec<_> = db
+        .list_all_unique_attachments()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|attachment| allowed_attachment_hashes.contains(&attachment.sha256_hex))
+        .collect();
     let total_attach = local_attachments.len();
     for (idx, att) in local_attachments.iter().enumerate() {
         let _ = emitter.emit(

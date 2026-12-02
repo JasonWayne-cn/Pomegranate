@@ -31,6 +31,66 @@ export interface RecentFile {
 const RECENT_KEY = "office.recentFiles";
 const MAX_RECENT = 12;
 
+/**
+ * 文件指纹缓存（path → size+mtime）。
+ *
+ * 用途：硬盘上「原地改名」后，旧绝对路径失效（os error 2）。打开前若发现路径不存在，
+ * 用之前记录的同目录 (扩展名, size, mtime) 找回唯一候选，自动把标签切换到新路径。
+ */
+const FINGERPRINT_KEY = "office.fileFingerprints";
+const MAX_FINGERPRINTS = 80;
+
+export interface FileFingerprint {
+  size: number;
+  mtime: number;
+}
+
+function loadFingerprintMap(): Record<string, FileFingerprint> {
+  try {
+    const raw = localStorage.getItem(FINGERPRINT_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object"
+      ? (parsed as Record<string, FileFingerprint>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistFingerprintMap(map: Record<string, FileFingerprint>): void {
+  try {
+    const entries = Object.entries(map).slice(-MAX_FINGERPRINTS);
+    localStorage.setItem(FINGERPRINT_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    /* 存储失败不影响打开 */
+  }
+}
+
+export function loadFileFingerprint(path: string): FileFingerprint | null {
+  return loadFingerprintMap()[path] ?? null;
+}
+
+export function saveFileFingerprint(path: string, fp: FileFingerprint): void {
+  const map = loadFingerprintMap();
+  delete map[path];
+  map[path] = fp;
+  persistFingerprintMap(map);
+}
+
+/** 改名后把指纹从旧路径迁移到新路径 */
+export function moveFileFingerprint(
+  from: string,
+  to: string,
+  fp: FileFingerprint,
+): void {
+  const map = loadFingerprintMap();
+  delete map[from];
+  delete map[to];
+  map[to] = fp;
+  persistFingerprintMap(map);
+}
+
 /** 去重（按 path）+ 置顶 + 截断；纯函数便于单测。 */
 export function mergeRecent(list: RecentFile[], entry: RecentFile): RecentFile[] {
   return [entry, ...list.filter((item) => item.path !== entry.path)].slice(0, MAX_RECENT);

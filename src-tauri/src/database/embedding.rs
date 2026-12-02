@@ -129,21 +129,37 @@ impl Database {
         model: &str,
         dim: i64,
         top_k: usize,
+        folder_ids: Option<&[i64]>,
     ) -> Result<Vec<(i64, String, String, f64)>, AppError> {
         let conn = self.conn_lock()?;
         let query_blob = crate::services::embedding::to_bytes(query_vec);
 
-        let mut stmt = conn.prepare(
+        // 文件夹范围（"对此文件夹问 AI"）：整数内联，无注入风险。
+        let folder_clause = match folder_ids {
+            Some(ids) if !ids.is_empty() => {
+                let list = ids
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" AND n.folder_id IN ({})", list)
+            }
+            _ => String::new(),
+        };
+
+        let sql = format!(
             "SELECT ne.note_id, n.title, ne.content,
                     MIN(vec_distance_cosine(ne.vector, ?1)) AS distance
              FROM note_embeddings ne
              JOIN notes n ON n.id = ne.note_id
              WHERE ne.model = ?2 AND ne.dim = ?3
-               AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_encrypted = 0
+               AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_encrypted = 0{folder}
              GROUP BY ne.note_id
              ORDER BY distance ASC
              LIMIT ?4",
-        )?;
+            folder = folder_clause,
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
         let rows = stmt
             .query_map(params![query_blob, model, dim, top_k as i64], |r| {

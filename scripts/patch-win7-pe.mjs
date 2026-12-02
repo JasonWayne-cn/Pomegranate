@@ -123,9 +123,9 @@ function discoverTargets() {
   // 只处理本次构建 profile 的产物：避免 release 打包时误触被其他会话占用的 debug exe
   const profiles =
     process.env.WIN7_BUILD_PROFILE === "debug" ? ["debug"] : ["release"];
-  // cargo 产物名为 package name（intelligent_notebook.exe），
+  // cargo 产物名为 package name（pomegranate.exe），
   // Tauri bundler 在后续阶段才改名为 mainBinaryName（Pomegranate.exe）。
-  const exeNames = ["Pomegranate.exe", "intelligent_notebook.exe", "IntelligentNoteBook.exe"];
+  const exeNames = ["Pomegranate.exe", "pomegranate.exe", "IntelligentNoteBook.exe"];
   for (const profile of profiles) {
     for (const name of exeNames) {
       candidates.push(join(SRC_TAURI, "target", profile, name));

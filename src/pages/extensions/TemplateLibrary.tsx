@@ -16,6 +16,7 @@ import {
   Input,
   List,
   Modal,
+  Progress,
   Select,
   Space,
   Switch,
@@ -26,10 +27,12 @@ import {
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  FilePlus2,
   FolderOpen,
   FolderPlus,
   MoreHorizontal,
   RefreshCw,
+  Sparkles,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -38,6 +41,7 @@ import type {
   PptTemplateConflictPolicy,
   PptTemplatePreview,
   PptUserTemplate,
+  PptxTemplateKind,
 } from "@/types/pptTemplate";
 
 const { Text, Paragraph } = Typography;
@@ -72,6 +76,105 @@ export default function TemplateLibrary() {
   const [renameTarget, setRenameTarget] = useState<PptUserTemplate | null>(null);
   const [renameName, setRenameName] = useState("");
   const [renameDesc, setRenameDesc] = useState("");
+
+  // ─── 从 PPTX 制作模板 ───
+  const [makerOpen, setMakerOpen] = useState(false);
+  const [makerSource, setMakerSource] = useState("");
+  const [makerName, setMakerName] = useState("");
+  const [makerId, setMakerId] = useState("");
+  const [makerDesc, setMakerDesc] = useState("");
+  const [makerKind, setMakerKind] = useState<PptxTemplateKind>("deck");
+  const [makerConflict, setMakerConflict] =
+    useState<PptTemplateConflictPolicy>("rename");
+  const [makerKeepImages, setMakerKeepImages] = useState(true);
+  const [makerRunning, setMakerRunning] = useState(false);
+  const [makerPercent, setMakerPercent] = useState(0);
+  const [makerStage, setMakerStage] = useState("");
+  const [makerJobId, setMakerJobId] = useState<string | null>(null);
+
+  function openMaker() {
+    setMakerSource("");
+    setMakerName("");
+    setMakerDesc("");
+    setMakerKind("deck");
+    setMakerConflict("rename");
+    setMakerKeepImages(true);
+    setMakerRunning(false);
+    setMakerPercent(0);
+    setMakerStage("");
+    setMakerJobId(null);
+    setMakerId(`pptx-${Date.now().toString(36).slice(-6)}`);
+    setMakerOpen(true);
+  }
+
+  async function pickPptx() {
+    let picked: string | string[] | null = null;
+    try {
+      picked = await openDialog({
+        multiple: false,
+        filters: [{ name: "PowerPoint", extensions: ["pptx"] }],
+      });
+    } catch (e) {
+      message.error(String(e));
+      return;
+    }
+    if (!picked || Array.isArray(picked)) return;
+    setMakerSource(picked);
+    if (!makerName.trim()) {
+      const base = picked.split(/[\\/]/).pop() ?? "";
+      setMakerName(base.replace(/\.pptx$/i, ""));
+    }
+  }
+
+  async function startMaker() {
+    if (!makerSource || !makerName.trim() || !makerId.trim()) return;
+    setMakerRunning(true);
+    setMakerPercent(0);
+    setMakerStage("准备中…");
+    setMakerJobId(null);
+    const unlisten = await pptTemplateApi.onCreateProgress((payload) => {
+      setMakerJobId(payload.jobId);
+      setMakerPercent(payload.percent);
+      setMakerStage(payload.message || payload.stage);
+    });
+    try {
+      const result = await pptTemplateApi.createFromPptx({
+        sourcePath: makerSource,
+        templateId: makerId.trim().toLowerCase(),
+        displayName: makerName.trim(),
+        description: makerDesc.trim() || null,
+        kind: makerKind,
+        conflict: makerConflict,
+        keepImages: makerKeepImages,
+      });
+      setMakerJobId(result.jobId);
+      setMakerPercent(100);
+      message.success(`模板「${result.template.displayName}」已创建`);
+      for (const warning of result.warnings) {
+        message.warning(warning);
+      }
+      setMakerOpen(false);
+      notifyTemplatesChanged();
+      await load();
+    } catch (e) {
+      message.error(`制作模板失败：${String(e)}`);
+    } finally {
+      unlisten();
+      setMakerRunning(false);
+    }
+  }
+
+  async function cancelMaker() {
+    if (!makerJobId) return;
+    try {
+      const ok = await pptTemplateApi.cancelCreate(makerJobId);
+      message.info(
+        ok ? "已请求取消，将在当前阶段结束后停止" : "作业已结束或不存在",
+      );
+    } catch (e) {
+      message.error(String(e));
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -336,6 +439,22 @@ export default function TemplateLibrary() {
         </Space>
       </div>
 
+      <Card size="small" className="mb-3" title="制作模板">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Text type="secondary">
+            上传一份 .pptx，自动镜像生成可复用的 PPT 模板（保留母版、版式与页面结构）。
+          </Text>
+          <Button
+            type="primary"
+            ghost
+            icon={<Sparkles size={16} />}
+            onClick={openMaker}
+          >
+            从 PPTX 制作模板
+          </Button>
+        </div>
+      </Card>
+
       <Alert
         className="mb-3"
         type="info"
@@ -576,6 +695,119 @@ export default function TemplateLibrary() {
               </List.Item>
             )}
           />
+        </div>
+      </Modal>
+
+      <Modal
+        open={makerOpen}
+        title="从 PPTX 制作模板"
+        width={640}
+        maskClosable={!makerRunning}
+        onCancel={() => {
+          if (!makerRunning) setMakerOpen(false);
+        }}
+        footer={null}
+      >
+        <div className="space-y-3">
+          <div className="flex items-center gap-2">
+            <Button
+              icon={<FilePlus2 size={16} />}
+              onClick={() => void pickPptx()}
+              disabled={makerRunning}
+            >
+              选择 PPTX
+            </Button>
+            <Text
+              type="secondary"
+              className="min-w-0 flex-1 truncate"
+              title={makerSource}
+            >
+              {makerSource || "尚未选择文件"}
+            </Text>
+          </div>
+          <Input
+            placeholder="模板名称"
+            value={makerName}
+            onChange={(e) => setMakerName(e.target.value)}
+            disabled={makerRunning}
+          />
+          <Input
+            placeholder="模板 ID（小写字母/数字/-/_）"
+            value={makerId}
+            onChange={(e) => setMakerId(e.target.value)}
+            disabled={makerRunning}
+          />
+          <Input.TextArea
+            placeholder="模板描述（可选）"
+            rows={2}
+            value={makerDesc}
+            onChange={(e) => setMakerDesc(e.target.value)}
+            disabled={makerRunning}
+          />
+          <div className="grid grid-cols-2 gap-3">
+            <Select
+              value={makerKind}
+              onChange={(value: PptxTemplateKind) => setMakerKind(value)}
+              disabled={makerRunning}
+              options={[
+                { value: "deck", label: "Deck（整份稿）" },
+                { value: "layout", label: "Layout（中性版式）" },
+              ]}
+            />
+            <Select
+              value={makerConflict}
+              onChange={(value: PptTemplateConflictPolicy) =>
+                setMakerConflict(value)
+              }
+              disabled={makerRunning}
+              options={[
+                { value: "rename", label: "同名时另存为新 id" },
+                { value: "overwrite", label: "覆盖同名模板" },
+                { value: "reject", label: "同名则跳过" },
+              ]}
+            />
+          </div>
+          <Checkbox
+            checked={makerKeepImages}
+            onChange={(e) => setMakerKeepImages(e.target.checked)}
+            disabled={makerRunning}
+          >
+            保留源稿中的图片资源（推荐）
+          </Checkbox>
+          {makerRunning && (
+            <div className="rounded border border-slate-200 p-3">
+              <Progress percent={makerPercent} status="active" />
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <Text type="secondary" className="text-xs">
+                  {makerStage || "准备中…"}
+                </Text>
+                <Button
+                  size="small"
+                  danger
+                  disabled={!makerJobId}
+                  onClick={() => void cancelMaker()}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button
+              onClick={() => setMakerOpen(false)}
+              disabled={makerRunning}
+            >
+              关闭
+            </Button>
+            <Button
+              type="primary"
+              loading={makerRunning}
+              disabled={!makerSource || !makerName.trim()}
+              onClick={() => void startMaker()}
+            >
+              开始制作
+            </Button>
+          </div>
         </div>
       </Modal>
 

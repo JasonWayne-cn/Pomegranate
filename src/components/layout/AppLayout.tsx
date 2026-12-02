@@ -2,7 +2,7 @@ import { useRef, useState, useEffect, useCallback } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { Layout, Button, theme as antdTheme, Tooltip, Dropdown, message } from "antd";
 import { PushpinOutlined, PushpinFilled } from "@ant-design/icons";
-import { Search, Palette, ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Search, Palette, ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen, MessageSquare } from "lucide-react";
 import { getCurrentWindow, type Window } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -35,6 +35,7 @@ import { CloseRequestedListener } from "@/components/ui/CloseRequestedListener";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncStatusButton } from "./SyncStatusButton";
 import { TourEntry } from "@/components/onboarding/TourEntry";
+import { FeedbackModal } from "@/components/feedback/FeedbackModal";
 import { syncV1Api } from "@/lib/api";
 
 const { Header, Sider, Content } = Layout;
@@ -339,6 +340,7 @@ export function AppLayout() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [asrCaptureOpen, setAsrCaptureOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   // 更新状态来自 App 顶层 UpdaterProvider 的单例（Rust 侧只有一份状态，多窗口共享）
   const updater = useUpdater();
   const update = updater?.update ?? null;
@@ -598,6 +600,13 @@ export function AppLayout() {
               onCheck={() => void checkManually()}
             />
             <TourEntry />
+            <Tooltip title="问题反馈">
+              <Button
+                type="text"
+                icon={<MessageSquare size={16} />}
+                onClick={() => setFeedbackOpen(true)}
+              />
+            </Tooltip>
             <RibbonBar />
             <Tooltip title="搜索 (Ctrl+K)">
               <Button
@@ -672,6 +681,10 @@ export function AppLayout() {
         onClose={() => setAsrCaptureOpen(false)}
       />
       <UpdateModal open={modalOpen} onClose={closeModal} />
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+      />
       <ExitConfirmListener />
       <CloseRequestedListener />
       <AsrToggleController />

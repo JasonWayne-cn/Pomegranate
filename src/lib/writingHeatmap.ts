@@ -18,6 +18,8 @@ export interface HeatCell {
   level: HeatLevel;
   /** 今天之后的日子：只占位不着色 */
   future: boolean;
+  /** 月视图里不属于当月的占位格（不交互、不着色） */
+  outside?: boolean;
 }
 
 export interface YearHeatmap {
@@ -29,6 +31,8 @@ export interface YearHeatmap {
   max: number;
   /** 区间内有写作的天数 */
   activeDays: number;
+  /** 区间内总字数 */
+  totalWords: number;
 }
 
 /** 字数 → 色阶。按 sqrt(字数 / 最大值) 分四档：
@@ -44,12 +48,12 @@ export function heatLevel(words: number, max: number): HeatLevel {
 
 /**
  * 构建以 today 所在周为最后一列、共 weeks 列的热力图。
- * 需要的 trend 天数 = weeks * 7（调用方传 getWritingTrend(371) 足够 53 周）。
+ * 默认 52 周（364 天）；调用方传 getWritingTrend(364) 即可。
  */
 export function buildYearHeatmap(
   trend: DailyWritingStat[],
   today: Date = new Date(),
-  weeks = 53,
+  weeks = 52,
 ): YearHeatmap {
   const byDate = new Map(trend.map((t) => [t.date, t.word_count]));
   const todayYmd = localYmd(today);
@@ -64,6 +68,7 @@ export function buildYearHeatmap(
   // 先算区间内最大值，再分档
   let max = 0;
   let activeDays = 0;
+  let totalWords = 0;
   const raw: { date: string; words: number; future: boolean }[][] = [];
   const cursor = new Date(start);
   for (let w = 0; w < weeks; w++) {
@@ -73,7 +78,10 @@ export function buildYearHeatmap(
       const future = ymd > todayYmd;
       const words = future ? 0 : byDate.get(ymd) ?? 0;
       if (words > max) max = words;
-      if (words > 0) activeDays++;
+      if (words > 0) {
+        activeDays++;
+        totalWords += words;
+      }
       col.push({ date: ymd, words, future });
       cursor.setDate(cursor.getDate() + 1);
     }
@@ -97,5 +105,73 @@ export function buildYearHeatmap(
     months.unshift({ col: 0, label: `${Number(columns[0][0].date.slice(5, 7))}月` });
   }
 
-  return { columns, months, max, activeDays };
+  return { columns, months, max, activeDays, totalWords };
+}
+
+/**
+ * 构建某月的月历热力图（周一 ~ 周日为一行，列数 4~6 周）。
+ *
+ * 复用年图的 `columns[周][天]` 结构，只是把「周」当作列、月内的自然周数当作列数；
+ * 月初 / 月末补齐的格子标记 `outside: true`，渲染时光标不交互、不着色。
+ */
+export function buildMonthHeatmap(
+  trend: DailyWritingStat[],
+  year: number,
+  month: number,
+  today: Date = new Date(),
+): YearHeatmap {
+  const byDate = new Map(trend.map((t) => [t.date, t.word_count]));
+  const todayYmd = localYmd(today);
+
+  const first = new Date(year, month - 1, 1);
+  const last = new Date(year, month, 0);
+  const firstYmd = localYmd(first);
+  const lastYmd = localYmd(last);
+
+  // 起点：当月 1 号所在周的周一；终点：当月最后一天所在周的周日
+  const start = new Date(first);
+  const startDow = (start.getDay() + 6) % 7;
+  start.setDate(start.getDate() - startDow);
+  const end = new Date(last);
+  const endDow = (end.getDay() + 6) % 7;
+  end.setDate(end.getDate() + (6 - endDow));
+
+  // 列数（周数）
+  let weeks = 0;
+  const probe = new Date(start);
+  while (probe <= end) {
+    weeks++;
+    probe.setDate(probe.getDate() + 7);
+  }
+
+  let max = 0;
+  let activeDays = 0;
+  let totalWords = 0;
+  const raw: { date: string; words: number; future: boolean; outside: boolean }[][] = [];
+  const cursor = new Date(start);
+  for (let w = 0; w < weeks; w++) {
+    const col: { date: string; words: number; future: boolean; outside: boolean }[] = [];
+    for (let d = 0; d < 7; d++) {
+      const ymd = localYmd(cursor);
+      const outside = ymd < firstYmd || ymd > lastYmd;
+      const future = !outside && ymd > todayYmd;
+      const words = outside || future ? 0 : byDate.get(ymd) ?? 0;
+      if (!outside) {
+        if (words > max) max = words;
+        if (words > 0) {
+          activeDays++;
+          totalWords += words;
+        }
+      }
+      col.push({ date: ymd, words, future, outside });
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    raw.push(col);
+  }
+
+  const columns: HeatCell[][] = raw.map((col) =>
+    col.map((c) => ({ ...c, level: heatLevel(c.words, max) })),
+  );
+
+  return { columns, months: [], max, activeDays, totalWords };
 }

@@ -64,7 +64,6 @@ import {
   type HomeWidgetId,
   COL_SPAN_MAP,
   ROW_SPAN_MAP,
-  WIDGET_ROW_HEIGHT,
 } from "@/store/homeLayout";
 import {
   DndContext,
@@ -281,8 +280,8 @@ function DesktopHomePage() {
           // 拉 24 条：要拆成「最近」和「置顶」两组，窗口高时每组最多能放十几条
           noteApi.list({ page: 1, page_size: 24 }),
           systemApi.getDashboardStats(),
-          // 371 天 = 53 周：写作活力的年度热力图要一整年
-          systemApi.getWritingTrend(371),
+          // 364 天 = 52 周：写作活力的年度热力图固定 52 周
+          systemApi.getWritingTrend(364),
           taskApi.list({ status: 0 }).catch(() => [] as Task[]),
           aiChatApi.listConversations().catch(() => [] as AiConversation[]),
           dailyApi.get(todayYmd()).catch(() => null),
@@ -750,9 +749,6 @@ function DesktopHomePage() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
-
-  const todayWords =
-    vitalityMetrics.trendByDate.get(vitalityMetrics.todayStr)?.word_count ?? 0;
 
   // ─── 各 widget 的内容 ──────────────────────────────
   const renderQuickNote = () => (
@@ -1326,11 +1322,6 @@ function DesktopHomePage() {
               </span>
             </span>
           ),
-          extra: (
-            <Text type="secondary" style={{ fontSize: 11 }}>
-              近一年
-            </Text>
-          ),
         };
       }
       case "ai":
@@ -1356,21 +1347,35 @@ function DesktopHomePage() {
   return (
     <div
       className="kb-home"
-      style={{ width: "100%", minHeight: "100%", display: "flex", flexDirection: "column" }}
+      style={{
+        width: "100%",
+        height: "100%",
+        overflow: "hidden",
+        display: "flex",
+        flexDirection: "column",
+      }}
       onContextMenu={(e) => {
         const t = e.target as HTMLElement;
         if (t.closest("input, textarea, [contenteditable='true']")) return;
         e.preventDefault();
       }}
     >
-      <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1 }}>
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+          flex: 1,
+          minHeight: 0,
+        }}
+      >
         {/* ① 页头：日期 + 问候 ｜ 搜索 + 新建笔记 + 重置布局 + 隐私模式 */}
-        <div className="kb-home-head">
+        <div className="kb-home-head" style={{ flexShrink: 0 }}>
           <div className="kb-home-greet">
             <div className="kb-home-date">{homeDateLabel(new Date())}</div>
             <h1>
-              {greetingFor(new Date().getHours())}，今天写了{" "}
-              <span className="kb-home-num">{todayWords.toLocaleString()}</span> 字
+              {greetingFor(new Date().getHours())}，今天有{" "}
+              <span className="kb-home-num">{todayTasks.length.toLocaleString()}</span> 个待办
             </h1>
           </div>
           <div className="kb-home-tools" data-tour="home-search">
@@ -1414,7 +1419,13 @@ function DesktopHomePage() {
           <SortableContext items={visibleWidgetIds} strategy={rectSortingStrategy}>
             <div
               className="grid grid-cols-12 gap-3"
-              style={{ gridAutoRows: `${WIDGET_ROW_HEIGHT}px` }}
+              style={{
+                // 让卡片按可用高度均分填充（页头已由 flexShrink:0 占位），
+                // 避免固定 150px 行高叠加页头后出现整页竖直滚动。
+                flex: 1,
+                minHeight: 0,
+                gridAutoRows: "minmax(0, 1fr)",
+              }}
             >
               {visibleWidgets.map((w) => {
                 const isCollapsed = collapsed[w.id] ?? false;

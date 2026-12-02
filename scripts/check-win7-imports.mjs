@@ -151,7 +151,7 @@ function discoverTargets() {
   const candidates = [];
   const profiles =
     process.env.WIN7_BUILD_PROFILE === "debug" ? ["debug"] : ["release"];
-  const exeNames = ["Pomegranate.exe", "intelligent_notebook.exe", "IntelligentNoteBook.exe"];
+  const exeNames = ["Pomegranate.exe", "pomegranate.exe", "IntelligentNoteBook.exe"];
   for (const profile of profiles) {
     for (const name of exeNames) {
       candidates.push(join(SRC_TAURI, "target", profile, name));

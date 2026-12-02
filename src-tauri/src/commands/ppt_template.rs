@@ -4,9 +4,11 @@ use tauri::State;
 
 use crate::models::ppt_template::{
     PptTemplateCatalog, PptTemplateInstallInput, PptTemplateInstallResult, PptTemplatePreview,
-    PptTemplateReconcileReport, PptUserTemplate,
+    PptTemplateReconcileReport, PptUserTemplate, PptxTemplateCreateInput,
+    PptxTemplateCreateResult,
 };
 use crate::services::ppt_template::PptTemplateService;
+use crate::services::ppt_template_import::PptTemplateImportService;
 use crate::state::AppState;
 
 /// 预览文件夹/zip 中的模板，不安装。
@@ -113,4 +115,26 @@ pub fn ppt_template_reconcile(
     state: State<'_, AppState>,
 ) -> Result<PptTemplateReconcileReport, String> {
     PptTemplateService::reconcile(&state.db, &state.data_dir).map_err(|e| e.to_string())
+}
+
+/// 从用户 PPTX 制作模板（扩展包镜像流水线，耗时任务）。
+///
+/// 进度通过 `ppt-template-import://progress` 事件推送；返回安装后的模板。
+#[tauri::command]
+pub async fn ppt_template_create_from_pptx(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: PptxTemplateCreateInput,
+) -> Result<PptxTemplateCreateResult, String> {
+    let db = state.db.clone();
+    let data_dir = state.data_dir.clone();
+    PptTemplateImportService::create(app, db, data_dir, input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 取消正在进行的模板制作作业。
+#[tauri::command]
+pub fn ppt_template_cancel_create(job_id: String) -> bool {
+    PptTemplateImportService::request_cancel(&job_id)
 }

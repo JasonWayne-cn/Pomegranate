@@ -725,8 +725,14 @@ html[data-theme-engine="v4"]
   .ant-btn-primary.ant-btn-compact-item:not(.ant-btn-compact-first-item) {
   border-inline-start-color: rgba(0, 0, 0, 0.16) !important;
 }
-html[data-theme-engine="v4"] .ant-btn-primary {
+/* 实心 primary：文字用对比色（深色主题通常白、浅色主题通常白但底是主题色）。
+   ⚠️ 必须排除 ghost：ghost 背景透明，浅色主题下 primary-contrast 是白色，
+   会和白底融为一体（「导出诊断包」曾出现整颗按钮文字消失）。 */
+html[data-theme-engine="v4"] .ant-btn-primary:not(.ant-btn-background-ghost) {
   color: var(--kb-primary-contrast) !important;
+}
+html[data-theme-engine="v4"] .ant-btn-primary.ant-btn-background-ghost {
+  color: var(--kb-primary) !important;
 }
 
 /* 菜单项 6px 圆角 */

@@ -10,10 +10,11 @@
 use tauri::{Manager, State};
 
 use crate::error::AppError;
+use crate::models::sync_scope::{SyncScopeMode, SyncScopeView};
 use crate::models::{
     SyncBackend, SyncBackendInput, SyncManifestV1, SyncPullResult, SyncPushResult,
 };
-use crate::services::sync_v1::backend;
+use crate::services::sync_v1::{backend, scope};
 use crate::state::AppState;
 
 /// 按 backend id 建出远端实现（读配置 + 解析鉴权）。
@@ -36,6 +37,28 @@ fn build_backend(
 #[tauri::command(async)]
 pub fn sync_v1_list_backends(state: State<'_, AppState>) -> Result<Vec<SyncBackend>, String> {
     state.db.list_sync_backends().map_err(|e| e.to_string())
+}
+
+/// 读取同步范围（全部 / 白名单 / 黑名单）与文件夹树。
+#[tauri::command(async)]
+pub fn sync_v1_get_scope(state: State<'_, AppState>) -> Result<SyncScopeView, String> {
+    scope::SyncScope::view(&state.db).map_err(|e| e.to_string())
+}
+
+/// 保存同步范围。
+#[tauri::command(async)]
+pub fn sync_v1_set_scope(
+    state: State<'_, AppState>,
+    mode: String,
+    roots: Vec<String>,
+) -> Result<SyncScopeView, String> {
+    let mode = match mode.trim().to_ascii_lowercase().as_str() {
+        "all" => SyncScopeMode::All,
+        "include" => SyncScopeMode::Include,
+        "exclude" => SyncScopeMode::Exclude,
+        other => return Err(format!("未知的同步范围模式: {other}")),
+    };
+    scope::set_scope(&state.db, mode, &roots).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -196,8 +219,14 @@ pub async fn sync_v1_get_local_manifest(app: tauri::AppHandle) -> Result<SyncMan
     let device = hostname_short();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        crate::services::sync_v1::compute_local_manifest(&state.db, &app_version, &device)
-            .map_err(|e: AppError| e.to_string())
+        let mut manifest =
+            crate::services::sync_v1::compute_local_manifest(&state.db, &app_version, &device)
+                .map_err(|e: AppError| e.to_string())?;
+        let scope = scope::SyncScope::load(&state.db).map_err(|e| e.to_string())?;
+        scope
+            .apply_to_local_manifest(&state.db, &mut manifest)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(manifest)
     })
     .await
     .map_err(|e| format!("计算本地 manifest 任务异常终止: {}", e))?

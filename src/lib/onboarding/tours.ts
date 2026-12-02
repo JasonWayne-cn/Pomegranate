@@ -49,7 +49,7 @@ export const TOURS: Record<OnboardingTourId, OnboardingTourDef> = {
       },
       {
         target: '[data-tour="nav-ai"]',
-        title: "AI 问答",
+        title: "AI 助手",
         description:
           "基于你的文档内容提问，也可以选择不同模型进行深度分析。",
         placement: "right",
@@ -78,7 +78,7 @@ export const TOURS: Record<OnboardingTourId, OnboardingTourDef> = {
         target: '[data-tour="home-quick-actions"]',
         title: "快速操作",
         description:
-          "添加待办、打开当天日记、AI 问答、搜索记录等高频入口集中在这里。",
+          "添加待办、打开当天日记、AI 助手、搜索记录等高频入口集中在这里。",
         placement: "bottom",
       },
       {

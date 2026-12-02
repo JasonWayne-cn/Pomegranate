@@ -1,8 +1,48 @@
 /** 电子表格视图工具：Excel 列字母与“表头行作为首行”的网格数据。 */
 
+export interface SheetMergeRect {
+  row: number;
+  col: number;
+  row_span: number;
+  col_span: number;
+}
+
 export interface SheetLike {
   headers: string[];
   rows: string[][];
+  /** 合并单元格矩形；缺省 = 无合并 */
+  merges?: SheetMergeRect[];
+}
+
+/** 合并单元格查表：锚点 → span，被覆盖格子 → 跳过 */
+export interface MergeLookup {
+  anchors: Map<string, { rowSpan: number; colSpan: number }>;
+  covered: Set<string>;
+}
+
+function cellKey(row: number, col: number): string {
+  return `${row}:${col}`;
+}
+
+/**
+ * 由后端返回的合并矩形构建渲染查表。
+ * - anchors：合并区域左上角，渲染时带 rowSpan/colSpan；
+ * - covered：区域内其余格子，渲染 cell 时置 span=0 隐藏（antd Table 约定）。
+ */
+export function buildMergeLookup(merges?: SheetMergeRect[]): MergeLookup {
+  const anchors = new Map<string, { rowSpan: number; colSpan: number }>();
+  const covered = new Set<string>();
+  for (const m of merges ?? []) {
+    const rowSpan = Math.max(1, m.row_span);
+    const colSpan = Math.max(1, m.col_span);
+    anchors.set(cellKey(m.row, m.col), { rowSpan, colSpan });
+    for (let r = m.row; r < m.row + rowSpan; r++) {
+      for (let c = m.col; c < m.col + colSpan; c++) {
+        if (r !== m.row || c !== m.col) covered.add(cellKey(r, c));
+      }
+    }
+  }
+  return { anchors, covered };
 }
 
 export interface SheetGridRow {

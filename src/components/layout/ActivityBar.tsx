@@ -11,7 +11,7 @@ import {
   Bot,
   Presentation,
   Trash2,
-  Settings,
+  CircleHelp,
 } from "lucide-react";
 import { useAppStore } from "@/store";
 import type { ActiveView } from "@/store";
@@ -37,6 +37,8 @@ interface ActivityItem {
   view: ActiveView;
   route: string;
   label: string;
+  /** 悬浮提示；不填时用 label */
+  tip?: string;
   icon: React.ReactNode;
   /**
    * 核心视图：永远显示，不受用户"功能模块"开关影响。
@@ -49,13 +51,13 @@ interface ActivityItem {
  * 主视图按"用户意图"分三组，组与组之间渲染分隔线：
  *   1. 概览：首页（每次启动看一眼）
  *   2. 创作 / 工作流：文档 / 每日笔记 / 待办（日常高频写入）
- *   3. AI 辅助：AI 问答（提示词已并入 AI 问答的配置抽屉）
+ *   3. AI 辅助：AI 助手（提示词已并入 AI 助手的配置抽屉）
  *
  * 搜索不再占侧栏：首页搜索框以模态窗展示结果。
  * 隐藏文档也不再占侧栏：入口是文档页搜索框前的眼睛图标。
  *
  * 标签是文档模块的子功能（入口在「文档」模块配置中），不再单独占一格。
- * 卡片复习 / 定时推送不再占侧栏：分别收进「首页」与「AI 问答」的设置抽屉页签。
+ * 卡片复习 / 定时推送不再占侧栏：分别收进「首页」与「AI 助手」的设置抽屉页签。
  *
  * 分组而非平铺的好处：用户扫一眼就能锁定意图所在区，比按使用频率排更省认知。
  */
@@ -70,7 +72,7 @@ const MAIN_GROUPS: ActivityItem[][] = [
   ],
   // AI 辅助
   [
-    { view: "ai", route: "/ai", label: "AI 问答", icon: <Bot size={18} /> },
+    { view: "ai", route: "/ai", label: "AI 助手", icon: <Bot size={18} /> },
   ],
 ];
 
@@ -90,8 +92,8 @@ const PPT_ITEM: ActivityItem = {
  */
 const BOTTOM_ITEMS: ActivityItem[] = [
   { view: "trash", route: "/trash", label: "回收站", icon: <Trash2 size={18} />, core: true },
-  // 「设置」页承载全部设置 Tab，默认落在「关于」Tab
-  { view: "about", route: "/about?tab=about", label: "设置", icon: <Settings size={18} />, core: true },
+  // 「帮助」页承载使用说明 + 全部设置 Tab，默认落在「关于」Tab
+  { view: "about", route: "/about?tab=about", label: "帮助", tip: "使用说明及设置", icon: <CircleHelp size={18} />, core: true },
 ];
 
 /** 路由 → ActiveView 的反查映射（用于根据 URL 推导高亮态） */
@@ -384,7 +386,7 @@ export function ActivityBar() {
       );
 
     return (
-      <Tooltip key={item.view} title={item.label} placement="right" mouseEnterDelay={0.15}>
+      <Tooltip key={item.view} title={item.tip ?? item.label} placement="right" mouseEnterDelay={0.15}>
         <button
           type="button"
           onClick={() => handleClick(item)}
@@ -465,7 +467,7 @@ export function ActivityBar() {
       }}
     >
       {MAIN_GROUPS.flat().filter(isVisible).map(renderItem)}
-      {/* AI 问答下方加一条分隔线，与后续入口（PPT / 插件）视觉分开 */}
+      {/* AI 助手下方加一条分隔线，与后续入口（PPT / 插件）视觉分开 */}
       {MAIN_GROUPS.flat().some((i) => i.view === "ai" && isVisible(i)) &&
         renderPluginDivider("ai-divider")}
       {pptEnabled && renderItem(PPT_ITEM)}

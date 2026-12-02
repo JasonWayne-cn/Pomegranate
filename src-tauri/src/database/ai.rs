@@ -32,9 +32,10 @@ const AI_MODEL_COLS: &str =
 
 /// 把一行 ai_conversations 查询结果转成 AiConversation
 ///
-/// 列顺序约定（v93 起 10 列）：
+/// 列顺序约定（12 列）：
 ///   id, title, model_id, attached_note_ids, created_at, updated_at,
-///   agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned
+///   agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned,
+///   scope_folder_id, preset_id
 fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversation> {
     let attached_json: String = row.get(3)?;
     // 反序列化失败回退空数组（防御性：旧数据 / 手动改坏的情况下不让查询炸）
@@ -50,10 +51,12 @@ fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversatio
         agent_tool_timeout: row.get(7)?,
         agent_mcp_enabled: row.get::<_, i32>(8)? != 0,
         is_pinned: row.get::<_, i32>(9)? != 0,
+        scope_folder_id: row.get(10)?,
+        preset_id: row.get(11)?,
     })
 }
 
-const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned";
+const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned, scope_folder_id, preset_id";
 
 #[cfg(test)]
 mod tests {
@@ -156,8 +159,8 @@ mod tests {
     fn pinned_conversations_sort_first() {
         let db = temp_db();
         let m = db.create_ai_model(&input("m")).unwrap();
-        let a = db.create_ai_conversation("A", m.id).unwrap();
-        let b = db.create_ai_conversation("B", m.id).unwrap();
+        let a = db.create_ai_conversation("A", m.id, None).unwrap();
+        let b = db.create_ai_conversation("B", m.id, None).unwrap();
 
         // 置顶较旧的 b 后，它应该排在 a 前面
         db.set_ai_conversation_pinned(b.id, true).unwrap();
@@ -176,7 +179,7 @@ mod tests {
     fn clone_copies_all_messages_and_config() {
         let db = temp_db();
         let m = db.create_ai_model(&input("m")).unwrap();
-        let a = db.create_ai_conversation("原标题", m.id).unwrap();
+        let a = db.create_ai_conversation("原标题", m.id, None).unwrap();
         db.add_ai_message(a.id, "user", "q1", None).unwrap();
         db.add_ai_message(a.id, "assistant", "a1", None).unwrap();
         db.set_ai_conversation_pinned(a.id, true).unwrap();
@@ -198,7 +201,7 @@ mod tests {
     fn fork_copies_messages_up_to_boundary() {
         let db = temp_db();
         let m = db.create_ai_model(&input("m")).unwrap();
-        let a = db.create_ai_conversation("对话", m.id).unwrap();
+        let a = db.create_ai_conversation("对话", m.id, None).unwrap();
         db.add_ai_message(a.id, "user", "q1", None).unwrap();
         let mid = db.add_ai_message(a.id, "assistant", "a1", None).unwrap();
         db.add_ai_message(a.id, "user", "q2", None).unwrap();
@@ -219,8 +222,8 @@ mod tests {
     fn fork_rejects_message_from_other_conversation() {
         let db = temp_db();
         let m = db.create_ai_model(&input("m")).unwrap();
-        let a = db.create_ai_conversation("A", m.id).unwrap();
-        let b = db.create_ai_conversation("B", m.id).unwrap();
+        let a = db.create_ai_conversation("A", m.id, None).unwrap();
+        let b = db.create_ai_conversation("B", m.id, None).unwrap();
         let foreign = db.add_ai_message(b.id, "user", "x", None).unwrap();
 
         assert!(db.fork_ai_conversation(a.id, Some(foreign.id)).is_err());
@@ -477,18 +480,21 @@ impl Database {
     }
 
     /// 创建对话
+    ///
+    /// `scope_folder_id`：可选文件夹范围（"对此文件夹问 AI"），None = 全库。
     pub fn create_ai_conversation(
         &self,
         title: &str,
         model_id: i64,
+        scope_folder_id: Option<i64>,
     ) -> Result<AiConversation, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         conn.execute(
-            "INSERT INTO ai_conversations (title, model_id) VALUES (?1, ?2)",
-            rusqlite::params![title, model_id],
+            "INSERT INTO ai_conversations (title, model_id, scope_folder_id) VALUES (?1, ?2, ?3)",
+            rusqlite::params![title, model_id, scope_folder_id],
         )?;
         let id = conn.last_insert_rowid();
         let sql = format!(
@@ -528,6 +534,101 @@ impl Database {
             )));
         }
         Ok(())
+    }
+
+    /// 设置对话的 RAG 文件夹范围（"对此文件夹问 AI"在对话里随时改）。
+    ///
+    /// scope_folder_id = None 表示清除范围（恢复全库检索）。
+    pub fn set_conversation_scope_folder(
+        &self,
+        conversation_id: i64,
+        scope_folder_id: Option<i64>,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations
+                 SET scope_folder_id = ?1,
+                     updated_at = datetime('now', 'localtime')
+             WHERE id = ?2",
+            rusqlite::params![scope_folder_id, conversation_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!(
+                "对话 {} 不存在",
+                conversation_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// 设置对话的角色预设（提示词库里的一条）；None = 取消角色。
+    pub fn set_conversation_preset(
+        &self,
+        conversation_id: i64,
+        preset_id: Option<i64>,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations
+                 SET preset_id = ?1,
+                     updated_at = datetime('now', 'localtime')
+             WHERE id = ?2",
+            rusqlite::params![preset_id, conversation_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!(
+                "对话 {} 不存在",
+                conversation_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// 取会话角色预设正文（仅启用的提示词）；未设置 / 已禁用 / 已删除时返回 None。
+    pub fn get_conversation_preset_prompt(
+        &self,
+        conversation_id: i64,
+    ) -> Result<Option<String>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT p.prompt
+               FROM ai_conversations c
+               JOIN prompt_templates p ON p.id = c.preset_id
+              WHERE c.id = ?1 AND p.enabled = 1",
+        )?;
+        let found = stmt
+            .query_row(rusqlite::params![conversation_id], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Ok(found)
+    }
+
+    /// 从某条消息（含）截断会话：删除该消息及之后的所有消息。返回删除条数。
+    pub fn delete_ai_messages_from(
+        &self,
+        conversation_id: i64,
+        from_id: i64,
+    ) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let n = conn.execute(
+            "DELETE FROM ai_messages WHERE conversation_id = ?1 AND id >= ?2",
+            rusqlite::params![conversation_id, from_id],
+        )?;
+        Ok(n)
     }
 
     /// 删除对话
@@ -1065,6 +1166,7 @@ impl Database {
         &self,
         query: &str,
         limit: usize,
+        folder_ids: Option<&[i64]>,
     ) -> Result<Vec<(i64, String, String)>, AppError> {
         let conn = self
             .conn
@@ -1072,6 +1174,21 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
         let keywords = Self::extract_keywords(query);
+
+        // 文件夹范围限定（"对此文件夹问 AI"）：folder_ids 已是该文件夹 + 所有子孙文件夹的 id。
+        // i64 直接内联进 SQL（整数无注入风险），免去与 LIKE 占位符的编号冲突。
+        // None / 空 → 不加约束（全库检索，旧行为）。
+        let folder_clause = match folder_ids {
+            Some(ids) if !ids.is_empty() => {
+                let list = ids
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(" AND n.folder_id IN ({})", list)
+            }
+            _ => String::new(),
+        };
 
         // 收集 LIKE 检索用的模式（%xx%）
         let like_keywords: Vec<String> = if keywords.is_empty() {
@@ -1128,11 +1245,12 @@ impl Database {
             let sql = format!(
                 "SELECT n.id, n.title, n.content, ({score}) AS score
                  FROM notes n
-                 WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND ({where_})
+                 WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND ({where_}){folder}
                  ORDER BY score DESC, n.updated_at DESC
                  LIMIT ?{limit_param}",
                 score = score_sum,
                 where_ = where_clauses.join(" OR "),
+                folder = folder_clause,
                 limit_param = like_keywords.len() + 1,
             );
 
@@ -1171,15 +1289,17 @@ impl Database {
                 .map(|k| Self::escape_fts5(k))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            if let Ok(mut stmt) = conn.prepare(
+            let fts_sql = format!(
                 "SELECT n.id, n.title, n.content
                  FROM notes_fts fts
                  JOIN notes n ON n.id = fts.rowid
                  WHERE notes_fts MATCH ?1
-                   AND n.is_deleted = 0
+                   AND n.is_deleted = 0{folder}
                  ORDER BY rank
                  LIMIT ?2",
-            ) {
+                folder = folder_clause,
+            );
+            if let Ok(mut stmt) = conn.prepare(&fts_sql) {
                 let rows = stmt
                     .query_map(rusqlite::params![fts_query, limit as i64], |row| {
                         Ok((

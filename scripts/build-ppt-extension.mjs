@@ -47,6 +47,8 @@ const pptMasterRoot = args["ppt-master-root"] ?? process.env.PPT_MASTER_ROOT ?? 
 const layoutsDirArg = args["layouts-dir"] ?? process.env.PPT_LAYOUTS_DIR ?? "";
 const layoutsDir = layoutsDirArg ? path.resolve(layoutsDirArg) : "";
 const pythonRuntime = args["python-runtime"] ?? process.env.PYTHON_RUNTIME ?? "";
+const templatePythonRuntime =
+  args["template-python-runtime"] ?? process.env.PPT_TEMPLATE_PYTHON_RUNTIME ?? "";
 const signingKey = args["signing-key"] ?? process.env.PPT_EXTENSION_SIGNING_KEY ?? "";
 
 if (!fs.existsSync(path.join(sourceDir, "extension.json"))) {
@@ -142,6 +144,34 @@ if (pythonRuntime) {
   }
 } else {
   console.warn("[build] 未提供 --python-runtime，扩展将使用系统 python（需 3.8+，推荐 3.10+）");
+}
+
+// 模板制作使用独立的 Python 3.10+ 运行时（上游模板脚本依赖 PEP 604）。
+// 与渲染用的 3.8 运行时并存：3.8 兼容 Win7，模板制作在 Win7 上不启用。
+if (templatePythonRuntime) {
+  const target = path.join(stageDir, "runtime", "python-templates");
+  copyDir(templatePythonRuntime, target);
+  const exe = path.join(target, "python.exe");
+  if (!fs.existsSync(exe)) {
+    console.warn(`[build] 模板 Python 运行时未找到 python.exe：${target}`);
+  } else {
+    const contributes = (manifest.contributes = manifest.contributes ?? {});
+    const ppt = (contributes.ppt = contributes.ppt ?? {});
+    const templateImport = (ppt.templateImport = ppt.templateImport ?? {
+      entry: "template_entry.py",
+    });
+    templateImport.pythonPath = "runtime/python-templates/python.exe";
+    fs.writeFileSync(
+      path.join(stageDir, "extension.json"),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      "utf8",
+    );
+    console.log("[build] 已内置模板转换 Python 运行时");
+  }
+} else {
+  console.warn(
+    "[build] 未提供 --template-python-runtime，从 PPTX 制作模板将回退到系统 Python 3.10+",
+  );
 }
 
 const checksums = {};

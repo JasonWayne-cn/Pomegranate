@@ -12,6 +12,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type UIEvent as ReactUIEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
@@ -29,6 +31,7 @@ import {
   message,
   theme as antdTheme,
 } from "antd";
+import type { InputRef } from "antd";
 import "@/styles/office-sheet-tabs.css";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
@@ -59,7 +62,13 @@ import {
   stripExtension,
   type OfficeFormat,
 } from "@/lib/office/formats";
-import { useOfficeStore, type OfficeSessionMeta } from "@/store/office";
+import {
+  useOfficeStore,
+  loadFileFingerprint,
+  saveFileFingerprint,
+  moveFileFingerprint,
+  type OfficeSessionMeta,
+} from "@/store/office";
 import { OfficeTopBar } from "@/components/office/OfficeTopBar";
 import { OfficeEmptyState } from "@/components/office/OfficeEmptyState";
 import { OfficeStatusBar } from "@/components/office/OfficeStatusBar";
@@ -69,9 +78,9 @@ import { OfficePropertyPanel } from "@/components/office/OfficePropertyPanel";
 import { DocxPageView } from "@/components/office/DocxPageView";
 import { OfficeSidePane } from "@/components/office/OfficeSidePane";
 import {
+  buildMergeLookup,
   buildSheetGrid,
   columnLabel,
-  excelRowNumber,
   pushCapped,
   type SheetGridRow,
 } from "@/lib/office/sheets";
@@ -178,6 +187,16 @@ export default function OfficeWorkspacePage() {
   const [xlsxBusy, setXlsxBusy] = useState(false);
   const [xlsxCell, setXlsxCell] = useState("");
   const [xlsxValue, setXlsxValue] = useState("");
+  /** 当前选区：锚点(ar/ac) + 焦点(fr/fc)，数据网格坐标；用于高亮、地址联动与复制 */
+  const [xlsxSel, setXlsxSel] = useState<{
+    sheet: number;
+    ar: number;
+    ac: number;
+    fr: number;
+    fc: number;
+  } | null>(null);
+  const xlsxSelectingRef = useRef(false);
+  const xlsxValueRef = useRef<InputRef>(null);
   const [restorable, setRestorable] = useState<OfficeSessionSnapshot | null>(null);
   const [version, setVersion] = useState(0);
 
@@ -260,6 +279,15 @@ export default function OfficeWorkspacePage() {
     };
   }, []);
 
+  // 拖选单元格：鼠标松开（无论在表格内外）都结束拖选
+  useEffect(() => {
+    const onUp = () => {
+      xlsxSelectingRef.current = false;
+    };
+    window.addEventListener("mouseup", onUp);
+    return () => window.removeEventListener("mouseup", onUp);
+  }, []);
+
   // 启动时提供“恢复上次会话”，不自动打开，避免一次加载多个大文件。
   useEffect(() => {
     if (useOfficeStore.getState().sessions.length > 0) return;
@@ -310,6 +338,48 @@ export default function OfficeWorkspacePage() {
       path = selected;
     }
     path = normalizeFsPath(path);
+
+    // 文件被重命名/移动后，旧绝对路径会 os error 2。
+    // 打开前先用上一次成功打开时记录的同目录 (扩展名, size, mtime) 指纹找回新路径，
+    // 命中则把标签/最近记录一起迁到新路径，不再报「打开失败」。
+    {
+      let stat = null;
+      try {
+        stat = await pptxSpikeApi.fileStat(path);
+      } catch {
+        /* 状态查询失败按"不存在"处理 */
+      }
+      if (!stat) {
+        const fp = loadFileFingerprint(path);
+        if (fp) {
+          try {
+            const renamed = await pptxSpikeApi.findRenamed(path, fp.size, fp.mtime);
+            if (renamed) {
+              const next = normalizeFsPath(renamed);
+              if (next !== path) {
+                message.info(
+                  `「${baseName(path)}」已重命名为「${baseName(next)}」，已自动切换`,
+                );
+                moveFileFingerprint(path, next, fp);
+                // 旧路径若残留错误会话，一并清掉，避免重复标签
+                const stale = useOfficeStore
+                  .getState()
+                  .sessions.find((item) => item.path === path);
+                if (stale) {
+                  runtimesRef.current.get(stale.id)?.client.terminate();
+                  runtimesRef.current.delete(stale.id);
+                  removeSession(stale.id);
+                }
+                removeRecent(path);
+                path = next;
+              }
+            }
+          } catch {
+            /* 找回失败继续按原路径打开，让上层给出明确错误 */
+          }
+        }
+      }
+    }
     // 每次显式打开都允许自动恢复再试一次
     autoReopenRef.current.delete(path);
     const format = formatOf(path);
@@ -415,6 +485,13 @@ export default function OfficeWorkspacePage() {
         updateSession(id, { status: "ready", pageCount: total });
       }
       addRecent({ path, name, format });
+      // 记录文件指纹，供以后"原地改名"时自动找回（os error 2 的兜底）
+      try {
+        const stat = await pptxSpikeApi.fileStat(path);
+        if (stat) saveFileFingerprint(path, stat);
+      } catch {
+        /* 指纹记录失败不影响打开 */
+      }
       bump();
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
@@ -1100,7 +1177,19 @@ export default function OfficeWorkspacePage() {
             description={
               <div className="space-y-2">
                 <div>{activeMeta.error}</div>
-                <a onClick={() => externalOpen(activeMeta)}>用系统默认程序打开</a>
+                <div className="flex items-center gap-3">
+                  <Button
+                    size="small"
+                    type="primary"
+                    onClick={() =>
+                      void openDocument(activeMeta.path, !!activeMeta.readOnly)
+                    }
+                  >
+                    重试
+                  </Button>
+                  <a onClick={() => externalOpen(activeMeta)}>用系统默认程序打开</a>
+                  <a onClick={() => removeSession(activeMeta.id)}>关闭标签</a>
+                </div>
               </div>
             }
           />
@@ -1252,6 +1341,62 @@ export default function OfficeWorkspacePage() {
 
     if (activeMeta.format === "xlsx") {
       const sheets = runtime?.xlsx ?? [];
+      const rangeBounds = (() => {
+        if (!xlsxSel || xlsxSel.sheet !== sheetIndex) return null;
+        return {
+          r1: Math.min(xlsxSel.ar, xlsxSel.fr),
+          r2: Math.max(xlsxSel.ar, xlsxSel.fr),
+          c1: Math.min(xlsxSel.ac, xlsxSel.fc),
+          c2: Math.max(xlsxSel.ac, xlsxSel.fc),
+        };
+      })();
+      const sheetAddr = (
+        sheet: (typeof sheets)[number],
+        r: number,
+        c: number,
+      ) => {
+        const colBase =
+          sheet.start_col && sheet.start_col > 0 ? sheet.start_col : 1;
+        const rowBase =
+          sheet.start_row && sheet.start_row > 0 ? sheet.start_row : 1;
+        const colAbs = sheet.col_indexes?.[c] ?? colBase + c;
+        const rowAbs = sheet.row_indexes?.[r] ?? rowBase + r;
+        return `${columnLabel(colAbs - 1)}${rowAbs}`;
+      };
+      const rangeLabel = (() => {
+        if (!rangeBounds) return "";
+        const sheet = sheets[sheetIndex];
+        if (!sheet) return "";
+        return `${sheetAddr(sheet, rangeBounds.r1, rangeBounds.c1)}:${sheetAddr(
+          sheet,
+          rangeBounds.r2,
+          rangeBounds.c2,
+        )}`;
+      })();
+      /** 把选区按 TSV 复制到剪贴板，可直接粘回 Excel */
+      const copyXlsxSelection = () => {
+        if (!rangeBounds || xlsxSel?.sheet !== sheetIndex) return;
+        const sheet = sheets[sheetIndex];
+        if (!sheet) return;
+        const all: string[][] = [sheet.headers, ...sheet.rows];
+        const lines: string[] = [];
+        for (let r = rangeBounds.r1; r <= rangeBounds.r2; r++) {
+          const row = all[r] ?? [];
+          const cells: string[] = [];
+          for (let c = rangeBounds.c1; c <= rangeBounds.c2; c++) {
+            cells.push(row[c] ?? "");
+          }
+          lines.push(cells.join("\t"));
+        }
+        navigator.clipboard
+          .writeText(lines.join("\n"))
+          .then(() =>
+            message.success(
+              `已复制 ${lines.length} 行 × ${rangeBounds.c2 - rangeBounds.c1 + 1} 列`,
+            ),
+          )
+          .catch((e) => message.error(`复制失败：${e}`));
+      };
       return (
         <div className="flex min-h-0 flex-1 flex-col px-3 pt-3">
           <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2">
@@ -1274,6 +1419,7 @@ export default function OfficeWorkspacePage() {
               onChange={(event) => setXlsxCell(event.target.value)}
             />
             <Input
+              ref={xlsxValueRef}
               size="small"
               style={{ width: 220 }}
               placeholder="新值"
@@ -1291,49 +1437,270 @@ export default function OfficeWorkspacePage() {
             >
               写入单元格
             </Button>
+            <Button
+              size="small"
+              disabled={!rangeBounds}
+              onClick={copyXlsxSelection}
+            >
+              复制选区
+            </Button>
+            {rangeLabel && (
+              <span
+                className="text-[11px]"
+                style={{ color: token.colorTextSecondary }}
+              >
+                已选 {rangeLabel}
+              </span>
+            )}
             <span className="text-[11px]" style={{ color: token.colorTextTertiary }}>
-              修改即时写回原文件；当前预览前 40 行
+              单击定位 / 拖选区域 / 双击载入值；修改即时写回；预览前 500 行
             </span>
           </div>
           {sheets.length > 0 && (
             <Tabs
               className="office-sheet-tabs"
               activeKey={String(sheetIndex)}
-              onChange={(key) => setSheetIndex(Number(key))}
+              onChange={(key) => {
+                setSheetIndex(Number(key));
+                setXlsxSel(null);
+              }}
               tabPosition="bottom"
-              items={sheets.map((sheet, index) => ({
-                key: String(index),
-                label: sheet.name,
-                children: (
-                  <div className="office-sheet-scroll">
-                    <Table
-                      size="small"
-                      bordered
-                      className="office-sheet-table"
-                      pagination={false}
-                      scroll={{ x: "max-content" }}
-                      dataSource={buildSheetGrid(sheet)}
-                      columns={[
-                        {
-                          title: "",
-                          dataIndex: "key",
-                          width: 44,
-                          render: (_: unknown, row: SheetGridRow) => excelRowNumber(row),
-                        },
-                        ...sheet.headers.map((_header, colIndex) => ({
-                          title: columnLabel(colIndex),
-                          width: 110,
-                          render: (_: unknown, row: SheetGridRow) => (
-                            <span className={row.header ? "font-medium" : undefined}>
-                              {row.cells[colIndex] ?? ""}
-                            </span>
-                          ),
-                        })),
-                      ]}
-                    />
-                  </div>
-                ),
-              }))}
+              items={sheets.map((sheet, index) => {
+                const grid = buildSheetGrid(sheet);
+                const { anchors, covered } = buildMergeLookup(sheet.merges);
+                // 真实 Excel 行列号（后端给的是 1-based 起点；0 表示未知，退回 1）
+                const startRow = sheet.start_row && sheet.start_row > 0 ? sheet.start_row : 1;
+                const startCol = sheet.start_col && sheet.start_col > 0 ? sheet.start_col : 1;
+                // 真实 Excel 列/行号（隐藏行列已被后端剔除，用索引数组还原）
+                const colAbs = (col: number) => sheet.col_indexes?.[col] ?? startCol + col;
+                const rowAbs = (gridRow: number) =>
+                  sheet.row_indexes?.[gridRow] ?? startRow + gridRow;
+                const cellAddress = (gridRow: number, col: number) =>
+                  `${columnLabel(colAbs(col) - 1)}${rowAbs(gridRow)}`;
+                /** 点选单元格：单击定位地址，双击把原值载入"新值"输入框 */
+                const pickCell = (
+                  gridRow: number,
+                  col: number,
+                  text: string,
+                  loadValue: boolean,
+                ) => {
+                  setXlsxSel({
+                    sheet: index,
+                    ar: gridRow,
+                    ac: col,
+                    fr: gridRow,
+                    fc: col,
+                  });
+                  setXlsxCell(cellAddress(gridRow, col));
+                  if (loadValue) {
+                    setXlsxValue(text);
+                    requestAnimationFrame(() => xlsxValueRef.current?.focus());
+                  }
+                };
+                // General 格式下 Excel 会把数字右对齐；没有显式对齐样式时按值类型兜底
+                const isNumeric = (s: string) =>
+                  /^-?\d+(\.\d+)?%?$/.test(s.trim());
+
+                /** 把后端返回的单元格样式映射成 td 内联样式 */
+                // Excel 边框线型 → CSS border 简写
+                const cssBorder = (side: {
+                  style: string;
+                  color?: string;
+                }): string => {
+                  const s = side.style;
+                  const width =
+                    s === "thick" || s === "double"
+                      ? 3
+                      : s.startsWith("medium")
+                        ? 2
+                        : 1;
+                  const kind = s === "double"
+                    ? "double"
+                    : s.toLowerCase().includes("dash")
+                      ? "dashed"
+                      : s === "dotted"
+                        ? "dotted"
+                        : "solid";
+                  return `${width}px ${kind} ${side.color ?? token.colorBorderSecondary}`;
+                };
+
+                const cellStyleOf = (
+                  rowIndex: number,
+                  colIndex: number,
+                  text: string,
+                ): CSSProperties => {
+                  const styleIdx = sheet.style_indexes?.[rowIndex]?.[colIndex];
+                  const cs =
+                    styleIdx != null ? (sheet.styles?.[styleIdx] ?? null) : null;
+                  const style: CSSProperties = {};
+                  if (cs) {
+                    if (cs.bold) style.fontWeight = 600;
+                    if (cs.italic) style.fontStyle = "italic";
+                    const decorations: string[] = [];
+                    if (cs.underline) decorations.push("underline");
+                    if (cs.strike) decorations.push("line-through");
+                    if (decorations.length) style.textDecoration = decorations.join(" ");
+                    if (cs.font_name) style.fontFamily = `"${cs.font_name}"`;
+                    // pt → px
+                    if (cs.font_size) style.fontSize = cs.font_size * (96 / 72);
+                    if (cs.color) style.color = cs.color;
+                    if (cs.fill) style.background = cs.fill;
+                    if (cs.align) style.textAlign = cs.align;
+                    if (cs.valign) style.verticalAlign = cs.valign;
+                    // Excel indent 单位 ≈ 一个字符宽，约 9px
+                    if (cs.indent) style.paddingLeft = cs.indent * 9;
+                    if (cs.rotation === 255) {
+                      style.writingMode = "vertical-rl";
+                    } else if (cs.rotation && cs.rotation <= 90) {
+                      // 1–90：逆时针
+                      style.transform = `rotate(-${cs.rotation}deg)`;
+                    } else if (cs.rotation && cs.rotation <= 180) {
+                      // 91–180：Excel 用 90+角度 表示顺时针旋转
+                      style.transform = `rotate(${cs.rotation - 90}deg)`;
+                    }
+                    if (cs.borders) {
+                      if (cs.borders.left) style.borderLeft = cssBorder(cs.borders.left);
+                      if (cs.borders.right) style.borderRight = cssBorder(cs.borders.right);
+                      if (cs.borders.top) style.borderTop = cssBorder(cs.borders.top);
+                      if (cs.borders.bottom) style.borderBottom = cssBorder(cs.borders.bottom);
+                    }
+                    style.whiteSpace = cs.wrap ? "pre-wrap" : "nowrap";
+                  } else {
+                    style.whiteSpace = "nowrap";
+                  }
+                  if (!cs?.align && isNumeric(text)) style.textAlign = "right";
+                  style.overflow = "hidden";
+                  style.userSelect = "none";
+                  if (xlsxSel && xlsxSel.sheet === index) {
+                    const r1 = Math.min(xlsxSel.ar, xlsxSel.fr);
+                    const r2 = Math.max(xlsxSel.ar, xlsxSel.fr);
+                    const c1 = Math.min(xlsxSel.ac, xlsxSel.fc);
+                    const c2 = Math.max(xlsxSel.ac, xlsxSel.fc);
+                    if (
+                      rowIndex >= r1 &&
+                      rowIndex <= r2 &&
+                      colIndex >= c1 &&
+                      colIndex <= c2
+                    ) {
+                      style.boxShadow = `inset 0 0 0 1px ${token.colorPrimary}`;
+                    }
+                  }
+                  return style;
+                };
+
+                return {
+                  key: String(index),
+                  label: sheet.name,
+                  children: (
+                    <div className="office-sheet-scroll">
+                      <div style={{ zoom: zoom / 100 }}>
+                      <Table
+                        size="small"
+                        bordered
+                        className="office-sheet-table"
+                        pagination={false}
+                        dataSource={grid}
+                        onRow={(row) => {
+                          const gridIndex = row.header ? 0 : (row.key ?? 0) + 1;
+                          const h = sheet.row_heights?.[gridIndex];
+                          return h && h > 0 ? { style: { height: h } } : {};
+                        }}
+                        columns={[
+                          {
+                            title: "",
+                            dataIndex: "key",
+                            width: 44,
+                            // 显示真实 Excel 行号（表头行 = startRow）
+                            render: (_: unknown, row: SheetGridRow) =>
+                              rowAbs(row.header ? 0 : (row.key ?? 0) + 1),
+                          },
+                          ...sheet.headers.map((_header, colIndex) => ({
+                            title: columnLabel(colAbs(colIndex) - 1),
+                            width: sheet.col_widths?.[colIndex] ?? 110,
+                            // 单击定位 / 双击载入当前值（只读会话仍可定位）
+                            onCell: (row: SheetGridRow, rowIndex?: number) => {
+                              const gridRow = rowIndex ?? 0;
+                              return {
+                                onMouseDown: (e: ReactMouseEvent) => {
+                                  if (e.button !== 0) return;
+                                  xlsxSelectingRef.current = true;
+                                  pickCell(
+                                    gridRow,
+                                    colIndex,
+                                    row.cells[colIndex] ?? "",
+                                    false,
+                                  );
+                                },
+                                onMouseEnter: () => {
+                                  if (!xlsxSelectingRef.current) return;
+                                  setXlsxSel((prev) =>
+                                    prev && prev.sheet === index
+                                      ? { ...prev, fr: gridRow, fc: colIndex }
+                                      : prev,
+                                  );
+                                },
+                                onClick: () =>
+                                  pickCell(
+                                    gridRow,
+                                    colIndex,
+                                    row.cells[colIndex] ?? "",
+                                    false,
+                                  ),
+                                onDoubleClick: () =>
+                                  pickCell(
+                                    gridRow,
+                                    colIndex,
+                                    row.cells[colIndex] ?? "",
+                                    true,
+                                  ),
+                              };
+                            },
+                            // 合并单元格：锚点带 rowSpan/colSpan，被覆盖格子 span 置 0 隐藏。
+                            // 单元格样式（粗体/颜色/底色/对齐/字号）来自 xlsx 原始样式。
+                            render: (_: unknown, row: SheetGridRow, rowIndex: number) => {
+                              const key = `${rowIndex}:${colIndex}`;
+                              const text = row.cells[colIndex] ?? "";
+                              const style = cellStyleOf(rowIndex, colIndex, text);
+                              if (covered.has(key)) {
+                                return {
+                                  children: null,
+                                  props: { colSpan: 0, rowSpan: 0, style: { display: "none" } },
+                                };
+                              }
+                              const span = anchors.get(key);
+                              const styleIdx = sheet.style_indexes?.[rowIndex]?.[colIndex];
+                              const cs =
+                                styleIdx != null
+                                  ? (sheet.styles?.[styleIdx] ?? null)
+                                  : null;
+                              const content = (
+                                <span
+                                  className={
+                                    row.header && !cs?.bold ? "font-medium" : undefined
+                                  }
+                                >
+                                  {text}
+                                </span>
+                              );
+                              const props: {
+                                colSpan?: number;
+                                rowSpan?: number;
+                                style: CSSProperties;
+                              } = { style };
+                              if (span) {
+                                props.colSpan = span.colSpan;
+                                props.rowSpan = span.rowSpan;
+                              }
+                              return { children: content, props };
+                            },
+                          })),
+                        ]}
+                      />
+                      </div>
+                    </div>
+                  ),
+                };
+              })}
             />
           )}
         </div>

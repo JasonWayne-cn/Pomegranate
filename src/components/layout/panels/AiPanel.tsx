@@ -10,7 +10,6 @@ import {
 } from "antd";
 import type { MenuProps } from "antd";
 import {
-  Bot,
   Copy,
   Edit3,
   Files,
@@ -29,7 +28,7 @@ import type { AiConversation } from "@/types";
 import { relativeTime } from "@/lib/utils";
 
 /**
- * AiPanel —— Activity Bar「AI 问答」视图的 SidePanel。
+ * AiPanel —— Activity Bar「AI 助手」视图的 SidePanel。
  *
  * 与 SearchPanel 对齐：左侧历史记录独立成面板，宽度由 AppLayout 的统一拖拽
  * 分割条控制（可拖动 / 双击恢复默认 / 可折叠，宽度持久化）。
@@ -358,25 +357,16 @@ export function AiPanel() {
       style={{ overflow: "hidden" }}
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 视图标题 + 新对话 / 批量清理 */}
-      <div
-        className="flex items-center gap-2 px-3 py-2.5 shrink-0"
-        style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
-      >
-        <Bot size={15} style={{ color: token.colorPrimary }} />
-        <span style={{ fontSize: 13, fontWeight: 600, color: token.colorText }}>
-          AI 问答
-        </span>
-        <div style={{ flex: 1 }} />
-        <Tooltip title="新对话">
-          <Button
-            type="text"
-            size="small"
-            icon={<Plus size={14} />}
-            style={{ width: 24, height: 24, padding: 0 }}
-            onClick={handleCreate}
-          />
-        </Tooltip>
+      {/* 新对话 + 批量清理（对齐 knowledge-base：主按钮占满左侧列表宽度） */}
+      <div className="flex items-center gap-2 px-3 pt-3 pb-2 shrink-0">
+        <Button
+          type="primary"
+          className="flex-1"
+          icon={<Plus size={14} />}
+          onClick={handleCreate}
+        >
+          新对话
+        </Button>
         <Dropdown
           menu={{
             items: [
@@ -402,23 +392,17 @@ export function AiPanel() {
           trigger={["click"]}
           placement="bottomRight"
         >
-          <Tooltip title="批量清理历史会话">
-            <Button
-              type="text"
-              size="small"
-              icon={<MoreHorizontal size={14} />}
-              style={{ width: 24, height: 24, padding: 0 }}
-            />
+          <Tooltip title="批量清理">
+            <Button icon={<MoreHorizontal size={14} />} />
           </Tooltip>
         </Dropdown>
       </div>
 
       {/* 会话搜索 */}
-      <div className="p-2 shrink-0">
+      <div className="px-3 pb-2 shrink-0">
         <Input
-          size="small"
           allowClear
-          placeholder="搜索会话…"
+          placeholder="搜索会话"
           prefix={<Search size={13} style={{ color: token.colorTextQuaternary }} />}
           value={convKeyword}
           onChange={(e) => setConvKeyword(e.target.value)}
@@ -437,7 +421,7 @@ export function AiPanel() {
           >
             暂无对话
             <br />
-            <span style={{ fontSize: 11 }}>点击上方 + 新建对话</span>
+            <span style={{ fontSize: 11 }}>点击上方「新对话」开始</span>
           </div>
         ) : filteredConversations.length === 0 ? (
           <div

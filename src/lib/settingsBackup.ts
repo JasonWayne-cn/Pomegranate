@@ -66,13 +66,21 @@ export const PORTABLE_CONFIG_KEYS = [
   // MCP 权限
   "ai_writable",
   "mcp_tool_whitelist",
+  // 网络检索（API Key 属于密钥，按 SECRET_CONFIG_KEYS 处理）
+  "web_search_mode",
 ] as const;
 
 /** 模块设置中心统一键前缀（`module.<view>.<field>`） */
 export const PORTABLE_CONFIG_PREFIXES = ["module."] as const;
 
 /** 密钥类配置：仅在「包含密钥」时导出 */
-export const SECRET_CONFIG_KEYS = new Set(["web_clip_jina_key"]);
+export const SECRET_CONFIG_KEYS = new Set([
+  "web_clip_jina_key",
+  "web_search_bocha_key",
+  "web_search_deepseek_key",
+  "web_search_tavily_key",
+  "web_search_brave_key",
+]);
 
 /**
  * 显式排除的键（防未来白名单 / 前缀误收）。

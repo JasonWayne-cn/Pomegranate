@@ -191,10 +191,27 @@ pub fn adopt_remote_folder_ids(
     if remote.is_empty() {
         return Ok(0);
     }
-    let plan = plan_folder_adoption(&db.list_folder_sync_rows()?, remote);
+    let local_rows = db.list_folder_sync_rows()?;
+    let old_uuids: HashMap<i64, String> = local_rows
+        .iter()
+        .filter_map(|(id, uuid, _, _)| uuid.clone().map(|uuid| (*id, uuid)))
+        .collect();
+    let plan = plan_folder_adoption(&local_rows, remote);
     for (id, uuid) in &plan {
         db.set_folder_stable_uuid(*id, uuid)?;
     }
+    // 配对会改写本地 stable_uuid；同步范围若按旧 uuid 保存，必须同步改写，
+    // 否则用户配置的排除/白名单会在首次同步后静默失效。
+    let renames: Vec<(String, String)> = plan
+        .iter()
+        .filter_map(|(id, new_uuid)| {
+            old_uuids
+                .get(id)
+                .filter(|old_uuid| *old_uuid != new_uuid)
+                .map(|old_uuid| (old_uuid.clone(), new_uuid.clone()))
+        })
+        .collect();
+    remap_scope_roots(db, &renames)?;
     if !plan.is_empty() {
         log::info!(
             "[sync_v1] 首次同步配对：{} 个文件夹改用远端的 stable_uuid",
@@ -202,6 +219,44 @@ pub fn adopt_remote_folder_ids(
         );
     }
     Ok(plan.len())
+}
+
+/// 文件夹 stable_uuid 被配对改写后，同步更新范围配置里的根节点。
+fn remap_scope_roots(db: &Database, renames: &[(String, String)]) -> Result<(), AppError> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = db.get_config(super::scope::ROOTS_CONFIG)? else {
+        return Ok(());
+    };
+    let mut roots: Vec<String> = match serde_json::from_str(&raw) {
+        Ok(roots) => roots,
+        Err(_) => return Ok(()),
+    };
+    let map: HashMap<&str, &str> = renames
+        .iter()
+        .map(|(old, new)| (old.as_str(), new.as_str()))
+        .collect();
+    let mut changed = false;
+    for root in &mut roots {
+        if let Some(new_uuid) = map.get(root.as_str()) {
+            if *new_uuid != root.as_str() {
+                *root = (*new_uuid).to_string();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        roots.sort();
+        roots.dedup();
+        db.set_config(
+            super::scope::ROOTS_CONFIG,
+            &serde_json::to_string(&roots)
+                .map_err(|e| AppError::Custom(format!("更新同步范围失败: {e}")))?,
+        )?;
+        log::info!("[sync_v1] 文件夹配对改写了 stable_uuid，已同步更新同步范围配置");
+    }
+    Ok(())
 }
 
 /// 拉取落库。要在笔记之前跑：笔记按 `folder_uuid` 找文件夹，找不到才按路径补建。

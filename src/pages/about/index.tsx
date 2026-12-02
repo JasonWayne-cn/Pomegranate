@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Card, Typography, Descriptions, Spin, message, Modal, Button, Tooltip, Image } from "antd";
 import { SyncOutlined, SettingOutlined } from "@ant-design/icons";
-import { FolderOpen, ExternalLink } from "lucide-react";
+import { FolderOpen, ExternalLink, MessageSquare } from "lucide-react";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { appLogDir } from "@tauri-apps/api/path";
 import type { SystemInfo } from "@/types";
 import { systemApi } from "@/lib/api";
 import { RecommendCards } from "@/components/ui/RecommendCards";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
+import { FeedbackModal } from "@/components/feedback/FeedbackModal";
 
 const OFFICIAL_SITE = "https://me.bit.edu.cn/";
 const BILIBILI_URL = "https://space.bilibili.com/1439852793";
@@ -115,6 +115,7 @@ export function AboutDetails({
   const [checking, setChecking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [dbChecking, setDbChecking] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const updater = useUpdater();
 
   const showSystem = sections?.system ?? true;
@@ -149,7 +150,9 @@ export function AboutDetails({
 
   async function handleOpenLogs() {
     try {
-      await openPath(await appLogDir());
+      // 日志实际写在可执行文件同目录（log.txt），不能用 appLogDir()
+      // —— 后者指向 %LOCALAPPDATA%\<bundle-id>\logs，该目录并不存在。
+      await openPath(await systemApi.getLogDir());
     } catch (e) {
       message.error(`打开日志目录失败: ${e}`);
     }
@@ -339,6 +342,13 @@ export function AboutDetails({
                 <Button size="small" loading={dbChecking} onClick={handleCheckDbText}>
                   数据库体检
                 </Button>
+                <Button
+                  size="small"
+                  icon={<MessageSquare size={14} />}
+                  onClick={() => setFeedbackOpen(true)}
+                >
+                  问题反馈
+                </Button>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   闪退 / 异常时点「导出诊断包」生成 zip 发给开发者排查；
                   同步报「invalid utf-8」时点「数据库体检」
@@ -471,6 +481,11 @@ export function AboutDetails({
           <RecommendCards />
         </div>
       )}
+
+      <FeedbackModal
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+      />
     </div>
   );
 

@@ -36,7 +36,7 @@ const MODULES: ModuleMeta[] = [
   },
   {
     view: "ai",
-    label: "AI 问答",
+    label: "AI 助手",
     desc: "和 AI 对话，让它读你的文档给出建议",
     icon: <Bot size={16} />,
   },

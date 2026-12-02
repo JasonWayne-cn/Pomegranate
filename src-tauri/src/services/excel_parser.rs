@@ -6,8 +6,52 @@
 //! 3. 输出含统计信息（总 sheet 数 / 总行数 / 是否截断），方便前端友好提示
 
 use calamine::{open_workbook_auto, Data, Dimensions, Range, Reader, Sheets};
+use serde::Serialize;
 
 use crate::error::AppError;
+
+/// 预览用的合并单元格矩形。
+///
+/// 坐标以「展示网格」为准：`row=0` 是表头行（range 第一行），`col=0` 是 range 第一列；
+/// `*_span` 至少为 1。前端据此用 rowSpan/colSpan 渲染，而不是把值复制到合并区域每个格子
+/// （复制会让表单看起来像一堆重复文本，详见 `fill_merged_cells` 的用途区分）。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SheetMerge {
+    pub row: usize,
+    pub col: usize,
+    pub row_span: usize,
+    pub col_span: usize,
+}
+
+/// 把 calamine 的绝对坐标合并区域换算成相对 range 起点的网格坐标。
+fn normalize_merges(merged: &[Dimensions], range_start: (u32, u32)) -> Vec<SheetMerge> {
+    let mut out = Vec::new();
+    for region in merged {
+        let (sr, sc) = region.start;
+        let (er, ec) = region.end;
+        if er < sr || ec < sc {
+            continue;
+        }
+        let (Some(rel_sr), Some(rel_sc)) = (
+            sr.checked_sub(range_start.0),
+            sc.checked_sub(range_start.1),
+        ) else {
+            continue;
+        };
+        let row_span = (er - sr + 1) as usize;
+        let col_span = (ec - sc + 1) as usize;
+        if row_span <= 1 && col_span <= 1 {
+            continue;
+        }
+        out.push(SheetMerge {
+            row: rel_sr as usize,
+            col: rel_sc as usize,
+            row_span,
+            col_span,
+        });
+    }
+    out
+}
 
 /// 把合并单元格的值回填到区域内其余格子。
 ///
@@ -119,6 +163,9 @@ pub struct SheetSnapshot {
     pub total_rows: usize,
     /// 由于过大被截断的行数（0 = 没截断）
     pub truncated_rows: usize,
+    /// 仅预览模式填充：合并单元格矩形（按展示网格坐标），供前端 rowSpan/colSpan 渲染。
+    /// ForLlm / Full 模式为空：那种模式已把值铺满合并区域，不需要渲染信息。
+    pub merges: Vec<SheetMerge>,
 }
 
 #[derive(Debug)]
@@ -219,9 +266,28 @@ fn read_workbook_with(path: &str, mode: ReadMode) -> Result<ExcelSummary, AppErr
         let range = workbook
             .worksheet_range(&name)
             .map_err(|e| AppError::Custom(format!("读取 Sheet 「{}」失败：{}", name, e)))?;
-        // 合并单元格回填：Excel 只在左上角存值，不回填的话多行表头 / 跨行分类全是空白
+        // 合并单元格：
+        // - ForLlm / Full（喂模型 / 入库查询）→ 把左上角的值铺满整个合并区域，否则多行表头、
+        //   跨行分类会变成空白，语义直接丢失。
+        // - Preview（界面预览）→ **不铺值**，保留合并区域矩形交给前端 rowSpan/colSpan 渲染，
+        //   否则一张带大片合并的表单会显示成一堆重复文本（"缴款书" 每列都重复一遍）。
         let merged = merged_regions_of(&mut workbook, &name);
-        let (headers, all_rows) = range_to_rows(&range, &merged);
+        let range_start = range.start().unwrap_or((0, 0));
+
+        let (headers, all_rows) = if mode == ReadMode::Preview {
+            let mut all: Vec<Vec<String>> = range
+                .rows()
+                .map(|r| r.iter().map(cell_to_string).collect())
+                .collect();
+            if all.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let headers = all.remove(0);
+                (headers, all)
+            }
+        } else {
+            range_to_rows(&range, &merged)
+        };
         let total = all_rows.len();
         total_rows += total;
 
@@ -239,12 +305,42 @@ fn read_workbook_with(path: &str, mode: ReadMode) -> Result<ExcelSummary, AppErr
                 }
             }
         };
+
+        // 预览网格的行数 = 表头 1 行 + 数据行；列数 = 表头宽度。
+        // 合并矩形可能超出被截断后的网格，必须裁剪，否则前端 rowSpan 会撑出幽灵行。
+        let merges = if mode == ReadMode::Preview {
+            let grid_rows = kept_rows.len() + 1;
+            let grid_cols = headers.len();
+            normalize_merges(&merged, range_start)
+                .into_iter()
+                .filter_map(|m| {
+                    if m.row >= grid_rows || m.col >= grid_cols {
+                        return None;
+                    }
+                    let row_span = m.row_span.min(grid_rows - m.row);
+                    let col_span = m.col_span.min(grid_cols - m.col);
+                    if row_span <= 1 && col_span <= 1 {
+                        return None;
+                    }
+                    Some(SheetMerge {
+                        row: m.row,
+                        col: m.col,
+                        row_span,
+                        col_span,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         sheets.push(SheetSnapshot {
             name,
             headers,
             rows: kept_rows,
             total_rows: total,
             truncated_rows,
+            merges,
         });
     }
 
@@ -363,6 +459,7 @@ fn read_csv(path: &str, delimiter: u8, mode: ReadMode) -> Result<ExcelSummary, A
         rows: kept_rows,
         total_rows: total,
         truncated_rows,
+        merges: Vec::new(),
     }];
     // Full 模式不拼 markdown（与 read_workbook_with 同口径：调用方只要结构化行）
     let markdown = match mode {
@@ -687,6 +784,7 @@ mod tests {
             rows: vec![vec!["1".into(), "x".into()], vec!["2".into(), "y".into()]],
             total_rows: 2,
             truncated_rows: 0,
+            merges: Vec::new(),
         };
         let md = render_markdown(&[s]);
         assert!(md.contains("## Sheet: 测试"));

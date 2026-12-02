@@ -2542,8 +2542,18 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   gap: 16px;
   padding: 0;
 }
-.kb-home-greet { min-width: 0; }
-.kb-home-date { font-size: 12.5px; color: var(--kb-text-secondary); margin-bottom: 4px; }
+.kb-home-greet {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.kb-home-date {
+  font-size: 12.5px;
+  color: var(--kb-text-secondary);
+  white-space: nowrap;
+}
 .kb-home-greet h1 {
   margin: 0;
   font-size: 24px;
@@ -2854,14 +2864,65 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   --h3: color-mix(in srgb, var(--kb-primary) 75%, transparent);
   --h4: var(--kb-primary);
 }
+.kb-heat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .kb-heat-months {
+  flex: 1;
+  min-width: 0;
   display: grid;
-  grid-template-columns: repeat(53, 1fr);
+  grid-template-columns: repeat(var(--heat-weeks, 52), 1fr);
   column-gap: var(--heat-gap);
   margin-left: calc(var(--heat-weekday-w) + 4px);
   height: 16px;
   line-height: 16px;
   white-space: nowrap;
+}
+.kb-heat-views { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.kb-heat-views button {
+  border: none;
+  background: transparent;
+  color: var(--kb-text-tertiary);
+  font-size: 10.5px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.kb-heat-views button:hover { background: var(--kb-bg-hover); color: var(--kb-text-secondary); }
+.kb-heat-views button.is-on { color: var(--kb-primary); font-weight: 600; }
+.kb-heat-monthnav {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: calc(var(--heat-weekday-w) + 4px);
+  height: 16px;
+}
+.kb-heat-monthnav button {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--kb-text-tertiary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.kb-heat-monthnav button:disabled { opacity: 0.35; cursor: default; }
+.kb-heat-monthnav button:not(:disabled):hover { background: var(--kb-bg-hover); color: var(--kb-text-secondary); }
+.kb-heat-monthnav b {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kb-text-secondary);
+  white-space: nowrap;
+}
+.kb-heat-monthnav .kb-heat-back {
+  width: auto;
+  padding: 0 4px;
+  font-size: 10.5px;
+  color: var(--kb-primary);
 }
 .kb-heat-body { display: flex; gap: 4px; }
 .kb-heat-weekdays {
@@ -2873,7 +2934,14 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   text-align: right;
 }
 .kb-heat-weekdays > span { display: flex; align-items: center; justify-content: flex-end; line-height: 1; }
-.kb-heat-grid { flex: 1; min-width: 0; display: grid; grid-template-columns: repeat(53, 1fr); column-gap: var(--heat-gap); }
+.kb-heat-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--heat-weeks, 52), 1fr);
+  column-gap: var(--heat-gap);
+  align-content: start;
+}
 .kb-heat-col { display: grid; grid-template-rows: repeat(7, auto); row-gap: var(--heat-gap); }
 .kb-heat-cell {
   display: block;
@@ -2889,6 +2957,9 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 .kb-heat-cell.l4 { background: var(--h4); }
 .kb-heat-cell.is-future { background: transparent; }
 .kb-heat-cell.is-clickable { cursor: pointer; }
+/* 月视图：列数少（4~6 周），格子适当放大并居中，避免铺满整行显得空 */
+.kb-heat.is-month .kb-heat-grid { max-width: 280px; }
+.kb-heat.is-month .kb-heat-cell { max-width: 20px; margin: 0 auto; }
 .kb-heat-grid .kb-heat-cell:not(.is-future):hover { outline: 1.5px solid var(--kb-primary); outline-offset: 1px; }
 .kb-heat-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
 .kb-heat-read b { color: var(--kb-text-primary); font-weight: 600; }

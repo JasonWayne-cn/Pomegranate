@@ -30,3 +30,15 @@
   height: 100%;
   overflow: auto;
 }
+
+/* Excel 表格：按列宽自然铺开（横向由外层滚动），并让表头吸附在滚动区顶部 */
+.office-sheet-table {
+  width: max-content;
+  min-width: 100%;
+}
+
+.office-sheet-table .ant-table-thead > tr > th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}

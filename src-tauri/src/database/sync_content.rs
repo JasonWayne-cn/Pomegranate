@@ -58,6 +58,54 @@ impl Database {
         Ok(rows)
     }
 
+    /// 同步范围设置用：全部文件夹（含外部挂载镜像），而不是只取可同步的。
+    ///
+    /// 返回 `(id, stable_uuid, parent_id, name, mount_id, sort_order)`；UI 需要把
+    /// 外部挂载显示为不可选，所以不能像 [`Self::list_folder_sync_rows`] 那样提前过滤。
+    #[allow(clippy::type_complexity)]
+    pub fn list_folder_scope_rows(
+        &self,
+    ) -> Result<Vec<(i64, Option<String>, Option<i64>, String, Option<i64>, i32)>, AppError> {
+        let conn = self.conn_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, stable_uuid, parent_id, name, mount_id, sort_order
+             FROM folders
+             ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 同步范围设置用：全部有 stable_uuid 的笔记 `(id, stable_uuid, folder_id, is_deleted)`。
+    ///
+    /// 包含软删除行：本地已删但仍在排除区的笔记得继续抑制远端拉回。
+    #[allow(clippy::type_complexity)]
+    pub fn list_note_scope_rows(
+        &self,
+    ) -> Result<Vec<(i64, String, Option<i64>, bool)>, AppError> {
+        let conn = self.conn_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, stable_uuid, folder_id, is_deleted
+             FROM notes
+             WHERE stable_uuid IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 首次同步配对：只改 uuid，不触发 `updated_at` 记时
     pub fn set_folder_stable_uuid(&self, id: i64, stable_uuid: &str) -> Result<(), AppError> {
         let conn = self.conn_lock()?;

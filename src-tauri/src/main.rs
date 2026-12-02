@@ -14,5 +14,5 @@ fn main() {
     #[cfg(all(target_os = "windows", feature = "win7-compat"))]
     win7_imp::force_link();
 
-    intelligent_notebook_lib::run()
+    pomegranate_lib::run()
 }

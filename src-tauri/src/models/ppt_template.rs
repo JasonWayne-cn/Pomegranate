@@ -164,3 +164,47 @@ pub struct PptTemplateCatalog {
     #[serde(default)]
     pub charts: serde_json::Value,
 }
+
+fn default_pptx_template_kind() -> String {
+    "deck".to_string()
+}
+
+/// 从用户 PPTX 制作模板的请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptxTemplateCreateInput {
+    /// 源 .pptx 绝对路径
+    pub source_path: String,
+    /// 模板 id（小写字母/数字/-/_）
+    pub template_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// deck（整份稿，默认）或 layout（中性版式）
+    #[serde(default = "default_pptx_template_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub conflict: Option<PptTemplateConflictPolicy>,
+    /// 默认 true；false 时丢弃源稿图片。
+    #[serde(default)]
+    pub keep_images: Option<bool>,
+}
+
+/// 制作模板的进度事件载荷。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptxTemplateProgress {
+    pub job_id: String,
+    pub stage: String,
+    pub percent: u8,
+    pub message: String,
+}
+
+/// 制作模板的结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptxTemplateCreateResult {
+    pub job_id: String,
+    pub template: PptUserTemplate,
+    pub warnings: Vec<String>,
+}

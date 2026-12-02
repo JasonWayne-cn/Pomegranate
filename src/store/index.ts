@@ -622,7 +622,7 @@ interface AppStore {
    *
    * 只在启用背景图时有视觉意义：写入 :root 的 --kb-surface-alpha，
    * 由 themes.css 的 `.kb-surface` 规则消费，决定主区面板（文档列表 / 待办 /
-   * AI 问答等）透出多少背景图。1 = 完全实色（等同关掉这个效果）。
+   * AI 助手等）透出多少背景图。1 = 完全实色（等同关掉这个效果）。
    *
    * 下限取 0.3 而不是 0：再低文字就完全糊在背景图上了；亮色主题另有 55%
    * 的硬下限（在 CSS 里用 max() 兜，见 themes.css）。
@@ -637,7 +637,7 @@ interface AppStore {
   loadInstanceInfo: () => Promise<void>;
   /**
    * 内置 in-memory MCP 是否允许 AI 调用写工具（create/update/delete/move 等）。
-   * 默认 true（兼容旧版）。关闭后 AI 问答页里 LLM 调写工具会被后端拦截，返回友好错误。
+   * 默认 true（兼容旧版）。关闭后 AI 助手页里 LLM 调写工具会被后端拦截，返回友好错误。
    * 持久化在 app_config（key="ai_writable"），与外部 sidecar 的 --writable 互不影响。
    */
   aiWritable: boolean;

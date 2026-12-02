@@ -252,7 +252,7 @@ const FAKE_SELECTION_KEY = new PluginKey<DecorationSet>("ai-write-fake-selection
 
 export function AiWriteMenu({ editor, noteId, onAskAi }: AiWriteMenuProps) {
   const { token } = antdTheme.useToken();
-  // 设置里关闭"AI 问答"模块时，整个浮动菜单不挂载（不监听选区，零开销）
+  // 设置里关闭"AI 助手"模块时，整个浮动菜单不挂载（不监听选区，零开销）
   const aiEnabled = useFeatureEnabled("ai");
   const cardsEnabled = useFeatureEnabled("cards");
   const [cardFront, setCardFront] = useState<string | null>(null);
@@ -367,12 +367,26 @@ export function AiWriteMenu({ editor, noteId, onAskAi }: AiWriteMenuProps) {
     );
     const defaultGroup =
       sortedGroups.find((g) => g.builtinCode === "quick") ?? sortedGroups[0];
-    return sortedGroups.map((group) => ({
+    const buckets = sortedGroups.map((group) => ({
       group,
       items: prompts
         .filter((p) => (p.groupId ?? defaultGroup.id) === group.id)
         .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id),
     }));
+
+    // 「翻译」不再单独占一个下拉：把译英/译中并进「快捷指令」下拉的最下面。
+    const quickBucket = buckets.find((b) => b.group.builtinCode === "quick");
+    const translateIdx = buckets.findIndex(
+      (b) => b.group.builtinCode === "translate",
+    );
+    if (quickBucket && translateIdx >= 0) {
+      quickBucket.items = [
+        ...quickBucket.items,
+        ...buckets[translateIdx].items,
+      ];
+      buckets.splice(translateIdx, 1);
+    }
+    return buckets;
   }, [groups, prompts]);
 
   // 量测浮条实际宽高，做视口 clamp；下方放不下时翻到选区上方。

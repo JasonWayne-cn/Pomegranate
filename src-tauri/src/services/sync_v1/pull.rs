@@ -110,7 +110,7 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
             message: "拉取远端 manifest…".into(),
         },
     );
-    let remote = match backend.read_manifest()? {
+    let mut remote = match backend.read_manifest()? {
         Some(m) => m,
         None => {
             // 远端没有 manifest：本地什么都不动，但要告诉用户为什么"拉了个寂寞"。
@@ -211,9 +211,15 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
         }
     };
 
+    // 同步范围：先过滤远端 manifest 的计算副本，再配对 / 算本地 manifest。
+    // 远端原 manifest 不被写回，所以过滤只影响本次 diff。
+    let scope = super::scope::SyncScope::load(db)?;
+    scope.apply_to_remote_manifest(&mut remote);
+
     // v91：升级后第一次同步，先把本地与远端同名同位置的文件夹配成同一个 uuid，再算本地 manifest
     super::folder_sync::adopt_remote_folder_ids(db, &remote.folders)?;
-    let local = manifest::compute_local_manifest(db, app_version, device)?;
+    let mut local = manifest::compute_local_manifest(db, app_version, device)?;
+    scope.apply_to_local_manifest(db, &mut local)?;
 
     let _ = emitter.emit(
         event_name,

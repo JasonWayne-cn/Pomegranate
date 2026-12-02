@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo } from "react";
+import { useState, useCallback, useEffect, useMemo, useReducer } from "react";
 import type { Editor } from "@tiptap/react";
 import { PluginKey } from "@tiptap/pm/state";
 import type { DecorationSet } from "@tiptap/pm/view";
@@ -98,6 +98,30 @@ interface ToolItem {
 
 export function EditorToolbar({ editor, noteId, ensureNoteId }: ToolbarProps) {
   const formatPainter = useFormatPainter(editor);
+
+  // 订阅 editor 的 selection / transaction 事件，让 toolbar 跟随光标位置刷新：
+  // 段落格式下拉的 label（getCurrentBlockType）和按钮 active 高亮（isActive）
+  // 都依赖最新 editor 状态，但 EditorToolbar 自身没有 React state 联动，
+  // 必须主动 forceUpdate 才能让光标在标题/正文之间移动时下拉文本同步变化。
+  // 用 RAF 节流避免连续 transaction（如打字）触发过多重渲染。
+  const [, forceTick] = useReducer((x: number) => x + 1, 0);
+  useEffect(() => {
+    let raf = 0;
+    const schedule = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        forceTick();
+      });
+    };
+    editor.on("selectionUpdate", schedule);
+    editor.on("transaction", schedule);
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      editor.off("selectionUpdate", schedule);
+      editor.off("transaction", schedule);
+    };
+  }, [editor]);
   /** 合并颜色下拉的当前作用对象：文字颜色 / 背景颜色 */
   const [colorTarget, setColorTarget] = useState<"text" | "highlight">("text");
   /** 批注 / Emoji 合并下拉的展开状态 */
@@ -663,22 +687,29 @@ export function EditorToolbar({ editor, noteId, ensureNoteId }: ToolbarProps) {
       {
         icon: null,
         title: "格式刷",
-        customRender: () => (
-          <Tooltip
-            title="格式刷（单击应用一次，双击持续）"
-            mouseEnterDelay={0.5}
-          >
-            <Button
-              type="text"
-              size="small"
-              icon={<Paintbrush size={15} />}
-              onClick={() => formatPainter.pickOnce()}
-              onDoubleClick={() => formatPainter.pickPersist()}
-              className={formatPainter.mode !== "idle" ? "toolbar-btn-active" : ""}
-              style={{ minWidth: 26, height: 26, padding: 0 }}
-            />
-          </Tooltip>
-        ),
+        // 格式刷需要 onClick(once) + onDoubleClick(persist) 两个事件，走不了通用
+        // ToolItem.action。Tooltip 随 mode 变化，明确告诉用户当前处于哪一步。
+        customRender: () => {
+          const tip =
+            formatPainter.mode === "persist"
+              ? "格式刷已锁定（连续应用，按 Esc 或再次单击退出）"
+              : formatPainter.mode === "once"
+                ? "格式刷已激活（选中目标文本应用一次）"
+                : "格式刷：单击吸取格式应用一次，双击进入连续模式（会同时搬运正文/标题等段落格式）";
+          return (
+            <Tooltip title={tip} mouseEnterDelay={0.5}>
+              <Button
+                type="text"
+                size="small"
+                icon={<Paintbrush size={15} />}
+                onClick={formatPainter.pickOnce}
+                onDoubleClick={formatPainter.pickPersist}
+                className={formatPainter.mode !== "idle" ? "toolbar-btn-active" : ""}
+                style={{ minWidth: 26, height: 26, padding: 0 }}
+              />
+            </Tooltip>
+          );
+        },
       },
     ],
     // 输入辅助

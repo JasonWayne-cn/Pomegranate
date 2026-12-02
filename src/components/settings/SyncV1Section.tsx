@@ -46,6 +46,7 @@ import { configApi, syncApi, syncV1Api } from "@/lib/api";
 import { ShareConfigModal } from "@/components/config-share/ShareConfigModal";
 import { ImportConfigModal } from "@/components/config-share/ImportConfigModal";
 import { ConflictResolveModal } from "@/components/settings/ConflictResolveModal";
+import { SyncScopeSection } from "@/components/settings/SyncScopeSection";
 import { exportSyncBackend, type Envelope } from "@/lib/configShare";
 import type {
   SyncBackend,
@@ -572,6 +573,8 @@ export function SyncV1Section() {
         }
         style={{ marginBottom: 12 }}
       />
+
+      <SyncScopeSection />
 
       <div className="flex items-center justify-between mb-3">
         <span

@@ -133,11 +133,11 @@ export function ModuleActions() {
           </Tooltip>
         )}
 
-        <Tooltip title={`${meta.label}使用说明 (Shift+F1)`} mouseEnterDelay={0.15}>
+        <Tooltip title="使用说明及设置" mouseEnterDelay={0.15}>
           <Button
             type="text"
             size="small"
-            aria-label={`${meta.label}使用说明`}
+            aria-label="使用说明及设置"
             aria-expanded={tab === "help"}
             icon={<QuestionCircleOutlined />}
             onClick={() => setTab(tab === "help" ? null : "help")}
