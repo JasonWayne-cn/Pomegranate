@@ -27,10 +27,13 @@ import type {
   ExternalMountInput,
   ExternalMountUpdate,
   ExternalEntry,
+  MountedDuplicate,
+  MountedSourceRef,
   MountOpenResult,
   MountSaveResult,
   MountScanResult,
   MountNoteStatus,
+  MountSubdir,
   Folder,
   EmptyFolderInfo,
   Tag,
@@ -132,6 +135,8 @@ import type {
   VaultStatus,
   SyncBackend,
   SyncBackendInput,
+  SyncScopeMode,
+  SyncScopeView,
   LanSyncStatus,
   SyncManifestV1,
   SyncPushResult,
@@ -1233,6 +1238,12 @@ export const importApi = {
 /** 外部目录挂载 API */
 export const mountApi = {
   list: () => invoke<ExternalMount[]>("mount_list"),
+  /** 懒加载浏览挂载目录的直接子文件夹 */
+  listSubdirs: (mountId: number, relPath?: string | null) =>
+    invoke<MountSubdir[]>("mount_list_subdirs", {
+      mountId,
+      relPath: relPath ?? null,
+    }),
   add: (input: ExternalMountInput) =>
     invoke<ExternalMount>("mount_add", { input }),
   update: (id: number, input: ExternalMountUpdate) =>
@@ -1241,6 +1252,12 @@ export const mountApi = {
     invoke<void>("mount_remove", { id, detach }),
   scan: (mountId: number) =>
     invoke<MountScanResult>("mount_scan", { mountId }),
+  /** 导入前预检：返回待导入文件中已在挂载目录建过影子文档的项 */
+  findDuplicates: (paths: string[]) =>
+    invoke<MountedDuplicate[]>("mount_find_duplicates", { paths }),
+  /** 批量解析挂载影子文档的原文件路径（「导入为原生文档」用） */
+  resolveSources: (noteIds: number[]) =>
+    invoke<MountedSourceRef[]>("mount_resolve_sources", { noteIds }),
   entries: (mountId: number) =>
     invoke<ExternalEntry[]>("mount_list_entries", { mountId }),
   openFile: (noteId: number) =>
@@ -1768,6 +1785,11 @@ export const lanSyncApi = {
  */
 export const syncV1Api = {
   listBackends: () => invoke<SyncBackend[]>("sync_v1_list_backends"),
+  /** 读取同步范围（全部 / 白名单 / 黑名单）与文件夹树 */
+  getScope: () => invoke<SyncScopeView>("sync_v1_get_scope"),
+  /** 保存同步范围；返回归一化后的视图 */
+  setScope: (mode: SyncScopeMode, roots: string[]) =>
+    invoke<SyncScopeView>("sync_v1_set_scope", { mode, roots }),
   getBackend: (id: number) =>
     invoke<SyncBackend | null>("sync_v1_get_backend", { id }),
   createBackend: (input: SyncBackendInput) =>

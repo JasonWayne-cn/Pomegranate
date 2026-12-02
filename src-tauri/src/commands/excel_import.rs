@@ -22,11 +22,20 @@ pub async fn import_excel_files(
     paths: Vec<String>,
     folder_id: Option<i64>,
 ) -> Result<Vec<ExcelImportResult>, String> {
+    // 默认不复制原文件；用户可在「设置 → 应用设置 → 文档」中开启。
+    let copy_source = state
+        .db
+        .get_config("import_copy_source_file")
+        .map_err(|e| e.to_string())?
+        .map(|v| matches!(v.trim(), "1" | "true"))
+        .unwrap_or(false);
+
     Ok(ExcelImportService::import_many(
         &state.data_dir,
         &state.db,
         &paths,
         folder_id,
+        copy_source,
         &app,
     ))
 }

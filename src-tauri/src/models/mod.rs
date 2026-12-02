@@ -3,6 +3,8 @@ pub mod extension;
 pub mod ppt_template;
 pub mod research;
 pub mod research_search;
+pub mod sync_scope;
+pub mod web_search;
 // 将常用 Provider 类型提升到 models 层，方便 commands 层直接 use
 pub use ai_provider::{
     ActiveProviderInfo, AiCapabilities, AiProviderConfig, AiProviderMetadata, SwitchProviderInput,
@@ -355,6 +357,10 @@ pub struct NoteQuery {
     /// 正文匹配复用全局搜索的中文加权 n-gram 逻辑。
     #[serde(default)]
     pub search_content: Option<bool>,
+    /// 按文件类型筛选：md / office / pdf / txt / html。
+    /// None = 不过滤；Some(空) = 明确不返回任何文档（用户取消全部勾选）。
+    #[serde(default)]
+    pub file_kinds: Option<Vec<String>>,
 }
 
 // ─── 文件夹 ───────────────────────────────────
@@ -595,6 +601,10 @@ pub struct AiConversation {
     pub agent_tool_timeout: i64,
     /// 是否启用外部 MCP 工具
     pub agent_mcp_enabled: bool,
+    /// RAG 检索范围限定到某文件夹（含所有子孙文件夹）；None = 全库
+    pub scope_folder_id: Option<i64>,
+    /// 角色预设（提示词库 prompt_templates.id）；None = 默认助手
+    pub preset_id: Option<i64>,
     /// 是否置顶（置顶会话列表永远排在前面，见 v93 迁移）
     pub is_pinned: bool,
     pub created_at: String,
@@ -3146,6 +3156,57 @@ fn sync_default_true() -> bool {
     true
 }
 
+/// 外部挂载的子文件夹同步模式。三种模式互斥。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MountScopeMode {
+    /// 全部子文件夹（默认）
+    #[default]
+    All,
+    /// 仅同步选中子文件夹（白名单）
+    Include,
+    /// 排除选中子文件夹（黑名单）
+    Exclude,
+}
+
+/// 外部挂载的子文件夹同步范围。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountSyncScope {
+    #[serde(default)]
+    pub mode: MountScopeMode,
+    /// 相对挂载根的目录路径（`工作/项目A`），只存最顶层的选中/排除项
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// 挂载根目录直属文件是否同步
+    #[serde(default = "mount_scope_root_files_default")]
+    pub root_files: bool,
+}
+
+fn mount_scope_root_files_default() -> bool {
+    true
+}
+
+impl Default for MountSyncScope {
+    fn default() -> Self {
+        Self {
+            mode: MountScopeMode::All,
+            paths: Vec::new(),
+            root_files: true,
+        }
+    }
+}
+
+/// 子文件夹浏览结果（懒加载树的一层）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountSubdir {
+    pub name: String,
+    pub rel_path: String,
+    /// 是否还有下级子目录（前端决定是否显示展开箭头）
+    pub has_children: bool,
+}
+
 /// 一个外部目录挂载点。文件仍在磁盘上，`notes` 表只保存索引用的影子行。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3160,6 +3221,8 @@ pub struct ExternalMount {
     pub scan_interval: i64,
     #[serde(default)]
     pub sync_types: SyncTypeSettings,
+    #[serde(default)]
+    pub sync_scope: MountSyncScope,
     pub created_at: String,
     pub last_scan_at: Option<String>,
     /// 已索引的文档数（不含缺失）
@@ -3186,6 +3249,8 @@ pub struct ExternalMountInput {
     pub scan_interval: i64,
     #[serde(default)]
     pub sync_types: SyncTypeSettings,
+    #[serde(default)]
+    pub sync_scope: MountSyncScope,
 }
 
 fn mount_default_true() -> bool {
@@ -3206,6 +3271,8 @@ pub struct ExternalMountUpdate {
     pub daily_mode: Option<bool>,
     pub scan_interval: Option<i64>,
     pub sync_types: Option<SyncTypeSettings>,
+    #[serde(default)]
+    pub sync_scope: Option<MountSyncScope>,
 }
 
 /// 一次扫描的结果
@@ -3260,6 +3327,44 @@ pub struct ExternalEntry {
     pub type_category: Option<String>,
     /// 原文件绝对路径（挂载根 + 相对路径），供 Office 工作台直接打开
     pub abs_path: String,
+}
+
+/// 导入前预检的命中项：某个待导入文件已在挂载目录中被索引。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedDuplicate {
+    /// 用户选择导入的原始路径
+    pub input_path: String,
+    pub note_id: i64,
+    pub title: String,
+    pub mount_id: i64,
+    pub mount_name: String,
+    /// 相对挂载根的 POSIX 路径
+    pub rel_path: String,
+    /// 原文件绝对路径
+    pub abs_path: String,
+    /// 原文件类型：pdf / docx / md ...
+    pub source_type: Option<String>,
+    /// text / pdf / word / slide / sheet
+    pub type_category: Option<String>,
+    /// 是否索引-only（二进制外部文档，不在文档列表展示）
+    pub index_only: bool,
+    /// 所在挂载是否只读
+    pub read_only: bool,
+}
+
+/// 挂载影子文档对应的原文件引用（批量「导入为原生文档」用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountedSourceRef {
+    pub note_id: i64,
+    /// 原文件类型：pdf / docx / doc / ...
+    pub source_type: Option<String>,
+    /// 原文件绝对路径（挂载根 + 相对路径）
+    pub abs_path: String,
+    pub mount_id: i64,
+    pub mount_name: String,
+    pub read_only: bool,
 }
 
 /// 打开外部文件的结果
@@ -3435,4 +3540,42 @@ pub struct LlmGraphProgress {
     pub entities: usize,
     pub relations: usize,
     pub error: Option<String>,
+}
+
+// ─── 问题反馈 ───────────────────────────────────
+
+/// 问题反馈提交参数（前端 → Rust）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackInput {
+    /// 反馈类型：bug | feature | other
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub contact: Option<String>,
+    /// 前端整理好的运行环境文本（版本 / 系统 / 架构）
+    #[serde(default)]
+    pub env_info: Option<String>,
+}
+
+/// 反馈功能配置（令牌只回传掩码，绝不回传明文）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackConfig {
+    pub configured: bool,
+    /// 形如 `abcd****wxyz`，未配置时为 None
+    pub token_masked: Option<String>,
+    pub owner: String,
+    pub repo: String,
+    /// 两次提交之间的最小间隔（秒）
+    pub min_interval_secs: i64,
+}
+
+/// 反馈提交结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackSubmitResult {
+    pub issue_number: i64,
+    pub html_url: String,
 }

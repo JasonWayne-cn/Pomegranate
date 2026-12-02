@@ -1,7 +1,7 @@
 // mammoth 约 600KB，只在真的导入 Word 时才动态加载（不进主包拖慢冷启动）
 type Mammoth = typeof import("mammoth");
 const loadMammoth = (): Promise<Mammoth> => import("mammoth").then((m) => m.default);
-import { noteApi, sourceFileApi, imageApi } from "@/lib/api";
+import { noteApi, sourceFileApi, imageApi, moduleConfigApi } from "@/lib/api";
 import { toKbAsset } from "@/lib/assetUrl";
 import type { Note } from "@/types";
 
@@ -66,10 +66,25 @@ async function relocateImages(html: string, noteId: number): Promise<string> {
   return out;
 }
 
+/** 配置键：导入文档时是否复制原文件（与设置页保持一致） */
+const IMPORT_COPY_SOURCE_KEY = "import_copy_source_file";
+
+/** 导入时是否把原文件复制到应用数据目录；默认关闭 */
+async function shouldCopySource(): Promise<boolean> {
+  try {
+    const map = await moduleConfigApi.getMany([IMPORT_COPY_SOURCE_KEY]);
+    const raw = map[IMPORT_COPY_SOURCE_KEY];
+    return raw === "1" || raw === "true";
+  } catch {
+    return false;
+  }
+}
+
 /** 导入一个 Word 文件（.docx 或 .doc） */
 export async function importWordFile(
   filePath: string,
   folderId: number | null = null,
+  copySource = false,
 ): Promise<{ note: Note; warnings: string[] }> {
   const lower = filePath.toLowerCase();
   const isDoc = lower.endsWith(".doc") && !lower.endsWith(".docx");
@@ -107,10 +122,12 @@ export async function importWordFile(
       content: placeholder,
       folder_id: folderId,
     });
-    try {
-      await sourceFileApi.attach(note.id, filePath, "doc");
-    } catch (e) {
-      warnings.push(`原文件保存失败: ${e}`);
+    if (copySource) {
+      try {
+        await sourceFileApi.attach(note.id, filePath, "doc");
+      } catch (e) {
+        warnings.push(`原文件保存失败: ${e}`);
+      }
     }
     const fresh = await noteApi.get(note.id);
     return { note: fresh, warnings };
@@ -147,15 +164,17 @@ export async function importWordFile(
     });
   }
 
-  // 5. 挂上原文件（保留原 .doc/.docx）
-  try {
-    await sourceFileApi.attach(
-      note.id,
-      filePath,
-      isDoc ? "doc" : "docx",
-    );
-  } catch (e) {
-    warnings.push(`原文件保存失败: ${e}`);
+  // 5. 按设置决定是否挂上原文件（默认不复制）
+  if (copySource) {
+    try {
+      await sourceFileApi.attach(
+        note.id,
+        filePath,
+        isDoc ? "doc" : "docx",
+      );
+    } catch (e) {
+      warnings.push(`原文件保存失败: ${e}`);
+    }
   }
 
   // 6. 重新拿一次 note（带 source_file_path/type）
@@ -175,10 +194,11 @@ export async function importWordFiles(
   onProgress?: (current: number, fileName: string) => void,
 ): Promise<WordImportResult[]> {
   const results: WordImportResult[] = [];
+  const copySource = await shouldCopySource();
   for (const [i, p] of paths.entries()) {
     onProgress?.(i + 1, p.split(/[\\/]/).pop() || p);
     try {
-      const { note, warnings } = await importWordFile(p, folderId);
+      const { note, warnings } = await importWordFile(p, folderId, copySource);
       results.push({
         sourcePath: p,
         noteId: note.id,

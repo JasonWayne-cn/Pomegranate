@@ -778,6 +778,11 @@ export interface NoteQuery {
   include_external_docs?: boolean;
   /** true 时 keyword 同时匹配标题与正文；默认只匹配标题 */
   search_content?: boolean;
+  /**
+   * 按文件类型筛选：md / office / pdf / txt / html。
+   * 省略 = 不过滤；空数组 = 明确不返回任何文档。
+   */
+  file_kinds?: string[];
 }
 
 // ─── 文件夹 ───────────────────────────────────
@@ -2508,6 +2513,34 @@ export interface SyncBackendInput {
   syncIntervalMin?: number | null;
 }
 
+/** 多端同步范围模式；三者互斥 */
+export type SyncScopeMode = "all" | "include" | "exclude";
+
+/** 同步范围设置页的文件夹节点 */
+export interface SyncScopeNode {
+  id: number;
+  /** 跨端稳定 ID；null = 不参与同步（外部挂载 / 未分配） */
+  stableUuid: string | null;
+  name: string;
+  parentId: number | null;
+  /** 子树内（含自身）活跃文档数 */
+  noteCount: number;
+  syncable: boolean;
+  mountId: number | null;
+  children: SyncScopeNode[];
+}
+
+/** 同步范围完整视图 */
+export interface SyncScopeView {
+  mode: SyncScopeMode;
+  /** 归一化后的白名单 / 黑名单顶层节点；全部同步时为空 */
+  roots: string[];
+  uncategorizedAllowed: boolean;
+  uncategorizedNoteCount: number;
+  totalNoteCount: number;
+  tree: SyncScopeNode[];
+}
+
 export interface ManifestEntry {
   stableId: string;
   title: string;
@@ -3273,6 +3306,25 @@ export type ExternalSyncState =
   | "missing"
   | "paused";
 
+/** 外部挂载子文件夹同步模式；三者互斥 */
+export type MountScopeMode = "all" | "include" | "exclude";
+
+/** 外部挂载子文件夹同步范围 */
+export interface MountSyncScope {
+  mode: MountScopeMode;
+  /** 相对挂载根的子目录路径（`工作/项目A`），只保留最顶层选中/排除项 */
+  paths: string[];
+  /** 根目录直属文件是否同步 */
+  rootFiles: boolean;
+}
+
+/** 懒加载浏览子文件夹的一层结果 */
+export interface MountSubdir {
+  name: string;
+  relPath: string;
+  hasChildren: boolean;
+}
+
 /** 一个外部目录挂载点 */
 export interface ExternalMount {
   id: number;
@@ -3285,6 +3337,8 @@ export interface ExternalMount {
   scanInterval: number;
   /** 按文件类别开关同步 */
   syncTypes: SyncTypeSettings;
+  /** 子文件夹同步范围 */
+  syncScope: MountSyncScope;
   createdAt: string;
   lastScanAt: string | null;
   noteCount: number;
@@ -3302,6 +3356,7 @@ export interface ExternalMountInput {
   dailyMode?: boolean;
   scanInterval?: number;
   syncTypes?: SyncTypeSettings;
+  syncScope?: MountSyncScope;
 }
 
 /** 更新挂载点入参（只传需要修改的字段） */
@@ -3312,6 +3367,7 @@ export interface ExternalMountUpdate {
   dailyMode?: boolean;
   scanInterval?: number;
   syncTypes?: SyncTypeSettings;
+  syncScope?: MountSyncScope;
 }
 
 /** 一次扫描结果 */
@@ -3361,6 +3417,35 @@ export interface ExternalEntry {
   typeCategory: "text" | "pdf" | "word" | "slide" | "sheet" | null;
   /** 原文件绝对路径（挂载根 + 相对路径），供 Office 工作台直接打开 */
   absPath: string;
+}
+
+/** 导入前预检命中项：待导入文件已在挂载目录中被索引 */
+export interface MountedDuplicate {
+  /** 用户选择导入的原始路径 */
+  inputPath: string;
+  noteId: number;
+  title: string;
+  mountId: number;
+  mountName: string;
+  /** 相对挂载根的 POSIX 路径 */
+  relPath: string;
+  /** 原文件绝对路径 */
+  absPath: string;
+  sourceType: string | null;
+  typeCategory: "text" | "pdf" | "word" | "slide" | "sheet" | null;
+  /** 索引-only（二进制外部文档，不在文档列表展示） */
+  indexOnly: boolean;
+  readOnly: boolean;
+}
+
+/** 挂载影子文档对应的原文件引用（批量「导入为原生文档」用） */
+export interface MountedSourceRef {
+  noteId: number;
+  sourceType: string | null;
+  absPath: string;
+  mountId: number;
+  mountName: string;
+  readOnly: boolean;
 }
 
 /** 打开外部文件的结果 */

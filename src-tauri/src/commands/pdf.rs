@@ -18,6 +18,14 @@ pub fn import_pdfs(
     keep_images: Option<bool>,
     max_images: Option<usize>,
 ) -> Result<Vec<PdfImportResult>, String> {
+    // 默认不复制原文件；用户可在「设置 → 应用设置 → 文档」中开启。
+    let copy_source = state
+        .db
+        .get_config("import_copy_source_file")
+        .map_err(|e| e.to_string())?
+        .map(|v| matches!(v.trim(), "1" | "true"))
+        .unwrap_or(false);
+
     Ok(PdfService::import_many(
         &state.data_dir,
         &state.db,
@@ -25,6 +33,7 @@ pub fn import_pdfs(
         folder_id,
         keep_images.unwrap_or(true),
         max_images.unwrap_or(200).clamp(1, 500),
+        copy_source,
     ))
 }
 

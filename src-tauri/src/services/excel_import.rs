@@ -49,6 +49,7 @@ impl ExcelImportService {
         db: &Database,
         source_path: &str,
         folder_id: Option<i64>,
+        copy_source: bool,
     ) -> Result<(Note, Vec<String>), AppError> {
         let source = Path::new(source_path);
         if !source.exists() {
@@ -95,10 +96,13 @@ impl ExcelImportService {
             folder_id,
         })?;
 
-        // 原文件落盘失败不让导入失败：文档已建好，只是少了「打开源文件」入口（同 PDF 导入）
-        match SourceFileService::attach(app_data_dir, note.id, source, &ext) {
-            Ok(rel) => db.set_note_source_file(note.id, Some(&rel), Some(&ext))?,
-            Err(e) => log::warn!("表格源文件拷贝失败（文档已建）: {}", e),
+        // 按设置决定是否复制原文件；原文件落盘失败不让导入失败
+        // （文档已建好，只是少了「打开源文件」入口，同 PDF 导入）。
+        if copy_source {
+            match SourceFileService::attach(app_data_dir, note.id, source, &ext) {
+                Ok(rel) => db.set_note_source_file(note.id, Some(&rel), Some(&ext))?,
+                Err(e) => log::warn!("表格源文件拷贝失败（文档已建）: {}", e),
+            }
         }
 
         let note = db
@@ -150,6 +154,7 @@ impl ExcelImportService {
         db: &Database,
         source_paths: &[String],
         folder_id: Option<i64>,
+        copy_source: bool,
         emitter: &E,
     ) -> Vec<ExcelImportResult> {
         let total = source_paths.len();
@@ -169,7 +174,7 @@ impl ExcelImportService {
                             .to_string(),
                     },
                 );
-                match Self::import_one(app_data_dir, db, p, folder_id) {
+                match Self::import_one(app_data_dir, db, p, folder_id, copy_source) {
                     Ok((note, truncated_sheets)) => ExcelImportResult {
                         source_path: p.clone(),
                         note_id: Some(note.id),
@@ -306,6 +311,7 @@ mod tests {
                 .collect(),
             total_rows: total,
             truncated_rows: 0,
+            merges: Vec::new(),
         }
     }
 
@@ -373,7 +379,7 @@ mod tests {
         std::fs::write(&csv, "姓名,备注\n张三,a|b\n李四,2024_01\n").unwrap();
 
         let (note, truncated) =
-            ExcelImportService::import_one(&dir, &db, csv.to_str().unwrap(), None).unwrap();
+            ExcelImportService::import_one(&dir, &db, csv.to_str().unwrap(), None, true).unwrap();
 
         assert!(truncated.is_empty());
         assert_eq!(note.title, "销售报表");
@@ -390,8 +396,10 @@ mod tests {
         let db = Database::init(dir.join("test.db").to_str().unwrap()).expect("init test db");
         let txt = dir.join("a.txt");
         std::fs::write(&txt, "x").unwrap();
-        assert!(ExcelImportService::import_one(&dir, &db, txt.to_str().unwrap(), None).is_err());
-        assert!(ExcelImportService::import_one(&dir, &db, "Z:/不存在.xlsx", None).is_err());
+        assert!(
+            ExcelImportService::import_one(&dir, &db, txt.to_str().unwrap(), None, true).is_err()
+        );
+        assert!(ExcelImportService::import_one(&dir, &db, "Z:/不存在.xlsx", None, true).is_err());
     }
 
     #[test]

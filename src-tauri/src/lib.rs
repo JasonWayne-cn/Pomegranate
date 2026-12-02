@@ -694,6 +694,30 @@ pub fn run() {
                 }
             }
 
+            // #9 本地 OCR 引擎路径解析（RapidOCR-json sidecar，桌面端，跨平台）。
+            // RapidOCR-json 三平台协议一致，仅二进制文件名不同：Windows 带 .exe，mac/Linux 无扩展名。
+            // 各平台只需把对应二进制放进 resources/ocr/ 即可（当前仓库仅含 Windows exe，
+            // mac/Linux 二进制见 resources/ocr/README.md）。解析不到 / 文件缺失 → OCR 优雅禁用。
+            #[cfg(desktop)]
+            {
+                #[cfg(target_os = "windows")]
+                const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json.exe";
+                #[cfg(not(target_os = "windows"))]
+                const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json";
+                let ocr_exe = app
+                    .path()
+                    .resolve(OCR_ENGINE, tauri::path::BaseDirectory::Resource)
+                    .ok()
+                    .filter(|p| p.exists());
+                match &ocr_exe {
+                    Some(p) => log::info!("[ocr] 本地 OCR 引擎就绪: {}", p.display()),
+                    None => log::info!(
+                        "[ocr] 本地 OCR 引擎未随包分发（当前平台无 RapidOCR-json 二进制，OCR 功能不可用）"
+                    ),
+                }
+                services::ocr::set_engine_path(ocr_exe);
+            }
+
             let sources_dir = services::source_file::SourceFileService::ensure_dir(&instance_dir)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             log::info!("源文件存储目录: {}", sources_dir.display());
@@ -1089,6 +1113,11 @@ pub fn run() {
             commands::config::set_config,
             commands::config::set_configs,
             commands::config::delete_config,
+            // 问题反馈（Gitee OpenAPI 代理）
+            commands::feedback::feedback_get_config,
+            commands::feedback::feedback_save_token,
+            commands::feedback::feedback_clear_token,
+            commands::feedback::feedback_submit,
             // Claude Code Agent Runner
             commands::claude_agent::claude_agent_check_cli,
             commands::claude_agent::start_claude_agent_session,
@@ -1172,11 +1201,15 @@ pub fn run() {
             commands::ppt_template::ppt_template_verify,
             commands::ppt_template::ppt_template_export,
             commands::ppt_template::ppt_template_reconcile,
+            commands::ppt_template::ppt_template_create_from_pptx,
+            commands::ppt_template::ppt_template_cancel_create,
             // PPTX 引擎 Spike（WebView 内 GenOffice 引擎）
             commands::pptx_spike::pptx_spike_read,
             commands::pptx_spike::pptx_spike_write,
             commands::pptx_spike::pptx_spike_display_name,
             commands::pptx_spike::office_file_size,
+            commands::pptx_spike::office_file_stat,
+            commands::pptx_spike::office_find_renamed,
             commands::pptx_spike::office_xlsx_preview,
             commands::pptx_spike::office_pdf_preview,
             commands::pptx_spike::office_pdf_page_count,
@@ -1331,6 +1364,8 @@ pub fn run() {
             commands::data_dir::clear_db_recovery_notice,
             // T-024 同步 V1（多端真同步 + 多 backend）
             commands::sync_v1::sync_v1_list_backends,
+            commands::sync_v1::sync_v1_get_scope,
+            commands::sync_v1::sync_v1_set_scope,
             commands::sync_v1::sync_v1_get_backend,
             commands::sync_v1::sync_v1_create_backend,
             commands::sync_v1::sync_v1_update_backend,
@@ -1445,6 +1480,9 @@ pub fn run() {
             commands::ai::undo_task_batch,
             commands::ai::ai_draft_note,
             commands::ai::set_ai_conversation_attached_notes,
+            commands::ai::set_ai_conversation_scope_folder,
+            commands::ai::set_ai_conversation_preset,
+            commands::ai::delete_ai_messages_from,
             commands::ai::archive_ai_conversation_to_note,
             commands::ai::get_or_create_companion_conversation,
             // 向量 RAG：embedding 配置
@@ -1475,8 +1513,11 @@ pub fn run() {
             commands::mount::mount_add,
             commands::mount::mount_update,
             commands::mount::mount_list,
+            commands::mount::mount_list_subdirs,
             commands::mount::mount_remove,
             commands::mount::mount_scan,
+            commands::mount::mount_find_duplicates,
+            commands::mount::mount_resolve_sources,
             commands::mount::mount_list_entries,
             commands::mount::mount_open_file,
             commands::mount::mount_save_file,

@@ -30,6 +30,7 @@ import { useAppStore } from "@/store";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncTabs } from "@/components/settings/SyncTabs";
 import { DataDirSection } from "@/components/settings/DataDirSection";
+import { DocumentSettingsSection } from "@/components/settings/DocumentSettingsSection";
 import { FeatureModulesSection } from "@/components/settings/FeatureModulesSection";
 import { ShortcutsSection } from "@/components/settings/ShortcutsSection";
 import { AppLockSection } from "@/components/applock/AppLockSection";
@@ -536,6 +537,8 @@ function DesktopSettingsPage() {
                 <div id="settings-data-dir">
                   <DataDirSection />
                 </div>
+
+                <DocumentSettingsSection />
 
                 <div id="settings-sync">
                   <SyncTabs />

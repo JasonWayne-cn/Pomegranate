@@ -46,6 +46,7 @@ import {
   ExternalLink,
   Copy,
   X,
+  FileDown,
 } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { ColumnsType } from "antd/es/table";
@@ -60,7 +61,9 @@ import {
   moduleConfigApi,
   llmGraphApi,
   mountApi,
+  pdfApi,
 } from "@/lib/api";
+import { importWordFiles } from "@/lib/wordImport";
 import { MODULE_CONFIG_CHANGED_EVENT } from "@/modules/types";
 import { MicButton } from "@/components/MicButton";
 import { useContextMenu } from "@/hooks/useContextMenu";
@@ -99,6 +102,7 @@ import type {
   PageResult,
   Folder,
   LlmGraphScopeStatus,
+  MountedSourceRef,
   Tag as NoteTag,
 } from "@/types";
 
@@ -116,6 +120,50 @@ function runAfterMenuClose(fn: () => void) {
 }
 
 type ViewMode = "list" | "card" | "timeline";
+
+/** 文档列表「显示」筛选项（对齐挂载索引的文件类别） */
+const NOTE_FILE_FILTERS = [
+  { value: "text", label: "原生/文本（.md, .txt）" },
+  { value: "pdf", label: "PDF 文件（.pdf）" },
+  { value: "word", label: "Word 文件（.docx, .doc, .docm）" },
+  { value: "sheet", label: "Excel 表格（.xlsx, .xls, .csv 等）" },
+  { value: "slide", label: "PowerPoint 文件（.pptx, .pptm）" },
+] as const;
+
+const NOTE_FILE_FILTER_VALUES = NOTE_FILE_FILTERS.map((f) => f.value);
+
+/** 源文件类型 → 列表「类型」列文案 */
+function fileTypeLabel(sourceType: string | null | undefined): string {
+  const ext = (sourceType ?? "").toLowerCase();
+  switch (ext) {
+    case "":
+    case "md":
+    case "markdown":
+      return "Markdown";
+    case "txt":
+    case "text":
+      return "TXT";
+    case "pdf":
+      return "PDF";
+    case "docx":
+    case "docm":
+    case "doc":
+      return "Word";
+    case "xlsx":
+    case "xls":
+    case "xlsm":
+    case "xlsb":
+    case "ods":
+    case "csv":
+    case "tsv":
+      return "Excel";
+    case "pptx":
+    case "pptm":
+      return "PowerPoint";
+    default:
+      return ext.toUpperCase();
+  }
+}
 
 /**
  * 自定义排序模式下用的 antd Table 行：把每个 <tr> 包成 @dnd-kit/sortable 节点。
@@ -290,9 +338,7 @@ function BatchMoveButton({
         </div>
       }
     >
-      <Button size="small" type="primary">
-        移动到…
-      </Button>
+      <Button size="small">移动到…</Button>
     </Popover>
   );
 }
@@ -601,8 +647,61 @@ function DesktopNoteListPage() {
   const setListPageSize = useAppStore((s) => s.setNotesPageSize);
   /** 列表排序模式（仅 list 视图生效）。"custom" 才启用拖拽排序 */
   const [sortBy, setSortBy] = useState<"default" | "custom" | "created" | "title">(
-    "default",
+    "title",
   );
+  /** 「显示」筛选：按文件类型过滤；默认全选，偏好持久化在 localStorage */
+  const [fileKinds, setFileKinds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("notes.fileKinds");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          // 旧偏好值（md/txt/office/html/other）迁移到新的类别
+          const migrated = new Set<string>();
+          for (const raw of parsed) {
+            if (typeof raw !== "string") continue;
+            switch (raw) {
+              case "md":
+              case "txt":
+              case "text":
+                migrated.add("text");
+                break;
+              case "pdf":
+                migrated.add("pdf");
+                break;
+              case "word":
+              case "sheet":
+              case "slide":
+                migrated.add(raw);
+                break;
+              case "office":
+                migrated.add("word");
+                migrated.add("sheet");
+                migrated.add("slide");
+                break;
+              default:
+                break;
+            }
+          }
+          return [...migrated].filter((v) =>
+            NOTE_FILE_FILTER_VALUES.some((k) => k === v),
+          );
+        }
+      }
+    } catch {
+      // 偏好损坏时回落默认
+    }
+    return [...NOTE_FILE_FILTER_VALUES];
+  });
+  /** 更新「显示」筛选并持久化偏好 */
+  const updateFileKinds = useCallback((next: string[]) => {
+    setFileKinds(next);
+    try {
+      localStorage.setItem("notes.fileKinds", JSON.stringify(next));
+    } catch {
+      // 持久化失败不影响本次筛选
+    }
+  }, []);
   /** 文档页搜索：是否同时检索正文（默认仅标题，偏好持久化） */
   const [searchContent, setSearchContent] = useState<boolean>(() => {
     try {
@@ -625,6 +724,98 @@ function DesktopNoteListPage() {
   const [exportingZip, setExportingZip] = useState(false);
   /** 批量移动 Popover 的开关 */
   const [batchMoveOpen, setBatchMoveOpen] = useState(false);
+  /** 选中项中挂载影子文档的原文件引用（用于「导入为原生文档」） */
+  const [mountedSources, setMountedSources] = useState<MountedSourceRef[]>([]);
+  /** 「导入为原生文档」进行中 */
+  const [importingNative, setImportingNative] = useState(false);
+
+  // 选中项变化时解析挂载原文件；普通本地文档不会返回
+  useEffect(() => {
+    let alive = true;
+    if (selectedIds.length === 0) {
+      setMountedSources([]);
+      return;
+    }
+    mountApi
+      .resolveSources(selectedIds)
+      .then((refs) => {
+        if (alive) setMountedSources(refs);
+      })
+      .catch(() => {
+        if (alive) setMountedSources([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedIds]);
+
+  /** 选中项里可导入为原生文档的挂载 PDF / Word */
+  const importableSources = useMemo(() => {
+    const isWord = (ext: string) =>
+      ext === "docx" || ext === "docm" || ext === "doc";
+    return mountedSources.filter((s) => {
+      const ext = (s.sourceType ?? "").toLowerCase();
+      return ext === "pdf" || isWord(ext);
+    });
+  }, [mountedSources]);
+
+  /** 把选中的挂载 PDF / Word 原文件导入为普通本地文档 */
+  async function handleImportMountedAsNative() {
+    const pdfPaths = importableSources
+      .filter((s) => (s.sourceType ?? "").toLowerCase() === "pdf")
+      .map((s) => s.absPath);
+    const wordPaths = importableSources
+      .filter((s) =>
+        ["docx", "docm", "doc"].includes((s.sourceType ?? "").toLowerCase()),
+      )
+      .map((s) => s.absPath);
+    if (pdfPaths.length === 0 && wordPaths.length === 0) {
+      message.info("选中的文档里没有可导入的挂载 PDF / Word 文件");
+      return;
+    }
+
+    const targetFolderId =
+      folderId && folderId !== "uncategorized" ? Number(folderId) : null;
+
+    setImportingNative(true);
+    let created = 0;
+    const failures: string[] = [];
+    try {
+      if (pdfPaths.length > 0) {
+        const results = await pdfApi.importPdfs(pdfPaths, targetFolderId);
+        for (const r of results) {
+          if (r.noteId != null) created += 1;
+          else
+            failures.push(
+              `${r.sourcePath.split(/[\\/]/).pop()}: ${r.error ?? "导入失败"}`,
+            );
+        }
+      }
+      if (wordPaths.length > 0) {
+        const results = await importWordFiles(wordPaths, targetFolderId);
+        for (const r of results) {
+          if (r.noteId != null) created += 1;
+          else
+            failures.push(
+              `${r.sourcePath.split(/[\\/]/).pop()}: ${r.error ?? "导入失败"}`,
+            );
+        }
+      }
+      if (created > 0) message.success(`已导入 ${created} 篇原生文档`);
+      if (failures.length > 0) {
+        message.warning(
+          `${failures.length} 个文件导入失败：${failures.slice(0, 3).join("；")}${failures.length > 3 ? " …" : ""}`,
+        );
+      }
+      setSelectedIds([]);
+      useAppStore.getState().bumpNotesRefresh();
+      await loadNotes(1);
+    } catch (e) {
+      message.error(`导入为原生文档失败: ${e}`);
+    } finally {
+      setImportingNative(false);
+    }
+  }
 
   const folderId = searchParams.get("folder");
 
@@ -741,6 +932,12 @@ function DesktopNoteListPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sortBy]);
 
+  // 「显示」筛选切换时从第一页重新拉取
+  useEffect(() => {
+    loadNotes(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileKinds]);
+
   // 搜索模式（正文检索 / 含子文件夹）变化时，若已有搜索词则立即重搜
   useEffect(() => {
     if (keyword.trim()) loadNotes(1, keyword);
@@ -837,6 +1034,11 @@ function DesktopNoteListPage() {
           include_external_docs: true,
           // 默认仅标题检索；勾选「正文检索」时标题 + 正文（复用中文加权匹配）
           search_content: searchContent,
+          // 「显示」筛选：全选时不传（不过滤）；全不选时传空数组（后端返回空集）
+          file_kinds:
+            fileKinds.length === NOTE_FILE_FILTER_VALUES.length
+              ? undefined
+              : fileKinds,
         });
         setData(result);
       } catch (e) {
@@ -845,7 +1047,16 @@ function DesktopNoteListPage() {
         setLoading(false);
       }
     },
-    [viewMode, keyword, folderId, listPageSize, sortBy, searchContent, searchRecursive],
+    [
+      viewMode,
+      keyword,
+      folderId,
+      listPageSize,
+      sortBy,
+      searchContent,
+      searchRecursive,
+      fileKinds,
+    ],
   );
 
   /** 导出全部笔记为单个 ZIP（保留文件夹层级，含图片 / 附件资源） */
@@ -1343,6 +1554,21 @@ function DesktopNoteListPage() {
         ),
       },
       {
+        title: "类型",
+        key: "file_type",
+        width: 104,
+        render: (_: unknown, record: Note) => (
+          <span className="flex items-center gap-1.5">
+            <FileTypeIcon type={record.source_file_type || "md"} size={14} />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              {record.note_type === "whiteboard"
+                ? "白板"
+                : fileTypeLabel(record.source_file_type)}
+            </Text>
+          </span>
+        ),
+      },
+      {
         title: "标题",
         dataIndex: "title",
         key: "title",
@@ -1358,9 +1584,6 @@ function DesktopNoteListPage() {
             numericFolderId !== null && record.folder_id !== numericFolderId;
           return (
             <span className="flex items-center">
-              <span className="mr-1.5 inline-flex shrink-0">
-                <FileTypeIcon type={record.source_file_type || "md"} size={14} />
-              </span>
               {isFromDescendant && (
                 <Tooltip
                   title={`来自子文件夹：${record.folder_id ? folderMap.get(record.folder_id) ?? "?" : "未分类"}`}
@@ -1673,6 +1896,17 @@ function DesktopNoteListPage() {
               }
             }}
           />
+          {importableSources.length > 0 && (
+            <Button
+              size="small"
+              type="primary"
+              icon={<FileDown size={14} />}
+              loading={importingNative}
+              onClick={() => void handleImportMountedAsNative()}
+            >
+              导入为原生文档
+            </Button>
+          )}
           <BatchTagButton
             noteIds={selectedIds}
             onDone={async (tagIds) => {
@@ -1782,6 +2016,42 @@ function DesktopNoteListPage() {
           >
             <div className="flex min-w-0 items-center gap-2">
               <span style={{ fontSize: 12, color: token.colorTextSecondary }}>
+                显示
+              </span>
+              <Popover
+                trigger="click"
+                placement="bottomLeft"
+                content={
+                  <Checkbox.Group
+                    value={fileKinds}
+                    onChange={(values) => updateFileKinds(values as string[])}
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                    options={NOTE_FILE_FILTERS.map((f) => ({
+                      label: f.label,
+                      value: f.value,
+                    }))}
+                  />
+                }
+              >
+                <Button size="small">
+                  {fileKinds.length === NOTE_FILE_FILTER_VALUES.length
+                    ? "全部"
+                    : fileKinds.length === 0
+                      ? "无"
+                      : `已选 ${fileKinds.length}`}
+                </Button>
+              </Popover>
+              <span
+                style={{
+                  fontSize: 12,
+                  color: token.colorTextSecondary,
+                  marginLeft: 4,
+                }}
+              >
                 排序
               </span>
               <Segmented
@@ -1791,9 +2061,9 @@ function DesktopNoteListPage() {
                   setSortBy(v as "default" | "custom" | "created" | "title")
                 }
                 options={[
+                  { value: "title", label: "标题" },
                   { value: "default", label: "修改时间" },
                   { value: "created", label: "创建时间" },
-                  { value: "title", label: "标题" },
                   { value: "custom", label: "自定义" },
                 ]}
               />

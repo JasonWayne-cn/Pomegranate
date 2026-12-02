@@ -875,6 +875,7 @@ mod tests {
             None,
             true,
             10,
+            true,
         ) {
             Ok(outcome) => {
                 assert_eq!(outcome.image_count, 1);
@@ -960,7 +961,7 @@ mod tests {
             }
 
             let started = Instant::now();
-            match PdfService::import_one(&root, &db, path_str, None, true, 200) {
+            match PdfService::import_one(&root, &db, path_str, None, true, 200, true) {
                 Ok(outcome) => {
                     let html = &outcome.note.content;
                     let image_dir =

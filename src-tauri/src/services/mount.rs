@@ -17,7 +17,8 @@ use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
     ExternalEntry, ExternalMount, ExternalMountInput, ExternalMountUpdate, MountNoteStatus,
-    MountOpenResult, MountSaveResult, MountScanProgress, MountScanResult, SyncTypeSettings,
+    MountOpenResult, MountSaveResult, MountScanProgress, MountScanResult, MountScopeMode,
+    MountSubdir, MountSyncScope, MountedDuplicate, MountedSourceRef, SyncTypeSettings,
 };
 
 use super::doc_extract::DocExtractService;
@@ -302,6 +303,131 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(&format!("{}/", b)) || b.starts_with(&format!("{}/", a))
 }
 
+// ─── 子文件夹同步范围 ───────────────────────────
+
+/// 归一化相对目录：统一 `/`、去掉空段与 `.`，拒绝 `..`。
+fn normalize_scope_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut parts = Vec::new();
+    for part in replaced.split('/') {
+        let part = part.trim();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn path_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// `path` 是否等于 `prefix` 或位于其子树内。
+fn path_is_same_or_child(path: &str, prefix: &str) -> bool {
+    let path = path_key(path.trim_matches('/'));
+    let prefix = path_key(prefix.trim_matches('/'));
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn normalize_scope(mut scope: MountSyncScope) -> Result<MountSyncScope, AppError> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in &scope.paths {
+        let Some(path) = normalize_scope_path(raw) else {
+            continue;
+        };
+        if !cleaned
+            .iter()
+            .any(|existing| path_is_same_or_child(&path, existing))
+        {
+            cleaned.push(path);
+        }
+    }
+    cleaned.sort();
+    scope.paths = cleaned;
+
+    if scope.mode == MountScopeMode::Include && scope.paths.is_empty() && !scope.root_files {
+        return Err(AppError::InvalidInput(
+            "白名单模式至少选择一个子文件夹，或开启「根目录直属文件」。如果不想同步任何内容，请移除该挂载。"
+                .into(),
+        ));
+    }
+    Ok(scope)
+}
+
+/// 目录是否允许继续向下遍历。
+fn scope_dir_allowed(scope: &MountSyncScope, rel_dir: &str) -> bool {
+    let rel = rel_dir.trim_matches('/');
+    match scope.mode {
+        MountScopeMode::All => true,
+        MountScopeMode::Include => {
+            // 根目录本身必须进入，否则无法发现被选中的子目录。
+            if rel.is_empty() {
+                return true;
+            }
+            scope
+                .paths
+                .iter()
+                .any(|path| path_is_same_or_child(rel, path) || path_is_same_or_child(path, rel))
+        }
+        MountScopeMode::Exclude => !scope
+            .paths
+            .iter()
+            .any(|path| path_is_same_or_child(rel, path)),
+    }
+}
+
+/// 文件是否允许索引（按所在目录 + 根目录文件开关判定）。
+fn scope_file_allowed(scope: &MountSyncScope, rel_file: &str) -> bool {
+    let parent = parent_rel(rel_file.trim_matches('/'));
+    if parent.is_empty() {
+        return scope.root_files;
+    }
+    match scope.mode {
+        MountScopeMode::All => true,
+        MountScopeMode::Include => scope
+            .paths
+            .iter()
+            .any(|path| path_is_same_or_child(&parent, path)),
+        MountScopeMode::Exclude => !scope
+            .paths
+            .iter()
+            .any(|path| path_is_same_or_child(&parent, path)),
+    }
+}
+
+/// 删除当前范围之外的影子文档（只删数据库行，不动磁盘文件）。
+fn delete_out_of_scope_notes(
+    db: &Database,
+    mount_id: i64,
+    scope: &MountSyncScope,
+) -> Result<usize, AppError> {
+    let rows = db.list_external_path_index(mount_id)?;
+    let ids: Vec<i64> = rows
+        .into_iter()
+        .filter(|row| !scope_file_allowed(scope, &row.rel_path))
+        .map(|row| row.id)
+        .collect();
+    db.delete_notes_by_ids(&ids)
+}
+
 pub struct MountService;
 
 impl MountService {
@@ -347,6 +473,7 @@ impl MountService {
         normalized.name = name.to_string();
         normalized.root_path = root.to_string_lossy().to_string();
         normalized.scan_interval = normalized.scan_interval.clamp(2, 3600);
+        normalized.sync_scope = normalize_scope(input.sync_scope.clone())?;
         db.create_external_mount(&normalized)
     }
 
@@ -367,12 +494,27 @@ impl MountService {
         if let Some(sec) = input.scan_interval {
             normalized.scan_interval = Some(sec.clamp(2, 3600));
         }
+        if let Some(scope) = input.sync_scope.as_ref() {
+            normalized.sync_scope = Some(normalize_scope(scope.clone())?);
+        }
 
         let old = db
             .get_external_mount_by_id(id)?
             .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", id)))?;
 
         db.update_external_mount_settings(id, &normalized)?;
+
+        // 范围变化：移出范围的影子文档立即从程序里删除（磁盘原文件不动）。
+        if let Some(scope) = normalized.sync_scope.as_ref() {
+            match delete_out_of_scope_notes(db, id, scope) {
+                Ok(n) if n > 0 => log::info!(
+                    "[mount] 同步范围更新：删除 {} 篇移出范围的影子文档",
+                    n
+                ),
+                Ok(_) => {}
+                Err(e) => log::warn!("[mount] 清理范围外影子文档失败: {}", e),
+            }
+        }
 
         // 类型开关变化：关闭时把已索引文档标记 paused；重新开启时清空状态等待重抽
         if let Some(new_types) = normalized.sync_types.as_ref() {
@@ -403,6 +545,139 @@ impl MountService {
         db.list_external_entries(mount_id)
     }
 
+    /// 懒加载浏览挂载目录的直接子文件夹（不下钻）。
+    ///
+    /// 只返回普通目录；跳过点目录与 `node_modules`，不跟随符号链接。
+    pub fn list_subdirs(
+        db: &Database,
+        mount_id: i64,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<MountSubdir>, AppError> {
+        let mount = db
+            .get_external_mount_by_id(mount_id)?
+            .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", mount_id)))?;
+        let root = std::fs::canonicalize(&mount.root_path)?;
+
+        let rel = rel_path.map(str::trim).unwrap_or("");
+        let rel_norm = if rel.is_empty() {
+            String::new()
+        } else {
+            normalize_scope_path(rel)
+                .ok_or_else(|| AppError::InvalidInput("子文件夹路径非法".into()))?
+        };
+
+        let dir = if rel_norm.is_empty() {
+            root.clone()
+        } else {
+            let native = rel_norm.replace('/', &std::path::MAIN_SEPARATOR.to_string());
+            let candidate = root.join(native);
+            let canonical = std::fs::canonicalize(&candidate)?;
+            if !canonical.starts_with(&root) {
+                return Err(AppError::InvalidInput(
+                    "不允许访问挂载目录之外的路径".into(),
+                ));
+            }
+            canonical
+        };
+        if !dir.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "不是文件夹: {}",
+                dir.display()
+            )));
+        }
+
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if !file_type.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let child_rel = if rel_norm.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_norm}/{name}")
+            };
+            let has_children = std::fs::read_dir(entry.path())
+                .map(|children| {
+                    children.filter_map(|child| child.ok()).any(|child| {
+                        child
+                            .file_type()
+                            .map(|kind| kind.is_dir())
+                            .unwrap_or(false)
+                            && !child
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with('.')
+                            && child.file_name().to_string_lossy() != "node_modules"
+                    })
+                })
+                .unwrap_or(false);
+            out.push(MountSubdir {
+                name,
+                rel_path: child_rel,
+                has_children,
+            });
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        Ok(out)
+    }
+
+    /// 批量解析挂载影子文档的原文件路径（「导入为原生文档」用）。
+    pub fn resolve_sources(
+        db: &Database,
+        note_ids: &[i64],
+    ) -> Result<Vec<MountedSourceRef>, AppError> {
+        db.resolve_mounted_sources(note_ids)
+    }
+
+    /// 导入前预检：找出待导入文件里已经在挂载目录中建过影子文档的项。
+    ///
+    /// 两条导入链路（用户导入 / 挂载扫描）互不共享唯一键，这里用
+    /// 「挂载根 + 相对路径」还原原文件绝对路径，与用户选中的文件做规范化比对。
+    /// 命中不代表错误——调用方应提示用户选择「打开原文件」或「仍然导入」。
+    pub fn find_duplicates_for_paths(
+        db: &Database,
+        paths: &[String],
+    ) -> Result<Vec<MountedDuplicate>, AppError> {
+        let mounts = db.list_external_mounts()?;
+        if mounts.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        for input in paths {
+            let input_path = PathBuf::from(input);
+            let input_canon = std::fs::canonicalize(&input_path).unwrap_or(input_path);
+
+            for mount in &mounts {
+                let root = PathBuf::from(&mount.root_path);
+                let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
+                let Ok(rel_path) = input_canon.strip_prefix(&root_canon) else {
+                    continue;
+                };
+                let rel = rel_path
+                    .components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel.is_empty() {
+                    continue;
+                }
+                if let Some(hit) = db.find_mounted_entry_by_rel_path(mount.id, &rel, input)? {
+                    out.push(hit);
+                    // 嵌套挂载时同一文件可能同时命中父/子目录，取第一个即可
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// 扫描一个挂载点，增量更新影子文档
     pub fn scan_mount<R: Runtime, E: Emitter<R>>(
         db: &Database,
@@ -430,12 +705,22 @@ impl MountService {
         let files: Vec<PathBuf> = WalkDir::new(&root)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| !should_skip_dir(e))
+            .filter_entry(|e| {
+                !should_skip_dir(e)
+                    && scope_dir_allowed(
+                        &mount.sync_scope,
+                        &rel_path_of(e.path(), &root),
+                    )
+            })
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_type().is_file()
                     && !should_skip_file(e.path())
                     && classify_ext(&ext_lower(e.path())).is_some()
+                    && scope_file_allowed(
+                        &mount.sync_scope,
+                        &rel_path_of(e.path(), &root),
+                    )
             })
             .map(|e| e.path().to_path_buf())
             .collect();
@@ -466,6 +751,19 @@ impl MountService {
             .unwrap_or_default()
             .into_iter()
             .partition(|row| !should_skip_rel(&row.rel_path));
+
+        // 范围外文档：本轮不扫描，且要从程序里删除（磁盘原文件不动）。
+        // 先算出来，避免它们进入"移动匹配"被误当成被移动的文档。
+        let out_of_scope_ids: Vec<i64> = path_index
+            .iter()
+            .filter(|row| !scope_file_allowed(&mount.sync_scope, &row.rel_path))
+            .map(|row| row.id)
+            .collect();
+        let path_index: Vec<_> = path_index
+            .into_iter()
+            .filter(|row| scope_file_allowed(&mount.sync_scope, &row.rel_path))
+            .collect();
+
         for row in stale_temp_rows {
             match db.delete_note(row.id) {
                 Ok(_) => log::info!("[mount] 清理临时文件索引: {}", row.rel_path),
@@ -756,6 +1054,19 @@ impl MountService {
                         seen_ids.push(row.id);
                     }
                 }
+            }
+        }
+
+        if !out_of_scope_ids.is_empty() {
+            match db.delete_notes_by_ids(&out_of_scope_ids) {
+                Ok(n) => log::info!(
+                    "[mount] {}: 删除 {} 篇移出同步范围的影子文档",
+                    mount.name,
+                    n
+                ),
+                Err(e) => result
+                    .errors
+                    .push(format!("清理范围外影子文档失败: {}", e)),
             }
         }
 
@@ -1274,6 +1585,54 @@ mod tests {
             assert!(kind.is_binary(), "{ext} 应标记为二进制文档");
         }
         assert!(!MountFileKind::Text.is_binary());
+    }
+
+    fn scope(mode: MountScopeMode, paths: &[&str], root_files: bool) -> MountSyncScope {
+        MountSyncScope {
+            mode,
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            root_files,
+        }
+    }
+
+    #[test]
+    fn normalize_scope_drops_descendants_and_invalid_paths() {
+        let normalized = normalize_scope(scope(
+            MountScopeMode::Exclude,
+            &["工作", "工作/私密", "../escape", "工作"],
+            true,
+        ))
+        .unwrap();
+        assert_eq!(normalized.paths, vec!["工作".to_string()]);
+    }
+
+    #[test]
+    fn include_scope_dir_and_file_matching() {
+        let scope = scope(MountScopeMode::Include, &["工作/项目A"], false);
+        assert!(scope_dir_allowed(&scope, ""));
+        assert!(scope_dir_allowed(&scope, "工作")); // 祖先结构必须可达
+        assert!(scope_dir_allowed(&scope, "工作/项目A"));
+        assert!(!scope_dir_allowed(&scope, "工作/私密"));
+
+        assert!(scope_file_allowed(&scope, "工作/项目A/a.md"));
+        assert!(!scope_file_allowed(&scope, "root.md")); // 根目录文件关闭
+        assert!(!scope_file_allowed(&scope, "工作/私密/a.md"));
+    }
+
+    #[test]
+    fn exclude_scope_dir_and_file_matching() {
+        let scope = scope(MountScopeMode::Exclude, &["工作/私密"], true);
+        assert!(scope_dir_allowed(&scope, "工作"));
+        assert!(!scope_dir_allowed(&scope, "工作/私密"));
+        assert!(scope_file_allowed(&scope, "工作/公开/a.md"));
+        assert!(!scope_file_allowed(&scope, "工作/私密/a.md"));
+        assert!(scope_file_allowed(&scope, "root.md"));
+    }
+
+    #[test]
+    fn include_scope_requires_something_to_sync() {
+        assert!(normalize_scope(scope(MountScopeMode::Include, &[], false)).is_err());
+        assert!(normalize_scope(scope(MountScopeMode::Include, &[], true)).is_ok());
     }
 }
 

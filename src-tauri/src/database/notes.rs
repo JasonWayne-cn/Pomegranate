@@ -5,6 +5,41 @@ use crate::models::{DailyEntry, HiddenFolderCount, Note, NoteInput};
 
 use super::Database;
 
+/// 文件类型筛选 → SQL 条件片段。
+///
+/// - `None`：不过滤（默认）
+/// - `Some(空)`：用户取消了全部勾选 → 明确返回空集
+/// - 普通本地文档 `source_file_type` 为 NULL，归入 Markdown 类别
+fn file_kind_condition(file_kinds: Option<&[String]>) -> Option<String> {
+    const OFFICE_SQL: &str = "source_file_type IN ('docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm')";
+    let kinds = file_kinds?;
+    if kinds.is_empty() {
+        return Some("1 = 0".to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for kind in kinds {
+        match kind.as_str() {
+            // 原生/文本：本地新建文档（source_file_type 为 NULL）也归入此类
+            "text" => parts.push(
+                "(source_file_type IS NULL OR source_file_type IN ('md','markdown','txt','text'))",
+            ),
+            "pdf" => parts.push("source_file_type = 'pdf'"),
+            "word" => parts.push("source_file_type IN ('docx','docm','doc')"),
+            "sheet" => parts.push(
+                "source_file_type IN ('xlsx','xls','xlsm','xlsb','ods','csv','tsv')",
+            ),
+            "slide" => parts.push("source_file_type IN ('pptx','pptm')"),
+            // 旧前端值兼容
+            "office" => parts.push(OFFICE_SQL),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        return Some("1 = 0".to_string());
+    }
+    Some(format!("({})", parts.join(" OR ")))
+}
+
 impl Database {
     // ─── 文档 DAO ─────────────────────────────────
 
@@ -611,6 +646,7 @@ impl Database {
         sort_by: Option<&str>,
         include_external_docs: bool,
         search_content: bool,
+        file_kinds: Option<&[String]>,
     ) -> Result<(Vec<Note>, usize), AppError> {
         // 先在锁外算好 folder_id 列表（涉及另一次 query，避免锁内嵌套）
         // include_descendants=true 时把 root 子树所有 ID 一起塞进 IN 子句
@@ -646,6 +682,9 @@ impl Database {
         ];
         if !include_external_docs {
             conditions.push("ext_index_only = 0".to_string());
+        }
+        if let Some(cond) = file_kind_condition(file_kinds) {
+            conditions.push(cond);
         }
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 

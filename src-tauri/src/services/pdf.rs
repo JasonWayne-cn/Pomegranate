@@ -159,6 +159,7 @@ impl PdfService {
         folder_id: Option<i64>,
         keep_images: bool,
         max_images: usize,
+        copy_source: bool,
     ) -> Result<PdfImportOutcome, AppError> {
         let source = Path::new(source_path);
         if !source.exists() {
@@ -170,11 +171,19 @@ impl PdfService {
 
         #[cfg(desktop)]
         {
-            Self::import_one_desktop(app_data_dir, db, source, folder_id, keep_images, max_images)
+            Self::import_one_desktop(
+                app_data_dir,
+                db,
+                source,
+                folder_id,
+                keep_images,
+                max_images,
+                copy_source,
+            )
         }
         #[cfg(not(desktop))]
         {
-            let _ = (keep_images, max_images);
+            let _ = (keep_images, max_images, copy_source);
             Self::import_one_mobile(app_data_dir, db, source, folder_id)
         }
     }
@@ -187,6 +196,7 @@ impl PdfService {
         folder_id: Option<i64>,
         keep_images: bool,
         max_images: usize,
+        copy_source: bool,
     ) -> Result<PdfImportOutcome, AppError> {
         // 1. 保留图片时先只抽文本，确认不是扫描件后再解码图片；
         //    不保留图片时走原有纯文本链，避免改变既有 PDF 文本兼容行为。
@@ -295,8 +305,12 @@ impl PdfService {
             log::info!("PDF 结构化文本不可用，跳过图片保留");
         }
 
-        // 3. 拷贝原 PDF 并关联到文档
-        Self::attach_pdf(app_data_dir, db, source, note.id)?;
+        // 3. 按设置决定是否拷贝原 PDF 并关联到文档。
+        //    默认不复制：只在文档里保留抽取出的正文，避免同一份文件在
+        //    sources/pdfs 与挂载目录各占一份。
+        if copy_source {
+            Self::attach_pdf(app_data_dir, db, source, note.id)?;
+        }
 
         let note = db
             .get_note(note.id)?
@@ -427,11 +441,20 @@ impl PdfService {
         folder_id: Option<i64>,
         keep_images: bool,
         max_images: usize,
+        copy_source: bool,
     ) -> Vec<PdfImportResult> {
         source_paths
             .iter()
             .map(|p| {
-                match Self::import_one(app_data_dir, db, p, folder_id, keep_images, max_images) {
+                match Self::import_one(
+                    app_data_dir,
+                    db,
+                    p,
+                    folder_id,
+                    keep_images,
+                    max_images,
+                    copy_source,
+                ) {
                     Ok(outcome) => PdfImportResult {
                         source_path: p.clone(),
                         note_id: Some(outcome.note.id),

@@ -219,6 +219,7 @@ impl NoteService {
             query.sort_by.as_deref(),
             query.include_external_docs.unwrap_or(false),
             query.search_content.unwrap_or(false),
+            query.file_kinds.as_deref(),
         )?;
 
         Ok(PageResult {

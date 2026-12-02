@@ -6,7 +6,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::models::{
     ExternalEntry, ExternalMount, ExternalMountInput, ExternalMountUpdate, MountNoteStatus,
-    MountOpenResult, MountSaveResult, MountScanResult,
+    MountOpenResult, MountSaveResult, MountScanResult, MountSubdir, MountedDuplicate,
+    MountedSourceRef,
 };
 use crate::services::mount::MountService;
 use crate::state::AppState;
@@ -37,6 +38,17 @@ pub fn mount_update(
 #[tauri::command(async)]
 pub fn mount_list(state: State<'_, AppState>) -> Result<Vec<ExternalMount>, String> {
     state.db.list_external_mounts().map_err(|e| e.to_string())
+}
+
+/// 懒加载浏览挂载目录的直接子文件夹（设置页选同步范围用）
+#[tauri::command(async)]
+pub fn mount_list_subdirs(
+    state: State<'_, AppState>,
+    mount_id: i64,
+    rel_path: Option<String>,
+) -> Result<Vec<MountSubdir>, String> {
+    MountService::list_subdirs(&state.db, mount_id, rel_path.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// 删除挂载点。`detach=true` 保留影子文档并转为本地文档
@@ -74,6 +86,30 @@ pub fn mount_scan(
     let _ = app.emit("external:changed", mount_id);
     let _ = app.emit("db:external-changed", ());
     Ok(result)
+}
+
+/// 导入前重复预检：返回待导入文件中已在挂载目录建过影子文档的项。
+///
+/// 两条导入链路互不共享唯一键，这里按「挂载根 + 相对路径」还原绝对路径比对。
+/// 只在导入入口调用，不修改任何数据。
+#[tauri::command(async)]
+pub fn mount_find_duplicates(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<MountedDuplicate>, String> {
+    MountService::find_duplicates_for_paths(&state.db, &paths).map_err(|e| e.to_string())
+}
+
+/// 批量解析挂载影子文档的原文件路径。
+///
+/// 供列表批量操作「导入为原生文档」使用：返回命中的挂载行及其绝对路径，
+/// 前端按 PDF / Word 分流调用现有导入链路。
+#[tauri::command(async)]
+pub fn mount_resolve_sources(
+    state: State<'_, AppState>,
+    note_ids: Vec<i64>,
+) -> Result<Vec<MountedSourceRef>, String> {
+    MountService::resolve_sources(&state.db, &note_ids).map_err(|e| e.to_string())
 }
 
 /// 列出挂载内的文件条目（前端构建树）

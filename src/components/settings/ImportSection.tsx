@@ -16,8 +16,10 @@ import {
 import { FolderInput } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
+import { useNavigate } from "react-router-dom";
 import { folderApi, importApi, pdfApi, sourceFileApi } from "@/lib/api";
 import { importWordFiles } from "@/lib/wordImport";
+import { confirmMountedDuplicates } from "@/lib/mountedImportGuard";
 import { useAppStore } from "@/store";
 import type {
   Folder,
@@ -52,6 +54,7 @@ function flattenFolders(
  * 供设置页与文档模块抽屉共用。
  */
 export function ImportSection({ compact }: Props) {
+  const navigate = useNavigate();
   const [importing, setImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
@@ -93,6 +96,7 @@ export function ImportSection({ compact }: Props) {
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     if (paths.length === 0) return;
+    if (!(await confirmMountedDuplicates(paths, navigate))) return;
 
     const hide = message.loading(`正在导入 ${paths.length} 个 PDF...`, 0);
     try {
@@ -163,6 +167,7 @@ export function ImportSection({ compact }: Props) {
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     if (paths.length === 0) return;
+    if (!(await confirmMountedDuplicates(paths, navigate))) return;
 
     const hide = message.loading(`正在导入 ${paths.length} 个 Word...`, 0);
     try {

@@ -5,16 +5,23 @@
 
 use std::path::Path;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 
 use crate::error::AppError;
 use crate::models::{
     ExternalEntry, ExternalMount, ExternalMountInput, ExternalMountUpdate, MountScanResult,
-    SyncTypeSettings,
+    MountSyncScope, SyncTypeSettings,
 };
+
+
 
 fn parse_sync_types(raw: Option<String>) -> SyncTypeSettings {
     raw.and_then(|s| serde_json::from_str::<SyncTypeSettings>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn parse_sync_scope(raw: Option<String>) -> MountSyncScope {
+    raw.and_then(|s| serde_json::from_str::<MountSyncScope>(&s).ok())
         .unwrap_or_default()
 }
 
@@ -121,11 +128,13 @@ impl Database {
 
             let sync_types_json = serde_json::to_string(&input.sync_types)
                 .map_err(|e| AppError::Custom(format!("序列化同步类型失败: {}", e)))?;
+            let sync_scope_json = serde_json::to_string(&input.sync_scope)
+                .map_err(|e| AppError::Custom(format!("序列化同步范围失败: {}", e)))?;
             let tx = conn.unchecked_transaction()?;
             tx.execute(
                 "INSERT INTO external_mounts
-                    (name, root_path, read_only, index_enabled, daily_mode, scan_interval, sync_types)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    (name, root_path, read_only, index_enabled, daily_mode, scan_interval, sync_types, sync_scope)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     input.name,
                     input.root_path,
@@ -133,7 +142,8 @@ impl Database {
                     input.index_enabled as i32,
                     input.daily_mode as i32,
                     input.scan_interval.max(2),
-                    sync_types_json
+                    sync_types_json,
+                    sync_scope_json
                 ],
             )?;
             let mount_id = tx.last_insert_rowid();
@@ -172,7 +182,7 @@ impl Database {
                        WHERE n.mount_id = m.id AND n.is_deleted = 0 AND n.ext_missing = 0) AS note_count,
                     (SELECT COUNT(*) FROM notes n
                        WHERE n.mount_id = m.id AND n.is_deleted = 0 AND n.ext_missing = 1) AS missing_count,
-                    m.sync_types
+                    m.sync_types, m.sync_scope
              FROM external_mounts m
              ORDER BY m.created_at, m.id",
         )?;
@@ -189,6 +199,7 @@ impl Database {
                 daily_mode: row.get::<_, i32>(6)? != 0,
                 scan_interval: row.get(7)?,
                 sync_types: parse_sync_types(row.get(12)?),
+                sync_scope: parse_sync_scope(row.get(13)?),
                 created_at: row.get(8)?,
                 last_scan_at: row.get(9)?,
                 note_count: row.get::<_, i64>(10)? as usize,
@@ -246,6 +257,13 @@ impl Database {
             ),
             None => None,
         };
+        let sync_scope_json = match &input.sync_scope {
+            Some(s) => Some(
+                serde_json::to_string(s)
+                    .map_err(|e| AppError::Custom(format!("序列化同步范围失败: {}", e)))?,
+            ),
+            None => None,
+        };
 
         let affected = tx.execute(
             "UPDATE external_mounts
@@ -254,8 +272,9 @@ impl Database {
                  index_enabled = COALESCE(?3, index_enabled),
                  daily_mode = COALESCE(?4, daily_mode),
                  scan_interval = COALESCE(?5, scan_interval),
-                 sync_types = COALESCE(?6, sync_types)
-             WHERE id = ?7",
+                 sync_types = COALESCE(?6, sync_types),
+                 sync_scope = COALESCE(?7, sync_scope)
+             WHERE id = ?8",
             params![
                 input.name,
                 input.read_only.map(|b| b as i32),
@@ -263,6 +282,7 @@ impl Database {
                 input.daily_mode.map(|b| b as i32),
                 input.scan_interval,
                 sync_types_json,
+                sync_scope_json,
                 id
             ],
         )?;
@@ -323,6 +343,31 @@ impl Database {
             values.iter().map(|v| v.as_ref()).collect();
         let affected = conn.execute(&sql, refs.as_slice())?;
         Ok(affected)
+    }
+
+    /// 永久删除一批影子文档（只删数据库行，不动磁盘原文件）。
+    ///
+    /// 用于同步范围变更：被移出范围的挂载文档应从程序里消失，而不是留在回收站。
+    pub fn delete_notes_by_ids(&self, ids: &[i64]) -> Result<usize, AppError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let mut total = 0;
+        for chunk in ids.chunks(500) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{}", i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("DELETE FROM notes WHERE id IN ({})", placeholders);
+            total += tx.execute(&sql, params_from_iter(chunk.iter().copied()))?;
+        }
+        tx.commit()?;
+        Ok(total)
     }
 
     /// 删除挂载点（级联删除影子文档和镜像文件夹，不碰磁盘文件）
@@ -527,6 +572,108 @@ impl Database {
                         status: row.get(8)?,
                         error: row.get(9)?,
                         source_type: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 批量解析挂载影子文档的原文件路径（「导入为原生文档」用）。
+    ///
+    /// 只返回真正的挂载影子行（`storage_kind='external'` + `ext_rel_path` 非空），
+    /// 普通本地文档或已删除的行不会出现在结果里。
+    pub fn resolve_mounted_sources(
+        &self,
+        note_ids: &[i64],
+    ) -> Result<Vec<crate::models::MountedSourceRef>, AppError> {
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = (1..=note_ids.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT n.id, n.source_file_type, n.ext_rel_path,
+                    m.id, m.name, m.root_path, m.read_only
+             FROM notes n
+             JOIN external_mounts m ON n.mount_id = m.id
+             WHERE n.id IN ({}) AND n.is_deleted = 0
+               AND n.storage_kind = 'external' AND n.ext_rel_path IS NOT NULL",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(note_ids.iter()), |row| {
+            let rel: String = row.get(2)?;
+            let root_path: String = row.get(5)?;
+            Ok(crate::models::MountedSourceRef {
+                note_id: row.get(0)?,
+                source_type: row.get(1)?,
+                abs_path: Path::new(&root_path)
+                    .join(native_rel_path(&rel))
+                    .to_string_lossy()
+                    .to_string(),
+                mount_id: row.get(3)?,
+                mount_name: row.get(4)?,
+                read_only: row.get::<_, i32>(6)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// 查找挂载内某个相对路径对应的影子文档（导入前重复预检用）
+    ///
+    /// 返回命中项的展示信息；`input_path` 原样回填给前端，便于提示哪个导入文件重复。
+    pub fn find_mounted_entry_by_rel_path(
+        &self,
+        mount_id: i64,
+        rel_path: &str,
+        input_path: &str,
+    ) -> Result<Option<crate::models::MountedDuplicate>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let row = conn
+            .query_row(
+                "SELECT n.id, n.title, n.ext_rel_path, n.source_file_type, n.ext_index_only,
+                        m.id, m.name, m.root_path, m.read_only
+                 FROM notes n
+                 JOIN external_mounts m ON n.mount_id = m.id
+                 WHERE n.mount_id = ?1 AND n.ext_rel_path = ?2
+                   AND n.is_deleted = 0 AND n.storage_kind = 'external'
+                 LIMIT 1",
+                params![mount_id, rel_path],
+                |row| {
+                    let source_type: Option<String> = row.get(3)?;
+                    let root_path: String = row.get(7)?;
+                    let rel: String = row.get(2)?;
+                    let abs_path = Path::new(&root_path)
+                        .join(native_rel_path(&rel))
+                        .to_string_lossy()
+                        .to_string();
+                    let category = source_type
+                        .as_deref()
+                        .map(|s| s.to_ascii_lowercase())
+                        .and_then(|s| category_for_ext(&s))
+                        .map(|c| c.to_string());
+                    Ok(crate::models::MountedDuplicate {
+                        input_path: input_path.to_string(),
+                        note_id: row.get(0)?,
+                        title: row.get(1)?,
+                        mount_id: row.get(5)?,
+                        mount_name: row.get(6)?,
+                        rel_path: rel,
+                        abs_path,
+                        source_type,
+                        type_category: category,
+                        index_only: row.get::<_, i32>(4)? != 0,
+                        read_only: row.get::<_, i32>(8)? != 0,
                     })
                 },
             )
@@ -986,6 +1133,7 @@ mod tests {
             daily_mode: false,
             scan_interval: 10,
             sync_types: SyncTypeSettings::default(),
+            sync_scope: MountSyncScope::default(),
         }
     }
 
@@ -1114,7 +1262,7 @@ mod tests {
 
         // 文档列表只保留文本类外部文档
         let (notes, total) = db
-            .list_notes(None, None, 1, 100, false, true, None, false, false)
+            .list_notes(None, None, 1, 100, false, true, None, false, false, None)
             .unwrap();
         assert_eq!(total, 1, "索引-only 文档不应计入文档总数");
         assert_eq!(notes.len(), 1);
@@ -1122,7 +1270,7 @@ mod tests {
 
         // 文档树模式：显式 include_external_docs 时包含二进制文档
         let (with_docs, total_with_docs) = db
-            .list_notes(None, None, 1, 100, false, true, None, true, false)
+            .list_notes(None, None, 1, 100, false, true, None, true, false, None)
             .unwrap();
         assert_eq!(total_with_docs, 2, "文档树应包含 PDF 影子文档");
         assert!(

@@ -8,6 +8,7 @@ import type { NavigateFunction } from "react-router-dom";
 
 import { noteApi, whiteboardApi, importApi, pdfApi, sourceFileApi, tagApi, folderApi } from "./api";
 import { importWordFiles } from "./wordImport";
+import { confirmMountedDuplicates } from "./mountedImportGuard";
 import { useAppStore } from "@/store";
 
 /**
@@ -261,6 +262,7 @@ export async function importPdfsFlow(
   if (!picked) return;
   const paths = Array.isArray(picked) ? picked : [picked];
   if (paths.length === 0) return;
+  if (!(await confirmMountedDuplicates(paths, navigate))) return;
   const hide = message.loading(`正在导入 ${paths.length} 个 PDF...`, 0);
   try {
     const results = await pdfApi.importPdfs(paths, folderId);
@@ -347,6 +349,7 @@ export async function importWordFlow(
     });
     return;
   }
+  if (!(await confirmMountedDuplicates(paths, navigate))) return;
   const hide = message.loading(`正在导入 ${paths.length} 个 Word 文件...`, 0);
   try {
     const results = await importWordFiles(paths, folderId);

@@ -25,7 +25,7 @@ import type { ModuleMeta } from "./types";
 /**
  * 模块设置中心注册表。
  *
- * 首批落地 5 个高频模块：文档 / 日记 / 待办 / 搜索 / AI 问答。
+ * 首批落地 5 个高频模块：文档 / 日记 / 待办 / 搜索 / AI 助手。
  * 其余模块先登记基础信息与使用说明，配置面板在后续批次补齐。
  *
  * 新增配置项时优先复用 app_config 现有 key（storageKey），
@@ -41,7 +41,7 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
     // 首页不再提供独立配置页签；抽屉里只有使用说明与下列功能页签
     panels: [],
     // 卡片复习不再占侧边栏，收进首页设置抽屉的页签里
-    // （定时推送归到「AI 问答」设置抽屉，见下方 ai.featureTabs）
+    // （定时推送归到「AI 助手」设置抽屉，见下方 ai.featureTabs）
     featureTabs: [
       {
         key: "cards",
@@ -66,8 +66,6 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
     ],
     groups: [
       { id: "external", label: "外部目录设置" },
-      { id: "tags", label: "标签" },
-      { id: "history", label: "历史版本" },
       { id: "general", label: "常规" },
       { id: "editor", label: "编辑器排版" },
     ],
@@ -81,15 +79,6 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
           import("@/components/settings/MountSettingsSection").then((m) => ({
             default: m.MountSettingsSection,
           })),
-      },
-      {
-        id: "tags",
-        title: "标签",
-        kind: "link",
-        group: "tags",
-        description:
-          "标签属于文档模块：用于跨文件夹组织文档。挂载的 Markdown 文档打标签会写回源文件 frontmatter；PDF / Word / Excel 的标签来自源文件解析。",
-        link: { to: "/tags", label: "打开标签管理" },
       },
       {
         id: "general",
@@ -131,12 +120,12 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
             key: "default_sort",
             label: "默认排序",
             type: "select",
-            defaultValue: "default",
+            defaultValue: "title",
             span: 1,
             options: [
+              { label: "标题 A–Z", value: "title" },
               { label: "最近更新", value: "default" },
               { label: "最近创建", value: "created" },
-              { label: "标题 A–Z", value: "title" },
               { label: "自定义（拖拽）", value: "custom" },
             ],
           },
@@ -149,16 +138,6 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
             instantApply: true,
           },
         ],
-      },
-      {
-        id: "snapshot",
-        title: "历史快照",
-        kind: "component",
-        group: "history",
-        load: () =>
-          import("@/components/settings/SnapshotSection").then((m) => ({
-            default: m.SnapshotSection,
-          })),
       },
       {
         id: "orphan",
@@ -435,7 +414,7 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
 
   ai: {
     view: "ai",
-    label: "AI 问答",
+    label: "AI 助手",
     icon: Bot,
     description: "基于本地文档的 AI 对话与提问",
     helpFile: "ai.md",
@@ -447,6 +426,7 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
       { id: "models", label: "模型" },
       { id: "asr", label: "语音识别" },
       { id: "mcp", label: "MCP" },
+      { id: "web", label: "网络检索" },
       { id: "prompts", label: "提示词" },
     ],
     panels: [
@@ -498,6 +478,16 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
         load: () => import("@/components/ai/ClaudeAgentRunnerCard"),
       },
       {
+        id: "websearch",
+        title: "网络检索",
+        kind: "component",
+        group: "web",
+        load: () =>
+          import("@/components/settings/WebSearchSection").then((m) => ({
+            default: m.WebSearchSection,
+          })),
+      },
+      {
         id: "prompts",
         title: "提示词",
         kind: "component",
@@ -508,7 +498,7 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
           })),
       },
     ],
-    // 定时推送归到 AI 问答设置：它本质上是让 AI 跑提示词并推送结果
+    // 定时推送归到 AI 助手设置：它本质上是让 AI 跑提示词并推送结果
     featureTabs: [
       {
         key: "push",

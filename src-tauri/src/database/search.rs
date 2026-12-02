@@ -897,7 +897,7 @@ mod tests {
 
         // 默认：仅标题，标题不含「基于」→ 不命中
         let (title_hits, _) = db
-            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, false)
+            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, false, None)
             .unwrap();
         assert!(
             !title_hits.iter().any(|n| n.id == target),
@@ -906,7 +906,7 @@ mod tests {
 
         // 开启正文检索：命中
         let (body_hits, total) = db
-            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, true)
+            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, true, None)
             .unwrap();
         assert!(
             body_hits.iter().any(|n| n.id == target),
@@ -921,7 +921,7 @@ mod tests {
         let db = temp_db();
         add(&db, "文档", "正文");
         let (hits, total) = db
-            .list_notes(None, Some("!!!@@@"), 1, 20, false, true, None, true, true)
+            .list_notes(None, Some("!!!@@@"), 1, 20, false, true, None, true, true, None)
             .unwrap();
         assert!(hits.is_empty(), "纯符号查询不应返回任何文档");
         assert_eq!(total, 0);
