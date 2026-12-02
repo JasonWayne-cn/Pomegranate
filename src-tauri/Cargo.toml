@@ -9,7 +9,7 @@ members = ["kb-core", "mcp"]
 
 [package]
 name = "pomegranate"
-version = "2.2.2"
+version = "2.2.3"
 description = "智能笔记本桌面应用"
 authors = ["wenjq"]
 edition = "2021"
