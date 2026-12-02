@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod daily;
 pub mod daily_import;
 pub mod data_dir;
+pub mod diagnostics;
 pub mod edit_log;
 pub mod font_metrics;
 pub mod dataset;
@@ -19,6 +20,8 @@ pub mod db_recovery;
 pub mod dataset_detect;
 pub mod dataview;
 pub mod excel_import;
+// 问题反馈：Gitee OpenAPI 代理 + 令牌加密存储
+pub mod feedback;
 // 紧急待办全屏窗口仅桌面端（移动端无多窗口概念）
 #[cfg(desktop)]
 pub mod emergency_window;
@@ -30,6 +33,8 @@ pub mod llm_graph;
 // （T-M013 移动端导入改单文件模式后再决定是否引入）
 #[cfg(desktop)]
 pub mod excel_parser;
+#[cfg(desktop)]
+pub mod component;
 pub mod export;
 pub mod export_html;
 // 功能扩展包（Engine Pack）：安装、校验、启停、运行
@@ -105,6 +110,7 @@ pub mod quick_capture;
 pub mod reminder_sound;
 pub mod office_preview;
 pub mod ppt_template;
+pub mod ppt_template_import;
 pub mod pptx_spike;
 pub mod research;
 pub mod research_search;
@@ -117,6 +123,7 @@ pub mod session_plan;
 #[cfg(desktop)]
 pub mod shortcut;
 pub mod skills;
+pub mod web_search;
 pub mod snapshot;
 pub mod source_file;
 pub mod source_writeback;

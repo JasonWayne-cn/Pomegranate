@@ -17,6 +17,11 @@ import type {
   AppLockStatus,
   SystemInfo,
   TextHealthReport,
+  FeedbackConfig,
+  FeedbackInput,
+  FeedbackSubmitResult,
+  FeedbackChannels,
+  DingTalkConfig,
   DashboardStats,
   Note,
   NoteImageRef,
@@ -26,6 +31,7 @@ import type {
   ExternalMount,
   ExternalMountInput,
   ExternalMountUpdate,
+  ComponentInfo,
   ExternalEntry,
   MountedDuplicate,
   MountedSourceRef,
@@ -237,6 +243,10 @@ export const systemApi = {
   /** 导出诊断包（应用日志 + 崩溃日志 + 系统信息打成 zip 放桌面），返回 zip 绝对路径。
    *  用于线上闪退 / 异常时让用户一键打包日志发回（够不到机器时远程取证）。 */
   exportDiagnostics: () => invoke<string>("export_diagnostics"),
+  /** 实际写入日志的目录（可执行文件同目录）。不能用 appLogDir()——那里没有日志文件。 */
+  getLogDir: () => invoke<string>("get_log_dir"),
+  /** 反馈用诊断摘要（版本 / 系统 / 最近日志尾部），直接内嵌到消息，不落盘。 */
+  getDiagnosticsSummary: () => invoke<string>("get_diagnostics_summary"),
   /**
    * 数据库文本健康体检 / 修复。
    *
@@ -380,6 +390,19 @@ export const moduleConfigApi = {
 export const packageApi = {
   detectKind: (path: string) =>
     invoke<PackageKind>("detect_package_kind", { path }),
+};
+
+/** 可选组件 API（OCR / PPT 扩展 / 助研插件） */
+export const componentApi = {
+  /** 本地状态（不联网） */
+  list: () => invoke<ComponentInfo[]>("component_list"),
+  /** 拉取远程组件清单并检查更新（Gitee 主、GitHub 备） */
+  checkUpdates: () => invoke<ComponentInfo[]>("component_check_updates"),
+  /** 下载并安装 / 更新 */
+  install: (id: string) => invoke<ComponentInfo[]>("component_install", { id }),
+  /** 卸载 */
+  uninstall: (id: string) =>
+    invoke<ComponentInfo[]>("component_uninstall", { id }),
 };
 
 /** 插件系统 API（MVP：管理元数据，不执行第三方 JS） */
@@ -2155,4 +2178,35 @@ export const mobileUpdateApi = {
   /** 跳到「允许安装未知应用」设置页 —— 系统不允许应用自己授予，只能引导用户开 */
   openInstallPermissionSettings: () =>
     invoke<void>("open_install_permission_settings"),
+};
+
+/**
+ * 问题反馈 API。
+ *
+ * 提交经 Rust 代理到 Gitee OpenAPI（仓库固定在 kadywen/Pomegranate-release），
+ * 令牌加密存在本地 app_config，前端只能拿到掩码。
+ */
+export const feedbackApi = {
+  /** 读取令牌是否已配置（只返回掩码） */
+  getConfig: () => invoke<FeedbackConfig>("feedback_get_config"),
+  /** 保存 Gitee 个人访问令牌（加密落库） */
+  saveToken: (token: string) => invoke<void>("feedback_save_token", { token }),
+  /** 清除已保存的令牌 */
+  clearToken: () => invoke<void>("feedback_clear_token"),
+  /** 提交反馈，成功返回新建 Issue 的编号与链接 */
+  submit: (input: FeedbackInput) =>
+    invoke<FeedbackSubmitResult>("feedback_submit", { input }),
+  /** 当前可用渠道（Gitee / 钉钉） */
+  getChannels: () => invoke<FeedbackChannels>("feedback_get_channels"),
+  /** 钉钉通道配置（Webhook 掩码） */
+  getDingtalkConfig: () =>
+    invoke<DingTalkConfig>("feedback_get_dingtalk_config"),
+  /** 保存钉钉 Webhook / 加签密钥 */
+  saveDingtalk: (webhook: string, secret: string) =>
+    invoke<void>("feedback_save_dingtalk", { webhook, secret }),
+  /** 清除钉钉通道配置 */
+  clearDingtalk: () => invoke<void>("feedback_clear_dingtalk"),
+  /** 发送反馈到钉钉群 */
+  submitDingtalk: (input: FeedbackInput) =>
+    invoke<void>("feedback_submit_dingtalk", { input }),
 };

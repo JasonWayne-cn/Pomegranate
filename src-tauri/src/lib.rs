@@ -695,25 +695,37 @@ pub fn run() {
             }
 
             // #9 本地 OCR 引擎路径解析（RapidOCR-json sidecar，桌面端，跨平台）。
-            // RapidOCR-json 三平台协议一致，仅二进制文件名不同：Windows 带 .exe，mac/Linux 无扩展名。
-            // 各平台只需把对应二进制放进 resources/ocr/ 即可（当前仓库仅含 Windows exe，
-            // mac/Linux 二进制见 resources/ocr/README.md）。解析不到 / 文件缺失 → OCR 优雅禁用。
+            // 优先级：组件目录（应用内安装/更新）→ 安装包内 resources/ocr 兜底。
+            // 用户卸载 OCR 组件后会写入禁用标记，此时不再回落内置资源。
             #[cfg(desktop)]
             {
                 #[cfg(target_os = "windows")]
                 const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json.exe";
                 #[cfg(not(target_os = "windows"))]
                 const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json";
-                let ocr_exe = app
-                    .path()
-                    .resolve(OCR_ENGINE, tauri::path::BaseDirectory::Resource)
+
+                let disabled = db
+                    .get_config("component_disabled:ocr")
                     .ok()
-                    .filter(|p| p.exists());
+                    .flatten()
+                    .as_deref()
+                    == Some("1");
+                let component_exe =
+                    services::component::ComponentService::active_ocr_exe(&instance_dir);
+                let ocr_exe = match component_exe {
+                    Some(path) => Some(path),
+                    None if !disabled => app
+                        .path()
+                        .resolve(OCR_ENGINE, tauri::path::BaseDirectory::Resource)
+                        .ok()
+                        .filter(|p| p.exists()),
+                    None => None,
+                };
                 match &ocr_exe {
                     Some(p) => log::info!("[ocr] 本地 OCR 引擎就绪: {}", p.display()),
-                    None => log::info!(
-                        "[ocr] 本地 OCR 引擎未随包分发（当前平台无 RapidOCR-json 二进制，OCR 功能不可用）"
-                    ),
+                    None => {
+                        log::info!("[ocr] 本地 OCR 引擎不可用（未安装组件，安装包也未内置）")
+                    }
                 }
                 services::ocr::set_engine_path(ocr_exe);
             }
@@ -1106,6 +1118,11 @@ pub fn run() {
             commands::system::write_text_file,
             commands::system::resolve_asset_absolute_path,
             commands::system::get_git_info,
+            // 诊断（日志目录 / 诊断包 / 数据库文本体检）
+            commands::diagnostics::export_diagnostics,
+            commands::diagnostics::get_diagnostics_summary,
+            commands::diagnostics::get_log_dir,
+            commands::diagnostics::check_db_text_health,
             // 配置模块
             commands::config::get_all_config,
             commands::config::get_config,
@@ -1118,6 +1135,11 @@ pub fn run() {
             commands::feedback::feedback_save_token,
             commands::feedback::feedback_clear_token,
             commands::feedback::feedback_submit,
+            commands::feedback::feedback_get_channels,
+            commands::feedback::feedback_get_dingtalk_config,
+            commands::feedback::feedback_save_dingtalk,
+            commands::feedback::feedback_clear_dingtalk,
+            commands::feedback::feedback_submit_dingtalk,
             // Claude Code Agent Runner
             commands::claude_agent::claude_agent_check_cli,
             commands::claude_agent::start_claude_agent_session,
@@ -1524,6 +1546,15 @@ pub fn run() {
             commands::mount::mount_note_status,
             commands::mount::mount_reextract,
             commands::mount::mount_refresh_path,
+            // 可选组件（OCR / PPT 扩展 / 助研插件）
+            #[cfg(desktop)]
+            commands::component::component_list,
+            #[cfg(desktop)]
+            commands::component::component_check_updates,
+            #[cfg(desktop)]
+            commands::component::component_install,
+            #[cfg(desktop)]
+            commands::component::component_uninstall,
             // 导出模块
             commands::export::export_notes,
             commands::export::export_notes_zip,

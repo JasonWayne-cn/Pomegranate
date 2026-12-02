@@ -3353,6 +3353,27 @@ pub struct MountedDuplicate {
     pub read_only: bool,
 }
 
+/// 可选组件（OCR 引擎 / PPT 扩展 / 助研插件）的状态。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// 当前是否可用（OCR 含安装包内置兜底；PPT/助研以已安装为准）
+    pub installed: bool,
+    pub installed_version: Option<String>,
+    /// 远程清单中的最新版本；未检查更新时为 None
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    /// 当前平台是否有对应安装包
+    pub platform_supported: bool,
+    /// 远端包大小（字节）
+    pub size: Option<u64>,
+    /// not_installed / installed / update_available / unsupported
+    pub status: String,
+}
+
 /// 挂载影子文档对应的原文件引用（批量「导入为原生文档」用）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3578,4 +3599,24 @@ pub struct FeedbackConfig {
 pub struct FeedbackSubmitResult {
     pub issue_number: i64,
     pub html_url: String,
+}
+
+/// 当前可用的反馈渠道
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedbackChannels {
+    /// 已配置 Gitee 令牌，可直接创建 Issue
+    pub gitee: bool,
+    /// 已配置钉钉群机器人，可发送到群
+    pub dingtalk: bool,
+}
+
+/// 钉钉通道配置（Webhook 只回传掩码）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DingTalkConfig {
+    pub configured: bool,
+    pub webhook_masked: Option<String>,
+    /// 是否配置了加签密钥
+    pub has_secret: bool,
 }

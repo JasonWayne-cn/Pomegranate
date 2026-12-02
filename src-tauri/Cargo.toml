@@ -8,8 +8,8 @@
 members = ["kb-core", "mcp"]
 
 [package]
-name = "intelligent_notebook"
-version = "2.2.0"
+name = "pomegranate"
+version = "2.2.2"
 description = "智能笔记本桌面应用"
 authors = ["wenjq"]
 edition = "2021"
@@ -21,7 +21,7 @@ license = "AGPL-3.0-or-later"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "intelligent_notebook_lib"
+name = "pomegranate_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 # ─── Win7 兼容构建 feature ────────────────────────
@@ -79,6 +79,8 @@ pdf-extract = "0.9"
 zip = "2.2"
 quick-xml = { version = "0.37", features = ["encoding"] }
 sha2 = "0.10"
+# 钉钉机器人加签：HMAC-SHA256
+hmac = "0.12"
 hostname = "0.4"
 urlencoding = "2"
 aes-gcm = "0.10"

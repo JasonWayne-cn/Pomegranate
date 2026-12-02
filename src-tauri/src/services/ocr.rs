@@ -17,7 +17,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// 中英 V4 四件套（与 bundle 的裁剪模型集一致，显式指定避免引擎默认指向缺失文件）
 const DET_MODEL: &str = "ch_PP-OCRv4_det_infer.onnx";
@@ -194,12 +194,28 @@ fn parse_response(code: i64, v: &serde_json::Value) -> String {
 /// 全局常驻引擎单例。`Option` 内层：懒启动；进程死掉后可重启。
 static ENGINE: OnceLock<Mutex<Option<OcrEngine>>> = OnceLock::new();
 
-/// 已解析的引擎 exe 路径（由 lib.rs setup 时用 AppHandle 解析后注入）。
-static ENGINE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// 已解析的引擎 exe 路径。用 RwLock 而不是 OnceLock，支持组件安装/卸载后热刷新。
+static ENGINE_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
 
-/// 应用启动时注入引擎路径（存在才注入 Some）。多次调用只第一次生效。
+/// 注入 / 刷新引擎路径（组件安装、卸载、启动解析都调用）。
 pub fn set_engine_path(path: Option<PathBuf>) {
-    let _ = ENGINE_PATH.set(path);
+    if let Ok(mut guard) = ENGINE_PATH.write() {
+        *guard = path;
+    }
+}
+
+/// 当前引擎路径（组件目录或安装包内置）。
+pub fn current_engine_path() -> Option<PathBuf> {
+    ENGINE_PATH.read().ok().and_then(|guard| guard.clone())
+}
+
+/// 停止常驻引擎（卸载组件 / 切换版本前调用；Drop 会 kill 子进程）。
+pub fn stop_engine() {
+    if let Some(slot) = ENGINE.get() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
 }
 
 /// OCR 是否可用。macOS：系统 Apple Vision（零二进制）可用即算可用；否则看 sidecar 引擎是否 bundle。
@@ -211,7 +227,7 @@ pub fn is_available() -> bool {
             return true;
         }
     }
-    matches!(ENGINE_PATH.get(), Some(Some(p)) if p.exists())
+    matches!(current_engine_path(), Some(p) if p.exists())
 }
 
 /// 识别一张图片文件，返回全文。
@@ -226,9 +242,9 @@ pub fn recognize_image(image_path: &Path) -> Result<String, String> {
         }
     }
 
-    let path = match ENGINE_PATH.get() {
-        Some(Some(p)) if p.exists() => p.clone(),
-        _ => return Err("本地 OCR 引擎不可用（未随安装包分发）".to_string()),
+    let path = match current_engine_path() {
+        Some(p) if p.exists() => p,
+        _ => return Err("本地 OCR 引擎不可用（未安装组件，或安装包未内置）".to_string()),
     };
     let slot = ENGINE.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().map_err(|e| format!("OCR 锁失败: {e}"))?;

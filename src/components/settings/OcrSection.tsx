@@ -104,7 +104,8 @@ export function OcrSection() {
         <Alert
           type="warning"
           showIcon
-          message="本地 OCR 引擎未随当前安装包分发，OCR 功能不可用。"
+          message="本地 OCR 引擎未安装，OCR 功能不可用。"
+          description="可在「设置 → 扩展 → 可选组件」中安装 OCR 引擎；联网安装会从发布源下载，离线时回退使用安装包内置资源。"
         />
       ) : (
         <>

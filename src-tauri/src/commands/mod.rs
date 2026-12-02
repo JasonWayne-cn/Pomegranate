@@ -11,10 +11,14 @@ pub mod data_dir;
 pub mod dataset;
 pub mod edit_log;
 pub mod embedding;
+#[cfg(desktop)]
+pub mod component;
 pub mod dataview;
+pub mod diagnostics;
 pub mod excel_import;
 pub mod export;
 pub mod extension;
+pub mod feedback;
 pub mod folders;
 pub mod font;
 pub mod hidden_pin;

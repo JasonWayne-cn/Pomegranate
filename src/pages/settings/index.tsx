@@ -29,6 +29,7 @@ import { systemApi, templateApi, autostartApi, configApi } from "@/lib/api";
 import { useAppStore } from "@/store";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncTabs } from "@/components/settings/SyncTabs";
+import { ComponentsSection } from "@/components/settings/ComponentsSection";
 import { DataDirSection } from "@/components/settings/DataDirSection";
 import { DocumentSettingsSection } from "@/components/settings/DocumentSettingsSection";
 import { FeatureModulesSection } from "@/components/settings/FeatureModulesSection";
@@ -37,6 +38,7 @@ import { AppLockSection } from "@/components/applock/AppLockSection";
 import { McpHttpSection } from "@/components/settings/McpHttpSection";
 import { TiptapEditor } from "@/components/editor";
 import { AboutDetails, CommunitySection, SponsorSection } from "@/pages/about";
+import { FeedbackSection } from "@/components/feedback/FeedbackSection";
 
 // 插件 / 扩展包管理按需加载：只有切到对应 Tab 才拉取，不影响设置页首屏
 const ExtensionsPage = lazy(() => import("@/pages/extensions"));
@@ -505,6 +507,7 @@ function DesktopSettingsPage() {
             label: <span className="flex items-center gap-2"><Package size={16} />扩展</span>,
             children: (
               <div className="settings-tabs-stack">
+                <ComponentsSection />
                 <Suspense
                   fallback={
                     <div className="flex justify-center py-12">
@@ -630,6 +633,7 @@ function DesktopSettingsPage() {
             label: <span className="flex items-center gap-2"><Heart size={16} />社区&支持</span>,
             children: (
               <div className="settings-tabs-stack">
+                <FeedbackSection />
                 <CommunitySection />
                 <SponsorSection />
               </div>

@@ -3438,6 +3438,20 @@ export interface MountedDuplicate {
   readOnly: boolean;
 }
 
+/** 可选组件（OCR / PPT 扩展 / 助研插件）的状态 */
+export interface ComponentInfo {
+  id: string;
+  name: string;
+  description: string;
+  installed: boolean;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  platformSupported: boolean;
+  size: number | null;
+  status: "not_installed" | "installed" | "update_available" | "unsupported";
+}
+
 /** 挂载影子文档对应的原文件引用（批量「导入为原生文档」用） */
 export interface MountedSourceRef {
   noteId: number;
@@ -3488,4 +3502,50 @@ export interface MountSaveResult {
   mtime: number;
   size: number;
   hash: string;
+}
+
+// ─── 问题反馈 ───────────────────────────────────
+
+/** 反馈类型 */
+export type FeedbackKind = "bug" | "feature" | "other";
+
+/** 提交反馈的入参 */
+export interface FeedbackInput {
+  kind: FeedbackKind;
+  title: string;
+  body: string;
+  contact?: string;
+  /** 运行环境文本（版本 / 系统 / 架构），由前端整理后附带 */
+  envInfo?: string;
+}
+
+/** 反馈配置（令牌只回传掩码） */
+export interface FeedbackConfig {
+  configured: boolean;
+  tokenMasked?: string | null;
+  owner: string;
+  repo: string;
+  /** 两次提交的最小间隔（秒） */
+  minIntervalSecs: number;
+}
+
+/** 反馈提交结果 */
+export interface FeedbackSubmitResult {
+  issueNumber: number;
+  htmlUrl: string;
+}
+
+/** 当前可用的反馈渠道 */
+export interface FeedbackChannels {
+  /** 已配置 Gitee 令牌 */
+  gitee: boolean;
+  /** 已配置钉钉群机器人 */
+  dingtalk: boolean;
+}
+
+/** 钉钉通道配置（Webhook 只回传掩码） */
+export interface DingTalkConfig {
+  configured: boolean;
+  webhookMasked?: string | null;
+  hasSecret: boolean;
 }
