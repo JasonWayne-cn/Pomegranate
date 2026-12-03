@@ -16,9 +16,9 @@ export function SyncTypeFields({ counts }: Props) {
   ];
 
   return (
-    <div className="space-y-2">
+    <div className="grid grid-cols-3 gap-x-4 gap-y-3">
       {rows.map((row) => (
-        <div key={row.key} className="flex items-center gap-3">
+        <div key={row.key} className="flex items-start gap-2">
           <Form.Item
             name={["syncTypes", row.key]}
             valuePropName="checked"
@@ -26,12 +26,14 @@ export function SyncTypeFields({ counts }: Props) {
           >
             <Switch size="small" />
           </Form.Item>
-          <span className="flex-1 text-sm">{row.label}</span>
-          {counts && row.key !== "ocr" && (
-            <span className="text-xs opacity-60">
-              已索引 {counts[row.key] ?? 0} 个
-            </span>
-          )}
+          <div className="min-w-0 text-sm leading-5">
+            <div>{row.label}</div>
+            {counts && row.key !== "ocr" && (
+              <div className="text-xs opacity-60">
+                已索引 {counts[row.key] ?? 0} 个
+              </div>
+            )}
+          </div>
         </div>
       ))}
     </div>

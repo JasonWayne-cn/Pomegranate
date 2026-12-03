@@ -1131,10 +1131,6 @@ pub fn run() {
             commands::config::set_configs,
             commands::config::delete_config,
             // 问题反馈（Gitee OpenAPI 代理）
-            commands::feedback::feedback_get_config,
-            commands::feedback::feedback_save_token,
-            commands::feedback::feedback_clear_token,
-            commands::feedback::feedback_submit,
             commands::feedback::feedback_get_channels,
             commands::feedback::feedback_get_dingtalk_config,
             commands::feedback::feedback_save_dingtalk,

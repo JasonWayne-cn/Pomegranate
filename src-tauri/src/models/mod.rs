@@ -3580,33 +3580,10 @@ pub struct FeedbackInput {
     pub env_info: Option<String>,
 }
 
-/// 反馈功能配置（令牌只回传掩码，绝不回传明文）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedbackConfig {
-    pub configured: bool,
-    /// 形如 `abcd****wxyz`，未配置时为 None
-    pub token_masked: Option<String>,
-    pub owner: String,
-    pub repo: String,
-    /// 两次提交之间的最小间隔（秒）
-    pub min_interval_secs: i64,
-}
-
-/// 反馈提交结果
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeedbackSubmitResult {
-    pub issue_number: i64,
-    pub html_url: String,
-}
-
 /// 当前可用的反馈渠道
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeedbackChannels {
-    /// 已配置 Gitee 令牌，可直接创建 Issue
-    pub gitee: bool,
     /// 已配置钉钉群机器人，可发送到群
     pub dingtalk: bool,
 }

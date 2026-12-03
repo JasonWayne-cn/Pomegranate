@@ -633,6 +633,7 @@ export default function MountsPage() {
 
       <Modal
         title="添加外部目录"
+        width={620}
         open={addOpen}
         onOk={submitAdd}
         onCancel={() => setAddOpen(false)}
@@ -658,27 +659,31 @@ export default function MountsPage() {
             },
           }}
         >
-          <Form.Item
-            name="name"
-            label="显示名称"
-            rules={[{ required: true, message: "请输入挂载名称" }]}
-          >
-            <Input placeholder="例如：Obsidian 仓库" />
-          </Form.Item>
+          <div className="flex items-start gap-4">
+            <Form.Item
+              name="name"
+              label="显示名称"
+              rules={[{ required: true, message: "请输入挂载名称" }]}
+              className="flex-1"
+            >
+              <Input placeholder="例如：Obsidian 仓库" />
+            </Form.Item>
+            <Form.Item
+              name="scanInterval"
+              label="同步间隔（秒）"
+              tooltip="后台每隔多久检查一次原文件变化；默认 10 分钟（600 秒）。后台调度器每 5 秒巡检一次，到期的挂载点才会扫描。"
+              rules={[{ required: true, message: "请输入同步间隔" }]}
+              className="w-[180px] shrink-0"
+            >
+              <InputNumber min={2} max={3600} style={{ width: "100%" }} />
+            </Form.Item>
+          </div>
           <Form.Item
             name="rootPath"
             label="目录"
             rules={[{ required: true, message: "请选择目录" }]}
           >
             <Input readOnly />
-          </Form.Item>
-          <Form.Item
-            name="scanInterval"
-            label="同步间隔（秒）"
-            tooltip="后台每隔多久检查一次原文件变化；默认 10 分钟（600 秒）。后台调度器每 5 秒巡检一次，到期的挂载点才会扫描。"
-            rules={[{ required: true, message: "请输入同步间隔" }]}
-          >
-            <InputNumber min={2} max={3600} style={{ width: "100%" }} />
           </Form.Item>
           <div className="mb-4">
             <div className="mb-2 text-sm">同步文件类型</div>
@@ -731,21 +736,25 @@ export default function MountsPage() {
         destroyOnClose
       >
         <Form form={editForm} layout="vertical">
-          <Form.Item
-            name="name"
-            label="显示名称"
-            rules={[{ required: true, message: "请输入挂载名称" }]}
-          >
-            <Input />
-          </Form.Item>
-          <Form.Item
-            name="scanInterval"
-            label="同步间隔（秒）"
-            tooltip="后台每隔多久检查一次原文件变化；后台调度器每 5 秒巡检一次，到期的挂载点才会扫描。"
-            rules={[{ required: true, message: "请输入同步间隔" }]}
-          >
-            <InputNumber min={2} max={3600} style={{ width: "100%" }} />
-          </Form.Item>
+          <div className="flex items-start gap-4">
+            <Form.Item
+              name="name"
+              label="显示名称"
+              rules={[{ required: true, message: "请输入挂载名称" }]}
+              className="flex-1"
+            >
+              <Input />
+            </Form.Item>
+            <Form.Item
+              name="scanInterval"
+              label="同步间隔（秒）"
+              tooltip="后台每隔多久检查一次原文件变化；后台调度器每 5 秒巡检一次，到期的挂载点才会扫描。"
+              rules={[{ required: true, message: "请输入同步间隔" }]}
+              className="w-[180px] shrink-0"
+            >
+              <InputNumber min={2} max={3600} style={{ width: "100%" }} />
+            </Form.Item>
+          </div>
           <div className="mb-4">
             <div className="mb-2 text-sm">同步文件类型</div>
             <SyncTypeFields counts={editTypeCounts} />

@@ -17,9 +17,7 @@ import type {
   AppLockStatus,
   SystemInfo,
   TextHealthReport,
-  FeedbackConfig,
   FeedbackInput,
-  FeedbackSubmitResult,
   FeedbackChannels,
   DingTalkConfig,
   DashboardStats,
@@ -2183,20 +2181,11 @@ export const mobileUpdateApi = {
 /**
  * 问题反馈 API。
  *
- * 提交经 Rust 代理到 Gitee OpenAPI（仓库固定在 kadywen/Pomegranate-release），
- * 令牌加密存在本地 app_config，前端只能拿到掩码。
+ * 提交经 Rust 代理发送到开发者钉钉群；Webhook / 加签密钥只存在本地 app_config，
+ * 前端只能拿到掩码。
  */
 export const feedbackApi = {
-  /** 读取令牌是否已配置（只返回掩码） */
-  getConfig: () => invoke<FeedbackConfig>("feedback_get_config"),
-  /** 保存 Gitee 个人访问令牌（加密落库） */
-  saveToken: (token: string) => invoke<void>("feedback_save_token", { token }),
-  /** 清除已保存的令牌 */
-  clearToken: () => invoke<void>("feedback_clear_token"),
-  /** 提交反馈，成功返回新建 Issue 的编号与链接 */
-  submit: (input: FeedbackInput) =>
-    invoke<FeedbackSubmitResult>("feedback_submit", { input }),
-  /** 当前可用渠道（Gitee / 钉钉） */
+  /** 当前可用渠道（钉钉） */
   getChannels: () => invoke<FeedbackChannels>("feedback_get_channels"),
   /** 钉钉通道配置（Webhook 掩码） */
   getDingtalkConfig: () =>

@@ -1,14 +1,12 @@
-//! 问题反馈：把用户填写的内容通过 Gitee OpenAPI 提交为 Issue。
+//! 问题反馈：把用户填写的内容发送到开发者钉钉群。
 //!
 //! 为什么走 Rust 代理而不是前端直接请求：
 //! - WebView 内 fetch 会受 CORS / 系统代理 / TLS 差异影响，桌面端与移动端行为不一致；
-//! - Gitee `access_token` 属于敏感凭据，不应出现在前端网络面板、URL 或日志中。
+//! - 钉钉 Webhook / 加签密钥属于敏感凭据，不应出现在前端网络面板、URL 或日志中。
 //!
-//! 令牌用 `crate::crypto` 的 `enc:v1:` 方案加密后存 `app_config`
-//! （与 AI Key / WebDAV 密码同一套，换机器后无法解密，需用户重新填写）。
-//!
-//! 仓库地址固定为 [`OWNER`] / [`REPO`]，**不接受前端传入**，
-//! 避免用户的令牌被引导到任意仓库建 Issue。
+//! 钉钉配置用 `crate::crypto` 的 `enc:v1:` 方案加密后存 `app_config`
+//! （与 AI Key / WebDAV 密码同一套，换机器后无法解密）。普通用户无需配置：
+//! 开发者可用构建期环境变量注入，或在设置页保存到本机。
 
 use std::time::Duration;
 
@@ -20,15 +18,8 @@ use sha2::Sha256;
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::{
-    DingTalkConfig, FeedbackChannels, FeedbackConfig, FeedbackInput, FeedbackSubmitResult,
-};
+use crate::models::{DingTalkConfig, FeedbackChannels, FeedbackInput};
 use crate::services::http_client;
-
-/// 令牌在 `app_config` 中的键
-const TOKEN_KEY: &str = "feedback.gitee_token";
-/// 上次成功提交时间戳（Unix 秒）的键
-const LAST_SUBMIT_KEY: &str = "feedback.last_submit_at";
 
 /// 钉钉 Webhook / 加签密钥 / 节流时间戳在 `app_config` 中的键
 const DINGTALK_WEBHOOK_KEY: &str = "feedback.dingtalk_webhook";
@@ -48,15 +39,9 @@ const DINGTALK_KEYWORD: &str = "PomeFB";
 const DINGTALK_WEBHOOK_ENV: Option<&str> = option_env!("POMEGRANATE_DINGTALK_WEBHOOK");
 const DINGTALK_SECRET_ENV: Option<&str> = option_env!("POMEGRANATE_DINGTALK_SECRET");
 
-/// 反馈目标仓库（固定，不从前端接收）
-const OWNER: &str = "kadywen";
-const REPO: &str = "Pomegranate-release";
-const API_BASE: &str = "https://gitee.com/api/v5";
-
 /// 两次提交之间的最小间隔，避免误触 / 脚本刷屏
 const MIN_INTERVAL_SECS: i64 = 60;
 
-const MAX_TOKEN_LEN: usize = 512;
 const MAX_TITLE_CHARS: usize = 100;
 const MAX_BODY_CHARS: usize = 8000;
 const MAX_CONTACT_CHARS: usize = 200;
@@ -72,118 +57,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 pub struct FeedbackService;
 
 impl FeedbackService {
-    /// 读取反馈配置。只返回掩码，明文永不出 Rust 进程。
-    pub fn config(db: &Database) -> Result<FeedbackConfig, AppError> {
-        let token = read_token(db)?;
-        let configured = token.as_deref().map(|t| !t.is_empty()).unwrap_or(false);
-        Ok(FeedbackConfig {
-            configured,
-            token_masked: token.as_deref().map(mask_token),
-            owner: OWNER.to_string(),
-            repo: REPO.to_string(),
-            min_interval_secs: MIN_INTERVAL_SECS,
-        })
-    }
-
-    /// 保存 Gitee 个人访问令牌（加密落库）
-    pub fn save_token(db: &Database, token: &str) -> Result<(), AppError> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::InvalidInput("Gitee 令牌不能为空".into()));
-        }
-        if trimmed.chars().count() > MAX_TOKEN_LEN {
-            return Err(AppError::InvalidInput("Gitee 令牌长度异常".into()));
-        }
-        // 令牌里出现空白通常是从聊天工具复制时带进了换行 / 空格
-        if trimmed.chars().any(|c| c.is_whitespace()) {
-            return Err(AppError::InvalidInput(
-                "Gitee 令牌不能包含空格或换行，请重新复制".into(),
-            ));
-        }
-        let sealed = crate::crypto::encrypt_field(trimmed)?;
-        db.set_config(TOKEN_KEY, &sealed)
-    }
-
-    /// 清除令牌
-    pub fn clear_token(db: &Database) -> Result<(), AppError> {
-        let _ = db.delete_config(TOKEN_KEY)?;
-        Ok(())
-    }
-
-    /// 提交反馈为 Gitee Issue。
-    pub async fn submit(
-        db: &Database,
-        input: FeedbackInput,
-    ) -> Result<FeedbackSubmitResult, AppError> {
-        let v = validate_input(&input)?;
-
-        let token = read_token(db)?.ok_or_else(|| {
-            AppError::InvalidInput(
-                "尚未配置 Gitee 令牌，请先在本页面填写后再提交".into(),
-            )
-        })?;
-
-        // 本地节流：只看「上一次成功提交」，失败重试不受限制
-        ensure_not_throttled(db, LAST_SUBMIT_KEY, MIN_INTERVAL_SECS)?;
-
-        let issue_title = format!("{} {}", v.kind.prefix(), v.title);
-        let issue_body = compose_body(v.body, v.contact, v.env_info);
-
-        let resp = http_client::shared()
-            .post(format!("{}/repos/{}/{}/issues", API_BASE, OWNER, REPO))
-            .timeout(REQUEST_TIMEOUT)
-            // Gitee 对缺少 UA 的请求较敏感，显式带上应用标识
-            .header(reqwest::header::USER_AGENT, "Pomegranate-Feedback/1.0")
-            .header(reqwest::header::ACCEPT, "application/json")
-            .form(&[
-                ("access_token", token.as_str()),
-                ("title", issue_title.as_str()),
-                ("body", issue_body.as_str()),
-            ])
-            .send()
-            .await
-            .map_err(|e| AppError::Network(format!("连接 Gitee 失败：{}", e)))?;
-
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(map_gitee_error(status.as_u16(), &text));
-        }
-
-        let value: Value = serde_json::from_str(&text).map_err(|e| {
-            AppError::Network(format!("Gitee 返回内容无法解析：{}", e))
-        })?;
-        let number = value
-            .get("number")
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
-            })
-            .unwrap_or(0);
-        let html_url = value
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                format!("https://gitee.com/{}/{}/issues/{}", OWNER, REPO, number)
-            });
-
-        // 只有成功才写节流时间戳
-        mark_submitted(db, LAST_SUBMIT_KEY);
-
-        log::info!("[feedback] 已提交 Gitee Issue #{}", number);
-
-        Ok(FeedbackSubmitResult {
-            issue_number: number,
-            html_url,
-        })
-    }
-
     /// 当前可用的反馈渠道
     pub fn channels(db: &Database) -> Result<FeedbackChannels, AppError> {
-        let gitee = read_token(db)?.map(|t| !t.is_empty()).unwrap_or(false);
         let dingtalk = match resolve_dingtalk_config(db) {
             Ok(v) => v.is_some(),
             Err(e) => {
@@ -191,7 +66,7 @@ impl FeedbackService {
                 false
             }
         };
-        Ok(FeedbackChannels { gitee, dingtalk })
+        Ok(FeedbackChannels { dingtalk })
     }
 
     /// 读取钉钉通道配置（Webhook 只返回掩码）
@@ -323,26 +198,6 @@ fn normalize_kind(raw: &str) -> Result<KindInfo, AppError> {
     }
 }
 
-fn compose_body(body: &str, contact: &str, env_info: &str) -> String {
-    let mut out = String::new();
-    out.push_str("### 问题描述\n");
-    out.push_str(body);
-    out.push_str("\n\n### 联系方式\n");
-    if contact.is_empty() {
-        out.push_str("未填写（可在本 Issue 下回帖联系）\n");
-    } else {
-        out.push_str(contact);
-        out.push('\n');
-    }
-    if !env_info.is_empty() {
-        out.push_str("\n---\n\n### 运行环境\n```\n");
-        out.push_str(env_info);
-        out.push_str("\n```\n");
-    }
-    out.push_str("\n---\n> 由 Pomegranate 内置反馈功能自动提交。\n");
-    out
-}
-
 /// 只保留前 4 后 4 字符，中间打码
 fn mask_token(token: &str) -> String {
     let chars: Vec<char> = token.chars().collect();
@@ -352,10 +207,6 @@ fn mask_token(token: &str) -> String {
     let head: String = chars[..4].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();
     format!("{}****{}", head, tail)
-}
-
-fn read_token(db: &Database) -> Result<Option<String>, AppError> {
-    read_secret(db, TOKEN_KEY, "Gitee 反馈令牌")
 }
 
 /// 读取加密配置；换机器 / 改主机名后解不开时降级为「未配置」
@@ -579,27 +430,6 @@ fn map_dingtalk_error(errcode: i64, msg: &str) -> String {
     format!("{}（errcode {}）：{}", hint, errcode, truncate_error(msg))
 }
 
-fn map_gitee_error(status: u16, body: &str) -> AppError {
-    let detail = body
-        .chars()
-        .take(MAX_ERR_BODY_CHARS)
-        .collect::<String>()
-        .replace(['\n', '\r'], " ");
-    let hint = match status {
-        401 => "Gitee 令牌无效或已过期，请重新生成并填写",
-        403 => "Gitee 令牌权限不足（需勾选 issues 权限）或提交频率受限",
-        404 => "反馈仓库不存在或当前令牌无权访问",
-        422 => "提交内容未通过 Gitee 校验（标题或描述格式异常）",
-        429 => "Gitee 接口调用过于频繁，请稍后再试",
-        _ => "Gitee 接口返回异常",
-    };
-    if detail.is_empty() {
-        AppError::Network(format!("{}（HTTP {}）", hint, status))
-    } else {
-        AppError::Network(format!("{}（HTTP {}）：{}", hint, status, detail))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,15 +449,6 @@ mod tests {
         assert_eq!(normalize_kind("BUG").unwrap().prefix, "[Bug]");
         assert_eq!(normalize_kind("feature").unwrap().prefix, "[Feature]");
         assert!(normalize_kind("spam").is_err());
-    }
-
-    #[test]
-    fn body_includes_sections() {
-        let body = compose_body("描述内容", "qq: 123", "v2.2.1 / windows / x86_64");
-        assert!(body.contains("### 问题描述"));
-        assert!(body.contains("描述内容"));
-        assert!(body.contains("qq: 123"));
-        assert!(body.contains("v2.2.1"));
     }
 
     #[test]

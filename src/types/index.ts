@@ -3519,26 +3519,8 @@ export interface FeedbackInput {
   envInfo?: string;
 }
 
-/** 反馈配置（令牌只回传掩码） */
-export interface FeedbackConfig {
-  configured: boolean;
-  tokenMasked?: string | null;
-  owner: string;
-  repo: string;
-  /** 两次提交的最小间隔（秒） */
-  minIntervalSecs: number;
-}
-
-/** 反馈提交结果 */
-export interface FeedbackSubmitResult {
-  issueNumber: number;
-  htmlUrl: string;
-}
-
 /** 当前可用的反馈渠道 */
 export interface FeedbackChannels {
-  /** 已配置 Gitee 令牌 */
-  gitee: boolean;
   /** 已配置钉钉群机器人 */
   dingtalk: boolean;
 }
