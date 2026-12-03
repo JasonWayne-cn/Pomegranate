@@ -48,8 +48,8 @@ const MIRROR_BASES: [(&str, &str); 2] = [
         "https://github.com/JasonWayne-cn/Pomegranate/releases/download",
     ),
     (
-        "Gitee",
-        "https://gitee.com/kadywen/Pomegranate-release/releases/download",
+        "R2",
+        "https://pub-18799935e62748f9b34609952f60e357.r2.dev",
     ),
 ];
 
@@ -100,7 +100,7 @@ pub struct UpdaterSnapshot {
     pub total: u64,
     /// 下载速度，字节 / 秒
     pub speed: u64,
-    /// 当前下载源的名字（GitHub / Gitee …）
+    /// 当前下载源的名字（GitHub / R2 …）
     pub source: Option<String>,
     /// 自动换源这类不影响状态的提示
     pub notice: Option<String>,
@@ -838,8 +838,8 @@ fn source_name(url: &str) -> String {
         .unwrap_or(url);
     if host.contains("github") {
         "GitHub".into()
-    } else if host.contains("gitee") {
-        "Gitee".into()
+    } else if host.contains("r2.dev") {
+        "R2".into()
     } else {
         host.to_string()
     }
@@ -914,24 +914,24 @@ mod tests {
     use super::*;
 
     const GH: &str = "https://github.com/JasonWayne-cn/Pomegranate/releases/download/v2.2.0/Pomegranate_2.2.0_x64-setup.nsis.zip";
-    const GITEE: &str = "https://gitee.com/kadywen/Pomegranate-release/releases/download/v2.2.0/Pomegranate_2.2.0_x64-setup.nsis.zip";
+    const R2: &str = "https://pub-18799935e62748f9b34609952f60e357.r2.dev/v2.2.0/Pomegranate_2.2.0_x64-setup.nsis.zip";
 
     #[test]
-    fn sources_from_github_add_gitee_after_primary() {
+    fn sources_from_github_add_r2_after_primary() {
         let s = build_sources(GH, "2.2.0");
         assert_eq!(
             s.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["GitHub", "Gitee"]
+            ["GitHub", "R2"]
         );
-        assert_eq!(s[1].url, GITEE);
+        assert_eq!(s[1].url, R2);
     }
 
     #[test]
-    fn sources_from_gitee_put_github_second() {
-        let s = build_sources(GITEE, "v2.2.0");
+    fn sources_from_r2_put_github_second() {
+        let s = build_sources(R2, "v2.2.0");
         assert_eq!(
             s.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(),
-            [GITEE, GH]
+            [R2, GH]
         );
     }
 

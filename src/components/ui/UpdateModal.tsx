@@ -15,11 +15,7 @@ const { Text, Paragraph } = Typography;
  */
 const FALLBACK_DOWNLOAD_PAGES = [
   {
-    label: "Gitee Releases（国内推荐）",
-    url: "https://gitee.com/kadywen/Pomegranate-release/releases",
-  },
-  {
-    label: "GitHub Releases（海外）",
+    label: "GitHub Releases",
     url: "https://github.com/JasonWayne-cn/Pomegranate/releases",
   },
 ];
