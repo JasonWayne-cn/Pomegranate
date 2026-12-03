@@ -29,13 +29,11 @@ const PPT_ID: &str = "ppt-master";
 const RESEARCH_ID: &str = "research-assistant";
 const DISABLED_KEY_PREFIX: &str = "component_disabled:";
 
-/// 组件清单端点：Gitee 主、GitHub 备（与主程序更新源顺序一致）。
+/// 组件清单端点：R2 主、GitHub raw / jsDelivr 备。
 const MANIFEST_URLS: [&str; 3] = [
+    "https://pub-18799935e62748f9b34609952f60e357.r2.dev/components.json",
     "https://raw.githubusercontent.com/JasonWayne-cn/Pomegranate-release/main/components.json",
-    // jsDelivr 国内可达性通常更好，作为 GitHub raw 的备源
     "https://cdn.jsdelivr.net/gh/JasonWayne-cn/Pomegranate-release@main/components.json",
-    // Gitee 仓库因 RAW 外链风控目前不可匿名访问；保留为将来的备源。
-    "https://gitee.com/kadywen/Pomegranate-release/raw/master/components.json",
 ];
 
 const MAX_COMPONENT_FILES: usize = 20_000;

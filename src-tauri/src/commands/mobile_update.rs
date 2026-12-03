@@ -29,17 +29,12 @@
 
 use serde::Serialize;
 
-/// 移动端独立更新源，按顺序尝试，第一个能拿到合法 JSON 的就用（R2 主 / GitHub / Gitee 兜底）。
-/// 跟桌面 `tauri.conf.json` → `plugins.updater.endpoints`（那是 `update.json`）是两套。
-const UPDATE_JSON_ENDPOINTS: &[&str] = &[
-    "https://pub-9d9e6c0cb6934fb0a0c505e3c64f39b2.r2.dev/knowledge-base/update-mobile.json",
-    "https://gitee.com/bkywksj/knowledge-base-release/raw/master/update-mobile.json",
-    "https://github.com/bkywksj/knowledge-base-release/raw/main/update-mobile.json",
-];
+/// 移动端独立更新源。原 knowledge-base-release 的地址已移除；
+/// 当前项目尚未发布移动端安装包，故暂不配置在线更新源。
+const UPDATE_JSON_ENDPOINTS: &[&str] = &[];
 
-/// 当 `update-mobile.json` 里没有可用的 APK URL 时，回落到 release 仓库的发布页，
-/// 让用户自己挑 APK。
-const RELEASE_PAGE_FALLBACK: &str = "https://gitee.com/bkywksj/knowledge-base-release/releases";
+/// 当 `update-mobile.json` 里没有可用的 APK URL 时，回落到本项目的发布页。
+const RELEASE_PAGE_FALLBACK: &str = "https://github.com/JasonWayne-cn/Pomegranate/releases";
 
 #[derive(Debug, Serialize)]
 pub struct MobileUpdateInfo {
@@ -91,7 +86,11 @@ async fn fetch_update_json(url: &str) -> Option<serde_json::Value> {
 pub async fn check_mobile_update(app: tauri::AppHandle) -> Result<MobileUpdateInfo, String> {
     let current_version = app.package_info().version.to_string();
 
-    // 依次尝试 3 个 endpoint
+    if UPDATE_JSON_ENDPOINTS.is_empty() {
+        return Err("移动端暂未配置在线更新源".to_string());
+    }
+
+    // 依次尝试所有 endpoint
     let mut json: Option<serde_json::Value> = None;
     for ep in UPDATE_JSON_ENDPOINTS {
         if let Some(v) = fetch_update_json(ep).await {
@@ -99,7 +98,7 @@ pub async fn check_mobile_update(app: tauri::AppHandle) -> Result<MobileUpdateIn
             break;
         }
     }
-    let json = json.ok_or_else(|| "无法连接更新服务器（3 个源都失败），请检查网络".to_string())?;
+    let json = json.ok_or_else(|| "无法连接更新服务器（所有源都失败），请检查网络".to_string())?;
 
     let latest_version = json
         .get("version")
