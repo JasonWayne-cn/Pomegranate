@@ -21,7 +21,7 @@ import {
   App as AntdApp,
   theme as antdTheme,
 } from "antd";
-import { ArrowLeft, Save, Trash2, Pin, FolderOpen, Tags, Link2, Share, Maximize2, Minimize2, FileText as FileTextIcon, ChevronRight, ChevronDown, CornerUpLeft, Folder as FolderIcon, Eye, EyeOff, Lock, Unlock, MessageSquare, ListTree, Network, ExternalLink, Printer, GitBranch, History, Presentation, Pencil, BookOpen, Code } from "lucide-react";
+import { ArrowLeft, Save, Trash2, Pin, FolderOpen, Tags, Link2, Share, Maximize2, Minimize2, FileText as FileTextIcon, ChevronRight, ChevronDown, CornerUpLeft, Folder as FolderIcon, Eye, EyeOff, Lock, Unlock, Bot, ListTree, Network, ExternalLink, Printer, GitBranch, History, Presentation, Pencil, BookOpen, Code } from "lucide-react";
 import { CloseCircleFilled } from "@ant-design/icons";
 import { useAppStore, EDITOR_FONT_DEFAULTS } from "@/store";
 import { useTabsStore } from "@/store/tabs";
@@ -2385,9 +2385,9 @@ function DesktopNoteEditorPage() {
               <Button icon={<ChevronDown size={14} />} title="更多导出格式" />
             </Dropdown>
           </Space.Compact>
-          <Tooltip title="问 AI">
+          <Tooltip title="AI 助手">
             <Button
-              icon={<MessageSquare size={16} />}
+              icon={<Bot size={16} />}
               onClick={async () => {
                 // 先确保未保存内容已落库，否则 AI 拿到的还是老正文
                 if (dirty) await handleSave(true);

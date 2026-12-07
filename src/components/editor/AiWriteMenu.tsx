@@ -41,6 +41,7 @@ import {
   ChevronDown,
   AlertTriangle,
   Settings,
+  Bot,
 } from "lucide-react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -915,7 +916,8 @@ export function AiWriteMenu({ editor, noteId, onAskAi }: AiWriteMenuProps) {
             onAskAi(selectedText);
           }}
         >
-          🤖 问AI
+          <Bot size={13} />
+          问AI
         </button>
       )}
       {/* AI指令：输入即兴指令，单次处理选中文本并写回选区 */}

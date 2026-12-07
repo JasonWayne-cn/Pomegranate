@@ -10,7 +10,7 @@ import {
   Select,
   Switch,
   Checkbox,
-  TreeSelect,
+  Tree,
   Tooltip,
   theme as antdTheme,
 } from "antd";
@@ -58,6 +58,7 @@ import type {
 } from "@/types";
 import { AttachmentChip } from "@/components/ai/AttachmentChip";
 import { AskNav } from "@/components/ai/AskNav";
+import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { MicButton } from "@/components/MicButton";
 import { useAiChatStore } from "@/store/aiChat";
 import { TurnCard } from "@/components/ai/TurnCard";
@@ -201,7 +202,7 @@ function DesktopAiChatPage() {
   const [presets, setPresets] = useState<PromptTemplate[]>([]);
 
   // 文件夹范围（scope_folder_ids）：限定本对话的 RAG / 工具检索范围（可多选）
-  const [scopeModalOpen, setScopeModalOpen] = useState(false);
+  const [scopeOpen, setScopeOpen] = useState(false);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [scopePick, setScopePick] = useState<number[]>([]);
 
@@ -224,6 +225,7 @@ function DesktopAiChatPage() {
     walk(folders);
     return map;
   }, [folders]);
+
 
   // 「全部收起」按钮每点一次 +1，TurnCard 据此收起执行过程
   const [collapseSignal, setCollapseSignal] = useState(0);
@@ -295,9 +297,14 @@ function DesktopAiChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [msgCtx.state.payload, activeConvId]);
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  // A3：消息滚动容器 + 提问导航
-  const listRef = useRef<HTMLDivElement>(null);
+  // A3：消息滚动容器 + 提问导航；同时负责「用户上滚时不自动跟底」
+  const {
+    ref: listRef,
+    onScroll: handleListScroll,
+    shouldStick,
+    scrollToBottom,
+    forceStick,
+  } = useStickToBottom<HTMLDivElement>(160);
   const userQuestions = useMemo(
     () =>
       messages
@@ -505,8 +512,9 @@ function DesktopAiChatPage() {
     }
   }, [location.state]);
 
-  // 切换对话时加载消息
+  // 切换对话时加载消息，并恢复「跟随最新」
   useEffect(() => {
+    forceStick();
     if (activeConvId) {
       loadMessages(activeConvId);
     } else {
@@ -538,10 +546,11 @@ function DesktopAiChatPage() {
     };
   }, [activeConvId, conversations]);
 
-  // 自动滚动到底部
+  // 自动滚动到底部：仅在用户本来就在底部（或主动发问）时跟随；
+  // 用户向上翻看历史时不打扰。
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, liveTurn]);
+    if (shouldStick()) scrollToBottom("smooth");
+  }, [messages, liveTurn, shouldStick, scrollToBottom]);
 
   async function loadModels() {
     try {
@@ -640,7 +649,7 @@ function DesktopAiChatPage() {
           : [],
     );
     folderApi.list().then(setFolders).catch(() => setFolders([]));
-    setScopeModalOpen(true);
+    setScopeOpen(true);
   }
 
   /** 确认设置文件夹范围（每个文件夹均含子孙）；留空则清除范围 */
@@ -649,7 +658,7 @@ function DesktopAiChatPage() {
     try {
       await aiChatApi.setScopeFolders(activeConvId, scopePick);
       await loadConversations();
-      setScopeModalOpen(false);
+      setScopeOpen(false);
       message.success(
         scopePick.length === 0
           ? "已清除文件夹范围"
@@ -660,14 +669,36 @@ function DesktopAiChatPage() {
     }
   }
 
-  /** 范围 chip 上的 ×：清除范围，恢复全库检索 */
-  async function handleClearScope() {
+  /**
+   * 单个文件夹 chip 上的 ×：
+   * chip 可能是折叠后的父文件夹，所以移除它整棵子树里所有已选 id。
+   */
+  async function handleRemoveScopeFolder(folderId: number) {
     if (!activeConvId) return;
+    const removeIds = new Set<number>();
+    const addAll = (f: Folder) => {
+      removeIds.add(f.id);
+      (f.children ?? []).forEach(addAll);
+    };
+    const find = (nodes: Folder[]): boolean => {
+      for (const f of nodes) {
+        if (f.id === folderId) {
+          addAll(f);
+          return true;
+        }
+        if (find(f.children ?? [])) return true;
+      }
+      return false;
+    };
+    find(folders);
+    if (removeIds.size === 0) removeIds.add(folderId);
+    const next = activeScopeIds.filter((id) => !removeIds.has(id));
     try {
-      await aiChatApi.setScopeFolders(activeConvId, []);
+      await aiChatApi.setScopeFolders(activeConvId, next);
       await loadConversations();
+      if (next.length === 0) message.success("已清除文件夹范围");
     } catch (e) {
-      message.error(`清除范围失败: ${e}`);
+      message.error(`移除范围失败: ${e}`);
     }
   }
 
@@ -725,6 +756,8 @@ function DesktopAiChatPage() {
     const raw = textOverride ?? inputText;
     const text = raw.trim();
     if (!text || !activeConvId || streaming) return;
+    // 用户主动发问：无论之前翻到哪，发送后恢复跟随最新回答
+    forceStick();
     const convId = activeConvId;
     const resendFrom = opts.resendFrom ?? editingFrom ?? undefined;
     if (!textOverride) setInputText("");
@@ -946,10 +979,63 @@ function DesktopAiChatPage() {
       ? [activeConv.scope_folder_id]
       : [];
   }, [activeConv]);
-  const scopeNames = useMemo(
-    () => activeScopeIds.map((id) => folderNameById.get(id) ?? `#${id}`),
-    [activeScopeIds, folderNameById],
-  );
+
+  /**
+   * 范围 chip 的折叠显示：
+   * 同级全部被覆盖（选中）时向上折叠成父文件夹，一直折到根；
+   * 只要同级有未选中的兄弟，就停在该层单独显示。
+   */
+  const scopeDisplayIds = useMemo(() => {
+    if (activeScopeIds.length === 0) return [] as number[];
+    const parentById = new Map<number, number | null>();
+    const childrenById = new Map<number, number[]>();
+    const walk = (list: Folder[], parent: number | null) => {
+      for (const f of list) {
+        parentById.set(f.id, f.parent_id ?? parent);
+        childrenById.set(
+          f.id,
+          (f.children ?? []).map((c) => c.id),
+        );
+        if (f.children?.length) walk(f.children, f.id);
+      }
+    };
+    walk(folders, null);
+
+    // 选中父文件夹语义上等于选中整棵子树，先展开成覆盖集合再判断同级。
+    const covered = new Set<number>();
+    const cover = (id: number) => {
+      if (covered.has(id)) return;
+      covered.add(id);
+      for (const childId of childrenById.get(id) ?? []) cover(childId);
+    };
+    activeScopeIds.forEach(cover);
+
+    const allSiblingsCovered = (id: number) => {
+      const parentId = parentById.get(id);
+      if (parentId == null) return false;
+      const siblings = childrenById.get(parentId) ?? [];
+      return siblings.length > 0 && siblings.every((sid) => covered.has(sid));
+    };
+
+    const display = new Set<number>();
+    for (const id of activeScopeIds) {
+      if (!parentById.has(id)) {
+        // 文件夹树还没加载 / 文件夹已被删除：原样显示
+        display.add(id);
+        continue;
+      }
+      let current = id;
+      let guard = 0;
+      while (guard++ < 64) {
+        if (!allSiblingsCovered(current)) break;
+        const parentId = parentById.get(current);
+        if (parentId == null) break;
+        current = parentId;
+      }
+      display.add(current);
+    }
+    return [...display];
+  }, [activeScopeIds, folders]);
 
   return (
     <div className="h-full flex flex-col min-h-0" style={{ overflow: "hidden" }}>
@@ -1000,7 +1086,10 @@ function DesktopAiChatPage() {
                 </Tooltip>
                 {/* 角色预设：给本会话套一个身份（复用提示词库） */}
                 {presets.length > 0 && (
-                  <Tooltip title="给本会话套一个角色；角色只影响语气与视角，不改变检索与工具使用规则">
+                  <Tooltip
+                    title="给本会话套一个角色；角色只影响语气与视角，不改变检索与工具使用规则"
+                    placement="right"
+                  >
                     <Select
                       size="small"
                       allowClear
@@ -1011,10 +1100,43 @@ function DesktopAiChatPage() {
                       disabled={streaming}
                       value={activeConv?.preset_id ?? undefined}
                       onChange={(v) => void handleSetPreset(v ?? null)}
+                      // 下拉项说明用 Tooltip 固定在右侧：原生 title 提示在 WebView 里
+                      // 会被下拉层盖住/贴边裁掉，右侧浮层既能看全也不挡选项。
+                      optionRender={(option) => {
+                        const data = option.data as {
+                          value: number;
+                          label: string;
+                          hint: string;
+                        };
+                        return (
+                          <Tooltip
+                            title={data.hint}
+                            placement="right"
+                            mouseEnterDelay={0.25}
+                          >
+                            <span
+                              style={{
+                                display: "inline-block",
+                                maxWidth: 260,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                verticalAlign: "bottom",
+                              }}
+                            >
+                              {data.label}
+                            </span>
+                          </Tooltip>
+                        );
+                      }}
                       options={presets.map((p) => ({
                         value: p.id,
                         label: p.title,
-                        title: p.description || p.prompt.slice(0, 60),
+                        hint: p.description || p.prompt.slice(0, 60),
+                        // 压掉 rc-select 自动加的原生 title 提示：否则悬停选中项
+                        // 会再冒出一个“续写”，和右侧说明叠在一起。
+                        title: "",
+                        className: "ai-preset-option",
                       }))}
                     />
                   </Tooltip>
@@ -1204,9 +1326,10 @@ function DesktopAiChatPage() {
             <div className="flex-1 relative" style={{ minHeight: 0 }}>
               <div
                 ref={listRef}
+                onScroll={handleListScroll}
                 className="absolute inset-0 overflow-auto px-4 py-4"
               >
-              <div className="mx-auto flex min-h-full w-full max-w-4xl flex-col">
+              <div className="mx-auto flex min-h-full w-full max-w-[860px] flex-col">
               {messages.length === 0 && !streaming && (
                 <div className="flex flex-1 items-center justify-center">
                   <div className="text-center">
@@ -1274,7 +1397,6 @@ function DesktopAiChatPage() {
                 </div>
               )}
 
-              <div ref={messagesEndRef} />
               </div>
               </div>
               <AskNav questions={userQuestions} containerRef={listRef} />
@@ -1282,7 +1404,7 @@ function DesktopAiChatPage() {
 
             {/* 输入区（对齐 KB composer）：一张卡片 = 顶部 chip 行 + 无框输入 + 底栏按钮 + 圆形发送 */}
             <div className="shrink-0 px-4 pt-2 pb-4">
-              <div className="mx-auto w-full max-w-4xl">
+              <div className="mx-auto w-full max-w-[860px]">
               {editingFrom && (
                 <div
                   className="flex items-center gap-2 mb-2 text-xs px-2 py-1 rounded"
@@ -1316,37 +1438,33 @@ function DesktopAiChatPage() {
                   attachedNotes.length > 0 ||
                   pendingAttachments.length > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                    {activeScopeIds.length > 0 && (
-                      <span
-                        className="inline-flex items-center gap-1.5 text-xs"
-                        style={{
-                          height: 24,
-                          padding: "0 6px 0 9px",
-                          borderRadius: 7,
-                          background: token.colorFillTertiary,
-                          boxShadow: `inset 0 0 0 0.5px ${token.colorBorder}`,
-                          color: token.colorTextSecondary,
-                          maxWidth: "100%",
-                        }}
-                        title={`本会话只在以下文件夹及其子文件夹的文档里检索作答：${scopeNames.join("、")}`}
-                      >
-                        <FolderOpen size={12} style={{ flexShrink: 0 }} />
-                        <span className="truncate">
-                          已限定：
-                          {scopeNames.length <= 2
-                            ? scopeNames.join("、")
-                            : `${scopeNames.slice(0, 2).join("、")} 等 ${
-                                scopeNames.length
-                              } 个文件夹`}
-                          （含子文件夹）
+                    {scopeDisplayIds.map((folderId) => {
+                      const name = folderNameById.get(folderId) ?? `#${folderId}`;
+                      return (
+                        <span
+                          key={`scope-${folderId}`}
+                          className="inline-flex items-center gap-1.5 text-xs"
+                          style={{
+                            height: 24,
+                            padding: "0 6px 0 9px",
+                            borderRadius: 7,
+                            background: token.colorFillTertiary,
+                            boxShadow: `inset 0 0 0 0.5px ${token.colorBorder}`,
+                            color: token.colorTextSecondary,
+                            maxWidth: 280,
+                          }}
+                          title={`本会话在该文件夹及其子文件夹内检索：${name}`}
+                        >
+                          <FolderOpen size={12} style={{ flexShrink: 0 }} />
+                          <span className="truncate">已限定：{name}</span>
+                          <X
+                            size={11}
+                            style={{ cursor: "pointer", flexShrink: 0, opacity: 0.6 }}
+                            onClick={() => void handleRemoveScopeFolder(folderId)}
+                          />
                         </span>
-                        <X
-                          size={11}
-                          style={{ cursor: "pointer", flexShrink: 0, opacity: 0.6 }}
-                          onClick={handleClearScope}
-                        />
-                      </span>
-                    )}
+                      );
+                    })}
                     {attachedNotes.map((n) => (
                       <span
                         key={n.id}
@@ -1416,30 +1534,122 @@ function DesktopAiChatPage() {
 
                 {/* 底栏：功能按钮 + 快捷键提示 + 圆形发送 */}
                 <div className="flex items-center mt-1" style={{ gap: 4 }}>
-                  <Tooltip title="附加文档到本对话上下文（整对话共享）">
+                  <Popover
+                    open={attachOpen}
+                    onOpenChange={(v) => setAttachOpen(v)}
+                    trigger="click"
+                    placement="topLeft"
+                    arrow={false}
+                    destroyTooltipOnHide
+                    content={
+                      <AttachNotesPanel
+                        open={attachOpen}
+                        currentIds={attachedNotes.map((n) => n.id)}
+                        onClose={() => setAttachOpen(false)}
+                        onConfirm={handleAttachConfirm}
+                      />
+                    }
+                  >
                     <Button
                       type="text"
                       size="small"
                       icon={<BookOpen size={14} />}
-                      onClick={() => setAttachOpen(true)}
+                      title="附加文档到本对话上下文（整对话共享）"
                       disabled={streaming}
                       style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
                     >
                       附加文档
                     </Button>
-                  </Tooltip>
-                  <Tooltip title="限定文件夹：只在某文件夹（含子文件夹）范围内检索作答">
+                  </Popover>
+                  <Popover
+                    open={scopeOpen}
+                    onOpenChange={(v) => {
+                      if (v) openScopeModal();
+                      else setScopeOpen(false);
+                    }}
+                    trigger="click"
+                    placement="topLeft"
+                    arrow={false}
+                    destroyTooltipOnHide
+                    content={
+                      <div style={{ width: 320 }} className="flex flex-col gap-3">
+                        <div className="text-xs" style={{ color: token.colorTextSecondary }}>
+                          本对话只在这些文件夹及子文件夹内检索；留空 = 全库。
+                        </div>
+                        <div
+                          style={{
+                            maxHeight: 240,
+                            overflowY: "auto",
+                            border: `1px solid ${token.colorBorderSecondary}`,
+                            borderRadius: 8,
+                            padding: 6,
+                          }}
+                        >
+                          {folders.length === 0 ? (
+                            <div className="p-2 text-xs" style={{ color: token.colorTextTertiary }}>
+                              暂无文件夹
+                            </div>
+                          ) : (
+                            <Tree
+                              checkable
+                              selectable={false}
+                              checkedKeys={scopePick}
+                              onCheck={(checked) => {
+                                const keys = Array.isArray(checked)
+                                  ? checked
+                                  : checked.checked;
+                                setScopePick(keys.map(Number));
+                              }}
+                              treeData={
+                                folders as unknown as React.ComponentProps<
+                                  typeof Tree
+                                >["treeData"]
+                              }
+                              fieldNames={{
+                                title: "name",
+                                key: "id",
+                                children: "children",
+                              }}
+                            />
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <Button
+                            size="small"
+                            type="text"
+                            disabled={scopePick.length === 0}
+                            onClick={() => setScopePick([])}
+                          >
+                            清除
+                          </Button>
+                          <div className="flex gap-2">
+                            <Button size="small" onClick={() => setScopeOpen(false)}>
+                              取消
+                            </Button>
+                            <Button
+                              size="small"
+                              type="primary"
+                              onClick={handleConfirmScope}
+                            >
+                              确定
+                              {scopePick.length > 0 ? ` (${scopePick.length})` : ""}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    }
+                  >
                     <Button
                       type="text"
                       size="small"
                       icon={<FolderOpen size={14} />}
-                      onClick={openScopeModal}
+                      title="限定文件夹：只在某文件夹（含子文件夹）范围内检索作答"
                       disabled={streaming}
                       style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
                     >
                       限定文件夹
                     </Button>
-                  </Tooltip>
+                  </Popover>
                   <Tooltip title="附加文件作为本次提问的上下文（支持 Excel / PDF / Markdown / TXT 等，可多选）">
                     <Button
                       type="text"
@@ -1496,44 +1706,6 @@ function DesktopAiChatPage() {
         )}
       </div>
 
-      {/* A 方向：附加文档选择 Modal */}
-      <AttachNotesModal
-        open={attachOpen}
-        currentIds={attachedNotes.map((n) => n.id)}
-        onClose={() => setAttachOpen(false)}
-        onConfirm={handleAttachConfirm}
-      />
-
-      {/* 限定文件夹：选一个文件夹限定本对话的 RAG / 工具检索范围（含子文件夹） */}
-      <Modal
-        title="限定文件夹（检索范围）"
-        open={scopeModalOpen}
-        onOk={handleConfirmScope}
-        onCancel={() => setScopeModalOpen(false)}
-        okText="确定"
-        cancelText="取消"
-        destroyOnHidden
-      >
-        <p className="text-xs mb-2" style={{ color: token.colorTextSecondary }}>
-          选定后，本对话的 AI 只在这些文件夹及其所有子文件夹的文档里检索作答（可多选）；留空 = 全库检索。
-        </p>
-        <TreeSelect
-          style={{ width: "100%" }}
-          multiple
-          treeCheckable
-          value={scopePick}
-          onChange={(v) => setScopePick((v as number[]) ?? [])}
-          treeData={folders as unknown as Record<string, unknown>[]}
-          fieldNames={{ label: "name", value: "id", children: "children" }}
-          placeholder="选择文件夹（可多选；不选 = 全库）"
-          allowClear
-          treeDefaultExpandAll
-          showSearch
-          treeNodeFilterProp="name"
-          maxTagCount="responsive"
-        />
-      </Modal>
-
       {/* B 方向：归档对话 Modal */}
       <Modal
         title="把对话归档为文档"
@@ -1569,8 +1741,13 @@ function DesktopAiChatPage() {
   );
 }
 
-/** A 方向：附加文档多选 Modal — 复用 noteApi.list 拉全部，前端 Select multiple 多选搜索 */
-function AttachNotesModal({
+/**
+ * 附加文档 / 日记：锚定在输入框上方的弹出面板。
+ *
+ * 数据加载沿用旧 Modal 的分页拉全逻辑；展示改成「搜索 + 复选列表」，
+ * 避免在弹出层里再套一个 Select 下拉（两层浮层互相抢焦点）。
+ */
+function AttachNotesPanel({
   open,
   currentIds,
   onClose,
@@ -1586,40 +1763,21 @@ function AttachNotesModal({
   const [includeDaily, setIncludeDaily] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
-  // 弹窗拖拽偏移：按住标题栏拖动，关闭后复位
-  const [drag, setDrag] = useState({ x: 0, y: 0 });
-
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  // 翻页后把列表滚回顶部，避免停在上页的滚动位置
   useEffect(() => {
-    if (!open) setDrag({ x: 0, y: 0 });
-  }, [open]);
+    listRef.current?.scrollTo({ top: 0 });
+  }, [page]);
 
-  function handleTitleMouseDown(e: React.MouseEvent<HTMLDivElement>) {
-    const target = e.target as HTMLElement;
-    if (!target.closest(".ant-modal-title")) return;
-    e.preventDefault();
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const originX = drag.x;
-    const originY = drag.y;
-    const handleMove = (ev: MouseEvent) => {
-      setDrag({
-        x: originX + ev.clientX - startX,
-        y: originY + ev.clientY - startY,
-      });
-    };
-    const handleUp = () => {
-      window.removeEventListener("mousemove", handleMove);
-      window.removeEventListener("mouseup", handleUp);
-    };
-    window.addEventListener("mousemove", handleMove);
-    window.addEventListener("mouseup", handleUp);
-  }
-
-  // 打开时拉全部文档 + 日记，并把当前已挂载的 ID 同步到选择器
+  // 打开时拉全部文档 + 日记，并把当前已挂载的 ID 同步到选择状态
   // 日记本质是 notes 表里 is_daily=1 的文档，id 与文档同一空间，后端 get_note 透明可拉
   useEffect(() => {
     if (!open) return;
     setSelected(currentIds);
+    setQuery("");
+    setPage(1);
     setLoading(true);
 
     // 后端 list_notes 把 page_size 夹在 1~100，单次请求 500 实际只回 100 条。
@@ -1661,87 +1819,204 @@ function AttachNotesModal({
     }
   }
 
-  // 日记选项：勾选时展示全部；不勾选时仅保留已选中的（避免 tag 显示成裸 id）
-  const visibleDailies = includeDaily
-    ? allDailies
-    : allDailies.filter((d) => selected.includes(d.id));
+  function toggle(id: number) {
+    setSelected((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
 
-  const groupedOptions = [
-    {
-      label: "文档",
-      options: allNotes.map((n) => ({
-        value: n.id,
-        label: n.title || `文档 #${n.id}`,
-      })),
-    },
-    ...(visibleDailies.length > 0
-      ? [
-          {
-            label: "日记",
-            options: visibleDailies.map((d) => ({
-              value: d.id,
-              label: `📅 ${d.daily_date}${
-                d.title && d.title !== d.daily_date ? ` ${d.title}` : ""
-              }`,
-            })),
-          },
-        ]
-      : []),
-  ];
+  const keyword = query.trim().toLowerCase();
+  const filteredNotes = keyword
+    ? allNotes.filter((n) => (n.title || "").toLowerCase().includes(keyword))
+    : allNotes;
+  const filteredDailies = includeDaily
+    ? allDailies.filter((d) => {
+        if (!keyword) return true;
+        const label = `📅 ${d.daily_date} ${d.title ?? ""}`.toLowerCase();
+        return label.includes(keyword);
+      })
+    : [];
+  // 弹出层不做虚拟滚动：文档每页固定 50 篇，翻页浏览；日记只展示前 50 条。
+  const PAGE_SIZE = 50;
+  const DAILY_LIMIT = 50;
+  const totalPages = Math.max(1, Math.ceil(filteredNotes.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const notesShown = filteredNotes.slice(
+    (safePage - 1) * PAGE_SIZE,
+    safePage * PAGE_SIZE,
+  );
+  const dailiesShown = filteredDailies.slice(0, DAILY_LIMIT);
+  const dailiesTruncated = filteredDailies.length > DAILY_LIMIT;
 
   return (
-    <Modal
-      title={
-        <span style={{ cursor: "move", userSelect: "none" }}>
-          附加文档 / 日记到对话上下文
-        </span>
-      }
-      open={open}
-      onCancel={onClose}
-      onOk={() => onConfirm(selected)}
-      okText={`确认（已选 ${selected.length}）`}
-      cancelText="取消"
-      width={560}
-      destroyOnHidden
-      modalRender={(node) => (
-        <div
-          onMouseDown={handleTitleMouseDown}
-          style={{ transform: `translate(${drag.x}px, ${drag.y}px)` }}
-        >
-          {node}
-        </div>
-      )}
-    >
-      <div className="flex flex-col gap-2">
-        <div className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
-          被选中的内容会作为本对话的强制上下文（整个对话共享）。
-          每篇按 60% 模型上下文的均分预算自动截断。
-        </div>
+    <div style={{ width: 360 }} className="flex flex-col gap-2">
+      <div className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
+        被选中的内容会作为本对话的强制上下文（整个对话共享）。
+        每篇按 60% 模型上下文的均分预算自动截断。
+      </div>
+      <div className="flex items-center justify-between">
         <Checkbox
           checked={includeDaily}
           onChange={(e) => handleIncludeDailyChange(e.target.checked)}
         >
           同时附加日记
         </Checkbox>
-        <Select
-          mode="multiple"
-          showSearch
-          value={selected}
-          onChange={setSelected}
-          loading={loading}
-          placeholder={includeDaily ? "搜索 / 选择文档或日记…" : "搜索 / 选择文档…"}
-          style={{ width: "100%" }}
-          maxTagCount={5}
-          maxTagPlaceholder={(omitted) => `+${omitted.length}`}
-          filterOption={(input, option) =>
-            String(option?.label ?? "")
-              .toLowerCase()
-              .includes(input.toLowerCase())
-          }
-          options={groupedOptions}
-        />
+        {selected.length > 0 && (
+          <Button size="small" type="text" onClick={() => setSelected([])}>
+            清空
+          </Button>
+        )}
       </div>
-    </Modal>
+      <Input
+        size="small"
+        allowClear
+        value={query}
+        onChange={(e) => {
+          setQuery(e.target.value);
+          setPage(1);
+        }}
+        placeholder="搜索文档…"
+      />
+      <div
+        ref={listRef}
+        style={{
+          maxHeight: 260,
+          overflowY: "auto",
+          border: "1px solid var(--kb-border, rgba(0,0,0,0.08))",
+          borderRadius: 8,
+          padding: "2px 8px",
+        }}
+      >
+        {loading ? (
+          <div
+            className="py-6 text-center text-xs"
+            style={{ color: "var(--kb-text-tertiary)" }}
+          >
+            加载中…
+          </div>
+        ) : notesShown.length === 0 && dailiesShown.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="没有匹配的文档"
+            style={{ margin: "12px 0" }}
+          />
+        ) : (
+          <>
+            {notesShown.length > 0 && (
+              <>
+                <div
+                  className="pt-1 pb-0.5 text-xs"
+                  style={{ color: "var(--kb-text-tertiary)" }}
+                >
+                  文档
+                </div>
+                {notesShown.map((n) => (
+                  <div key={n.id} className="flex items-center py-1 min-w-0">
+                    <Checkbox
+                      checked={selected.includes(n.id)}
+                      onChange={() => toggle(n.id)}
+                    >
+                      <span
+                        className="text-xs"
+                        style={{
+                          display: "inline-block",
+                          maxWidth: 280,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          verticalAlign: "bottom",
+                        }}
+                        title={n.title || `文档 #${n.id}`}
+                      >
+                        {n.title || `文档 #${n.id}`}
+                      </span>
+                    </Checkbox>
+                  </div>
+                ))}
+              </>
+            )}
+            {dailiesShown.length > 0 && (
+              <>
+                <div
+                  className="pt-1 pb-0.5 text-xs"
+                  style={{ color: "var(--kb-text-tertiary)" }}
+                >
+                  日记
+                </div>
+                {dailiesShown.map((d) => {
+                  const label = `📅 ${d.daily_date}${
+                    d.title && d.title !== d.daily_date ? ` ${d.title}` : ""
+                  }`;
+                  return (
+                    <div key={d.id} className="flex items-center py-1 min-w-0">
+                      <Checkbox
+                        checked={selected.includes(d.id)}
+                        onChange={() => toggle(d.id)}
+                      >
+                        <span
+                          className="text-xs"
+                          style={{
+                            display: "inline-block",
+                            maxWidth: 280,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            verticalAlign: "bottom",
+                          }}
+                          title={label}
+                        >
+                          {label}
+                        </span>
+                      </Checkbox>
+                    </div>
+                  );
+                })}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      <div className="flex items-center justify-between">
+        <span className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
+          共 {filteredNotes.length} 篇
+          {filteredNotes.length > 0 ? ` · 第 ${safePage}/${totalPages} 页` : ""}
+        </span>
+        <div className="flex items-center gap-1">
+          <Button
+            size="small"
+            disabled={safePage <= 1}
+            onClick={() => setPage(Math.max(1, safePage - 1))}
+          >
+            上一页
+          </Button>
+          <Button
+            size="small"
+            disabled={safePage >= totalPages}
+            onClick={() => setPage(Math.min(totalPages, safePage + 1))}
+          >
+            下一页
+          </Button>
+        </div>
+      </div>
+      {dailiesTruncated && (
+        <div className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
+          日记较多，仅显示前 {DAILY_LIMIT} 条。
+        </div>
+      )}
+      <div className="flex items-center justify-between">
+        <span className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>
+          已选 {selected.length} 篇
+        </span>
+        <div className="flex gap-2">
+          <Button size="small" onClick={onClose}>
+            取消
+          </Button>
+          <Button size="small" type="primary" onClick={() => onConfirm(selected)}>
+            确定
+          </Button>
+        </div>
+      </div>
+    </div>
   );
 }
 

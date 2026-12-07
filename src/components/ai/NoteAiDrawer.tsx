@@ -5,6 +5,7 @@ import Markdown from "react-markdown";
 import { Send, StopCircle, ExternalLink, Bot, RefreshCw, Quote, X } from "lucide-react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { aiChatApi } from "@/lib/api";
+import { useStickToBottom } from "@/hooks/useStickToBottom";
 import type { AiConversation, AiMessage } from "@/types";
 
 const { TextArea } = Input;
@@ -47,12 +48,19 @@ export function NoteAiDrawer({
   const [loading, setLoading] = useState(false);
   // 当前挂载的"选段引用"：发送下一条消息时会拼到消息开头作为上下文，发完清掉
   const [pendingContext, setPendingContext] = useState<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const {
+    ref: scrollRef,
+    onScroll: handleScroll,
+    shouldStick,
+    scrollToBottom,
+    forceStick,
+  } = useStickToBottom<HTMLDivElement>(160);
   const unlistenRefs = useRef<UnlistenFn[]>([]);
 
   // 抽屉打开 + 切换 noteId 时拉伴生对话
   useEffect(() => {
     if (!open) return;
+    forceStick();
     let cancelled = false;
     setLoading(true);
     aiChatApi
@@ -133,13 +141,15 @@ export function NoteAiDrawer({
     };
   }, [open, conv?.id]);
 
-  // 自动滚到底部
+  // 自动滚到底部：仅当用户本来就在底部时跟随；上翻查看历史时不打扰
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingText]);
+    if (shouldStick()) scrollToBottom("smooth");
+  }, [messages, streamingText, shouldStick, scrollToBottom]);
 
   const handleSend = useCallback(async () => {
     if (!conv || !input.trim() || streaming) return;
+    // 主动发问后恢复跟随最新回答
+    forceStick();
     const userQuestion = input.trim();
     // 有挂载的选段就拼到问题前面作为引用块，让 AI 能看到具体讨论对象
     const finalText = pendingContext
@@ -229,6 +239,8 @@ export function NoteAiDrawer({
     >
       {/* 消息列表 */}
       <div
+        ref={scrollRef}
+        onScroll={handleScroll}
         className="flex-1 overflow-auto px-3 py-3"
         style={{ minHeight: 0 }}
       >
@@ -257,9 +269,9 @@ export function NoteAiDrawer({
               <MiniBubble key={msg.id} msg={msg} token={token} />
             ))}
             {streaming && streamingText && (
-              <div className="flex gap-2 mb-3">
+              <div className="flex gap-3 mb-4 min-w-0">
                 <div
-                  className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 text-xs font-bold"
+                  className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 text-xs font-bold"
                   style={{
                     background: token.colorPrimaryBg,
                     color: token.colorPrimary,
@@ -268,11 +280,14 @@ export function NoteAiDrawer({
                   AI
                 </div>
                 <div
-                  className="px-2.5 py-1.5 rounded-lg text-sm ai-markdown"
+                  className="flex-1 min-w-0 px-3 py-2 rounded-lg text-sm ai-markdown break-words"
                   style={{
                     background: token.colorBgContainer,
                     color: token.colorText,
-                    maxWidth: "85%",
+                    border: `1px solid ${
+                      token.colorBorderSecondary ?? "rgba(0,0,0,0.08)"
+                    }`,
+                    overflowWrap: "anywhere",
                   }}
                 >
                   <Markdown>{streamingText}</Markdown>
@@ -283,7 +298,6 @@ export function NoteAiDrawer({
                 </div>
               </div>
             )}
-            <div ref={messagesEndRef} />
           </>
         )}
       </div>
@@ -415,7 +429,14 @@ function MiniBubble({
   token,
 }: {
   msg: AiMessage;
-  token: { colorPrimaryBg: string; colorPrimary: string; colorBgContainer: string; colorText: string; colorTextTertiary: string };
+  token: {
+    colorPrimaryBg: string;
+    colorPrimary: string;
+    colorBgContainer: string;
+    colorText: string;
+    colorTextTertiary: string;
+    colorBorderSecondary?: string;
+  };
 }) {
   const isUser = msg.role === "user";
   const [expanded, setExpanded] = useState(false);
@@ -423,10 +444,13 @@ function MiniBubble({
     ? splitQuoteAndBody(msg.content)
     : { quote: null, body: msg.content };
 
+  // 与 KB AI 页保持一致：用户消息右侧 75% 宽主色气泡；AI 回答是带边框的卡片。
   return (
-    <div className={`flex gap-2 mb-3 ${isUser ? "flex-row-reverse" : ""}`}>
+    <div
+      className={`flex gap-3 mb-4 ${isUser ? "flex-row-reverse" : "min-w-0"}`}
+    >
       <div
-        className="w-6 h-6 rounded-full flex items-center justify-center shrink-0 text-xs font-bold"
+        className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 text-xs font-bold"
         style={{
           background: isUser ? token.colorPrimary : token.colorPrimaryBg,
           color: isUser ? "#fff" : token.colorPrimary,
@@ -435,19 +459,38 @@ function MiniBubble({
         {isUser ? "我" : "AI"}
       </div>
       <div
-        className={isUser ? "px-2.5 py-1.5 rounded-lg text-sm" : "px-2.5 py-1.5 rounded-lg text-sm ai-markdown"}
-        style={{
-          background: isUser ? token.colorPrimary : token.colorBgContainer,
-          color: isUser ? "#fff" : token.colorText,
-          maxWidth: "85%",
-          wordBreak: "break-word",
-        }}
+        className={
+          isUser
+            ? "max-w-[75%] min-w-0 flex flex-col gap-2 items-end"
+            : "flex-1 min-w-0"
+        }
       >
-        {/* 用户消息正文（在引用 chip 上方） */}
-        {isUser ? body : <Markdown>{body}</Markdown>}
+        <div
+          className={
+            isUser
+              ? "px-3 py-2 rounded-lg text-sm break-words whitespace-pre-wrap"
+              : "px-3 py-2 rounded-lg text-sm break-words ai-markdown"
+          }
+          style={{
+            background: isUser ? token.colorPrimary : token.colorBgContainer,
+            color: isUser ? "#fff" : token.colorText,
+            overflowWrap: "anywhere",
+            maxWidth: "100%",
+            ...(isUser
+              ? {}
+              : {
+                  width: "100%",
+                  border: `1px solid ${
+                    token.colorBorderSecondary ?? "rgba(0,0,0,0.08)"
+                  }`,
+                }),
+          }}
+        >
+          {/* 用户消息正文（在引用 chip 上方） */}
+          {isUser ? body : <Markdown>{body}</Markdown>}
 
-        {/* 折叠引用 chip：显示在问题下方，点击展开/收起 */}
-        {isUser && quote && (
+          {/* 折叠引用 chip：显示在问题下方，点击展开/收起 */}
+          {isUser && quote && (
           <div
             onClick={() => setExpanded((v) => !v)}
             className="mt-1.5 px-2 py-1 rounded cursor-pointer text-xs flex items-start gap-1.5"
@@ -486,6 +529,7 @@ function MiniBubble({
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

@@ -123,12 +123,11 @@ pub struct PdfImportOutcome {
     pub extraction: String,
 }
 
-/// 扫描件 OCR 的单页结果：页码（1 起）+ 识别文本 + 该页渲染出的临时 PNG。
+/// 扫描件 OCR 的单页结果：页码（1 起）+ 合并成段后的识别文本。
 #[cfg(desktop)]
 struct OcrPage {
     page: usize,
     text: String,
-    png: PathBuf,
 }
 
 /// OCR 临时目录：离开作用域自动整目录清理（含出错提前返回的路径）。
@@ -470,7 +469,6 @@ impl PdfService {
                     pages.push(OcrPage {
                         page: index + 1,
                         text: merged,
-                        png: png.clone(),
                     });
                 }
                 Err(e) => {
@@ -478,7 +476,6 @@ impl PdfService {
                     pages.push(OcrPage {
                         page: index + 1,
                         text: String::new(),
-                        png: png.clone(),
                     });
                 }
             }
@@ -942,6 +939,62 @@ fn is_likely_scanned_pdf(text: &str) -> bool {
     text.trim().chars().count() < 50
 }
 
+/// OCR 逐行结果 → 自然段：同一段内的换行折叠（CJK 之间不加空格），空行保留为段落分隔。
+#[cfg(desktop)]
+fn merge_ocr_lines(text: &str) -> String {
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        append_ocr_line(&mut current, line);
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs.join("\n\n")
+}
+
+#[cfg(desktop)]
+fn append_ocr_line(acc: &mut String, line: &str) {
+    if acc.is_empty() {
+        acc.push_str(line);
+        return;
+    }
+    let prev = acc.chars().last().unwrap_or(' ');
+    let next = line.chars().next().unwrap_or(' ');
+    // 英文断词：上一行以连字符结尾、下一行小写字母开头 → 直接拼接并去掉连字符
+    if prev == '-' && next.is_ascii_lowercase() {
+        acc.pop();
+        acc.push_str(line);
+        return;
+    }
+    let no_space = (is_cjk(prev) && is_cjk(next))
+        || matches!(
+            next,
+            '，' | '。' | '；' | '：' | '、' | '！' | '？' | '）' | '】' | '》' | '」' | '』'
+                | ',' | '.' | ';' | ':' | '!' | '?' | ')' | ']' | '}'
+        )
+        || matches!(prev, '(' | '[' | '{' | '（' | '【' | '《' | '「' | '『');
+    if !no_space {
+        acc.push(' ');
+    }
+    acc.push_str(line);
+}
+
+#[cfg(desktop)]
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0x3000..=0x303F | 0xFF00..=0xFFEF
+    )
+}
+
 /// 把抽出的纯文本转成简单 HTML（段落分隔），兼容 Tiptap StarterKit 解析
 fn text_to_simple_html(text: &str) -> String {
     if text.trim().is_empty() {
@@ -1054,30 +1107,32 @@ mod tests {
 
     #[cfg(desktop)]
     #[test]
-    fn ocr_pages_html_interleaves_pages_and_images() {
+    fn ocr_pages_html_keeps_text_without_page_images() {
         let pages = vec![
             OcrPage {
                 page: 1,
                 text: "第一页内容".into(),
-                png: PathBuf::new(),
             },
             OcrPage {
                 page: 2,
                 text: String::new(),
-                png: PathBuf::new(),
             },
         ];
-        let mut paths = HashMap::new();
-        paths.insert(1usize, "images/9/pdf-p0001.png".to_string());
-        let html = PdfService::ocr_pages_html(&pages, &paths, true);
+        let html = PdfService::ocr_pages_html(&pages);
         assert!(html.contains("<hr data-pdf-page=\"1\" />"), "{html}");
         assert!(html.contains("<p>第一页内容</p>"), "{html}");
-        assert!(
-            html.contains("kb-asset://images/9/pdf-p0001.png"),
-            "{html}"
-        );
-        // 第 2 页没有图，也应保留分页线
+        assert!(!html.contains("<img"), "扫描件不应插入页面图片: {html}");
         assert!(html.contains("<hr data-pdf-page=\"2\" />"), "{html}");
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn merge_ocr_lines_joins_wrapped_lines() {
+        let text = "第一行内容\n第二行继续\n\nEnglish line one\nline two\nhyphen-\nated";
+        assert_eq!(
+            merge_ocr_lines(text),
+            "第一行内容第二行继续\n\nEnglish line one line two hyphenated"
+        );
     }
 
     #[test]

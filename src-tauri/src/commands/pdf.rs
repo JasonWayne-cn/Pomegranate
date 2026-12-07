@@ -7,7 +7,8 @@ use crate::state::AppState;
 /// 批量导入 PDF 为文档
 ///
 /// - 每个文件独立抽取文本、创建文档、拷贝原文件
-/// - `keep_images` 默认 true：桌面端把 PDF 图片按页内位置写入文档
+/// - `keep_images` 默认 true：桌面端把 PDF 内嵌插图按页内位置写入文档；
+///   扫描件走 OCR 时只保留识别文本，不插入整页图片
 /// - `max_images` 默认 200，范围 1..=500
 /// - 单个失败不影响其他，错误信息回填到 `error` 字段
 #[tauri::command]

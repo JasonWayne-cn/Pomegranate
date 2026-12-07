@@ -1207,6 +1207,32 @@ html[data-os="mac"] .app-focus-mode .editor-topbar {
 
 /* 暗色模式表格 — 见 themes.css */
 
+/* AI 回答里的 Markdown 表格：与编辑器表格同款可见边框 */
+.ai-markdown table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.75em 0;
+  font-size: 0.95em;
+}
+
+.ai-markdown table th,
+.ai-markdown table td {
+  border: 1px solid var(--ant-color-border, var(--kb-border));
+  padding: 6px 10px;
+  vertical-align: top;
+  text-align: left;
+  word-break: break-word;
+}
+
+.ai-markdown table th {
+  background: color-mix(in srgb, var(--ant-color-text, #000) 4%, transparent);
+  font-weight: 600;
+}
+
+.ai-markdown table tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--ant-color-text, #000) 1.5%, transparent);
+}
+
 /* 表格选中单元格高亮 */
 .tiptap table td.selectedCell,
 .tiptap table th.selectedCell {
