@@ -17,7 +17,7 @@ import { FolderInput } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import { useNavigate } from "react-router-dom";
-import { folderApi, importApi, pdfApi, sourceFileApi } from "@/lib/api";
+import { epubApi, folderApi, importApi, pdfApi, sourceFileApi } from "@/lib/api";
 import { importWordFiles } from "@/lib/wordImport";
 import { confirmMountedDuplicates } from "@/lib/mountedImportGuard";
 import { useAppStore } from "@/store";
@@ -104,6 +104,7 @@ export function ImportSection({ compact }: Props) {
       const ok = results.filter((r) => r.noteId !== null);
       const fail = results.filter((r) => r.noteId === null);
       const totalImages = ok.reduce((sum, r) => sum + r.imageCount, 0);
+      const ocrCount = ok.filter((r) => r.extraction === "ocr").length;
       const warnings = ok.flatMap((r) =>
         r.warnings.map(
           (w) => `${r.sourcePath.split(/[\\/]/).pop()}: ${w}`,
@@ -112,7 +113,7 @@ export function ImportSection({ compact }: Props) {
       hide();
       if (ok.length > 0) {
         message.success(
-          `成功导入 ${ok.length} 个 PDF${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
+          `成功导入 ${ok.length} 个 PDF${ocrCount > 0 ? `（OCR ${ocrCount} 个扫描件）` : ""}${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
         );
       }
       if (fail.length > 0) {
@@ -136,6 +137,73 @@ export function ImportSection({ compact }: Props) {
       if (warnings.length > 0) {
         Modal.info({
           title: "PDF 导入提示",
+          content: (
+            <List
+              size="small"
+              dataSource={warnings}
+              renderItem={(w) => (
+                <List.Item>
+                  <Text style={{ fontSize: 12 }}>{w}</Text>
+                </List.Item>
+              )}
+            />
+          ),
+        });
+      }
+    } catch (e) {
+      hide();
+      message.error(`导入失败: ${e}`);
+    }
+  }
+
+  async function handleImportEpubs() {
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "EPUB", extensions: ["epub"] }],
+    });
+    if (!picked) return;
+    const paths = Array.isArray(picked) ? picked : [picked];
+    if (paths.length === 0) return;
+    if (!(await confirmMountedDuplicates(paths, navigate))) return;
+
+    const hide = message.loading(`正在导入 ${paths.length} 个 EPUB...`, 0);
+    try {
+      const results = await epubApi.importEpubs(paths, importFolderId ?? null);
+      const ok = results.filter((r) => r.noteId !== null);
+      const fail = results.filter((r) => r.noteId === null);
+      const totalImages = ok.reduce((sum, r) => sum + r.imageCount, 0);
+      const warnings = ok.flatMap((r) =>
+        r.warnings.map(
+          (w) => `${r.sourcePath.split(/[\\/]/).pop()}: ${w}`,
+        ),
+      );
+      hide();
+      if (ok.length > 0) {
+        message.success(
+          `成功导入 ${ok.length} 个 EPUB${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
+        );
+      }
+      if (fail.length > 0) {
+        Modal.warning({
+          title: `${fail.length} 个 EPUB 导入失败`,
+          content: (
+            <List
+              size="small"
+              dataSource={fail}
+              renderItem={(r) => (
+                <List.Item>
+                  <Text type="danger" style={{ fontSize: 12 }}>
+                    {r.sourcePath.split(/[\\/]/).pop()}: {r.error}
+                  </Text>
+                </List.Item>
+              )}
+            />
+          ),
+        });
+      }
+      if (warnings.length > 0) {
+        Modal.info({
+          title: "EPUB 导入提示",
           content: (
             <List
               size="small"
@@ -305,7 +373,8 @@ export function ImportSection({ compact }: Props) {
             type="secondary"
             style={{ marginBottom: 8, fontSize: 13 }}
           >
-            支持三种导入方式：从文件夹批量扫描 .md 文件；从本地选择 PDF 或 Word 文档。
+            支持从文件夹批量扫描 .md 文件，或从本地选择 PDF、Word、EPUB 文档。EPUB
+            会保留章节结构、表格与 MathML 公式，并抽出内嵌图片。
           </Typography.Paragraph>
           <Space wrap>
             <Select
@@ -326,6 +395,7 @@ export function ImportSection({ compact }: Props) {
             </Button>
             <Button onClick={() => void handleImportPdfs()}>导入 PDF</Button>
             <Button onClick={() => void handleImportWord()}>导入 Word</Button>
+            <Button onClick={() => void handleImportEpubs()}>导入 EPUB</Button>
           </Space>
         </div>
 

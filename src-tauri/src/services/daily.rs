@@ -1,11 +1,16 @@
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::Note;
+use crate::models::{DailyEntry, Note};
 
 /// 每日笔记服务
 pub struct DailyService;
 
 impl DailyService {
+    /// 列出全部日记（轻量元数据：id / 标题 / 日期 / 更新时间）
+    pub fn list_all(db: &Database) -> Result<Vec<DailyEntry>, AppError> {
+        db.list_all_dailies()
+    }
+
     /// 查询每日笔记（不创建）
     pub fn get(db: &Database, date: &str) -> Result<Option<Note>, AppError> {
         validate_date(date)?;

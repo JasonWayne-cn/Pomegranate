@@ -25,8 +25,9 @@ import {
   FolderOpen,
   FolderSync,
   ChevronsDownUp,
+  Eye,
   EyeOff,
-  Files,
+  BookOpen,
   Search,
   LayoutTemplate,
   ExternalLink,
@@ -51,7 +52,6 @@ import {
   noteApi,
   sourceFileApi,
   trashApi,
-  hiddenPinApi,
 } from "@/lib/api";
 import type { Folder, Note, ScannedFile } from "@/types";
 import { officePathForSource } from "@/lib/office/formats";
@@ -59,11 +59,10 @@ import { parseEmojiPrefix } from "@/lib/treeIcons";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
 import { FolderCreateButton } from "@/components/FolderCreateButton";
 import { NewNoteButton } from "@/components/NewNoteButton";
-import { HiddenPinUnlockModal } from "@/components/hidden/HiddenPinUnlockModal";
-import { HiddenUnlockTitle } from "@/components/hidden/HiddenUnlockRemaining";
 import { TemplatePickerModal } from "@/components/TemplatePickerModal";
 import {
   createBlankAndOpen,
+  importEpubsFlow,
   importPdfsFlow,
   importTextFlow,
   importWordFlow,
@@ -361,26 +360,6 @@ export function NotesPanel() {
     });
   }
 
-  /** 隐藏文档 PIN 解锁框（入口在标题栏搜索图标前） */
-  const [hiddenUnlockOpen, setHiddenUnlockOpen] = useState(false);
-
-  /** 打开隐藏文档：已设 PIN 且会话未解锁时先弹解锁框 */
-  function handleOpenHidden() {
-    if (useAppStore.getState().isHiddenUnlocked()) {
-      navigate("/hidden");
-      return;
-    }
-    void (async () => {
-      try {
-        if (await hiddenPinApi.isSet()) setHiddenUnlockOpen(true);
-        else navigate("/hidden");
-      } catch (e) {
-        console.warn("[hidden-pin] isSet 查询失败，跳过验证:", e);
-        navigate("/hidden");
-      }
-    })();
-  }
-
   // 文件夹直属文档缓存（按 folderId 索引）。
   // 展开时按需加载；notesRefreshTick 变化时清空已加载的项触发重拉。
   const [notesByFolder, setNotesByFolder] = useState<Map<number, Note[]>>(
@@ -478,7 +457,16 @@ export function NotesPanel() {
     return folderExpanded;
   }, [allFolderKeys, collapsedFolderKeys, uncategorizedExpanded]);
 
-  // 首次进入（含老版本升级后第一次打开）：把全部文件夹默认折叠。
+  // 「启动默认收起」开关与会话级标记：开启时每次启动都把文件夹收起一次。
+  // 会话标记不持久化，应用重启后自动归 false，从而再次收起。
+  const collapseFoldersOnStartup = useAppStore(
+    (s) => s.notesCollapseFoldersOnStartup,
+  );
+  const startupCollapseApplied = useAppStore(
+    (s) => s.notesStartupCollapseApplied,
+  );
+
+  // 首次进入（含老版本升级后第一次打开）：关闭「启动收起」时默认展开全部文件夹。
   // 之后由用户操作驱动，flag 持久化后不再重置。
   const initialCollapseDone = useAppStore(
     (s) => s.notesFoldersInitialCollapseDone,
@@ -486,9 +474,19 @@ export function NotesPanel() {
   useEffect(() => {
     if (initialCollapseDone) return;
     if (folders.length === 0) return;
-    useAppStore.getState().setNotesAllFoldersCollapsed(allFolderKeys);
+    if (!collapseFoldersOnStartup) {
+      useAppStore.getState().clearNotesCollapsedFolders();
+    }
     useAppStore.getState().markNotesFoldersInitialCollapseDone();
-  }, [initialCollapseDone, folders.length, allFolderKeys]);
+  }, [initialCollapseDone, folders.length, collapseFoldersOnStartup]);
+
+  // 每次启动（本会话首次拿到文件夹）默认全部收起。
+  useEffect(() => {
+    if (!collapseFoldersOnStartup || startupCollapseApplied) return;
+    if (folders.length === 0) return;
+    useAppStore.getState().setNotesAllFoldersCollapsed(allFolderKeys);
+    useAppStore.getState().markNotesStartupCollapseApplied();
+  }, [collapseFoldersOnStartup, startupCollapseApplied, folders.length, allFolderKeys]);
 
   const [creatingRoot, setCreatingRoot] = useState(false);
   const [newRootName, setNewRootName] = useState("");
@@ -1379,7 +1377,7 @@ export function NotesPanel() {
         },
       },
       { type: "divider" },
-      // ─── 导入：与"+ 新建文档"按钮口径一致（MD/TXT/PDF/Word），文件夹递归是侧边栏独占 ───
+      // ─── 导入：与"+ 新建文档"按钮口径一致（MD/TXT/PDF/EPUB/Word），文件夹递归是侧边栏独占 ───
       {
         key: "import-text",
         icon: <FileTypeIcon type="md" size={14} />,
@@ -1404,6 +1402,15 @@ export function NotesPanel() {
         label: "导入 PDF…",
         onClick: () => {
           void importPdfsFlow(folderId);
+          close();
+        },
+      },
+      {
+        key: "import-epub",
+        icon: <FileTypeIcon type="epub" size={14} />,
+        label: "导入 EPUB…",
+        onClick: () => {
+          void importEpubsFlow(folderId);
           close();
         },
       },
@@ -1441,7 +1448,7 @@ export function NotesPanel() {
   }
 
   // ─── 导入到当前文件夹 ─────────────────────
-  // 单文件导入（MD/TXT/PDF/Word）已统一走 noteCreator 里的 importTextFlow / importPdfsFlow / importWordFlow，
+  // 单文件导入（MD/TXT/PDF/EPUB/Word）已统一走 noteCreator 里的 importTextFlow / importPdfsFlow / importEpubsFlow / importWordFlow，
   // 这里只保留侧边栏独有的"扫描文件夹递归导入"流程（带 ImportPreviewModal 选副本策略 + 保留层级）。
 
   async function handleImportMdFolder(folderKey: string) {
@@ -2005,7 +2012,7 @@ export function NotesPanel() {
             <Button
               type="text"
               size="small"
-              icon={<Search size={14} />}
+              icon={<BookOpen size={14} />}
               loading={previewLoading}
               onClick={() => void handlePreviewFile()}
               style={{ width: 24, height: 24, padding: 0 }}
@@ -2045,29 +2052,19 @@ export function NotesPanel() {
               size="small"
               aria-label={showFilesInTree ? "隐藏文件" : "显示文件"}
               icon={
-                <Files
-                  size={14}
-                  style={{
-                    color: showFilesInTree
-                      ? token.colorPrimary
-                      : token.colorTextTertiary,
-                  }}
-                />
+                showFilesInTree ? (
+                  <Eye
+                    size={14}
+                    style={{ color: token.colorPrimary }}
+                  />
+                ) : (
+                  <EyeOff
+                    size={14}
+                    style={{ color: token.colorTextTertiary }}
+                  />
+                )
               }
               onClick={toggleShowFilesInTree}
-              style={{ width: 24, height: 24, padding: 0 }}
-            />
-          </Tooltip>
-          <Tooltip
-            title={<HiddenUnlockTitle text="隐藏文档" />}
-            mouseEnterDelay={0.3}
-          >
-            <Button
-              type="text"
-              size="small"
-              icon={<EyeOff size={14} />}
-              aria-label="隐藏文档"
-              onClick={handleOpenHidden}
               style={{ width: 24, height: 24, padding: 0 }}
             />
           </Tooltip>
@@ -2088,15 +2085,6 @@ export function NotesPanel() {
           正在导入 {folderImportProgress.done} / {folderImportProgress.total}
         </div>
       )}
-
-      <HiddenPinUnlockModal
-        open={hiddenUnlockOpen}
-        onSuccess={() => {
-          setHiddenUnlockOpen(false);
-          navigate("/hidden");
-        }}
-        onCancel={() => setHiddenUnlockOpen(false)}
-      />
 
       {/* 文件夹小节 —— 兼任 OS 文件拖入区（.md/.txt → 新建文档） */}
       <div

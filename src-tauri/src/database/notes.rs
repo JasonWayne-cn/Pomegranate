@@ -24,6 +24,7 @@ fn file_kind_condition(file_kinds: Option<&[String]>) -> Option<String> {
                 "(source_file_type IS NULL OR source_file_type IN ('md','markdown','txt','text'))",
             ),
             "pdf" => parts.push("source_file_type = 'pdf'"),
+            "epub" => parts.push("source_file_type = 'epub'"),
             "word" => parts.push("source_file_type IN ('docx','docm','doc')"),
             "sheet" => parts.push(
                 "source_file_type IN ('xlsx','xls','xlsm','xlsb','ods','csv','tsv')",

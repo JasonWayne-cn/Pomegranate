@@ -10,7 +10,7 @@
 
 ; ---------------------------------------------------------------------------
 ; [installer-std] sidecar-aside v1
-; kb-mcp.exe 常被外部 MCP host（Claude Code / Codex / Cursor 等）通过 stdio 占着，
+; pome-mcp.exe 常被外部 MCP host（Claude Code / Codex / Cursor 等）通过 stdio 占着，
 ; 安装器直接覆盖会写不进去，杀进程又会让 AI 会话断掉且不会自动重连。
 ; Windows 不允许覆盖/删除运行中的 exe，但允许改名：把旧文件改成 <exe>.old，
 ; 旧进程继续用它，新文件写到原路径，外部会话不断。
@@ -53,7 +53,9 @@
 
 !macro NSIS_HOOK_PREINSTALL
   ; ─── sidecar 让位 ─────────────────────────
-  ; 必须在写任何文件之前执行：旧 kb-mcp.exe 被占用时先改名腾出原路径。
+  ; 必须在写任何文件之前执行：旧 sidecar 被占用时先改名腾出原路径。
+  !insertmacro SIDECAR_ASIDE "pome-mcp.exe" "pome_mcp"
+  ; 兼容旧版本：kb-mcp.exe 已更名为 pome-mcp.exe，升级时顺手让位并清理。
   !insertmacro SIDECAR_ASIDE "kb-mcp.exe" "kb_mcp"
 
   ; ─── 操作系统版本检测 ─────────────────────
@@ -125,6 +127,7 @@
   winrt_shim_ok:
 
   ; 让位下来的旧 sidecar：进程已退出就删，还在跑就留给下次安装或卸载
+  Delete "$INSTDIR\pome-mcp.exe.old*"
   Delete "$INSTDIR\kb-mcp.exe.old*"
   ClearErrors
 !macroend
@@ -140,8 +143,9 @@
   Delete "$INSTDIR\bcryptprimitives.dll"
   Delete "$INSTDIR\api-ms-win-core-synch-l1-2-0.dll"
 
-  ; 卸载不杀 sidecar：被占的 kb-mcp.exe 留在原地，下次安装让位时清掉。
+  ; 卸载不杀 sidecar：被占的 pome-mcp.exe（或旧版 kb-mcp.exe）留在原地，下次安装让位时清掉。
   ; 删完让位残留再删一次目录（模板的 RMDir 在本钩子之前，那时 .old 还在，目录删不掉）
+  Delete "$INSTDIR\pome-mcp.exe.old*"
   Delete "$INSTDIR\kb-mcp.exe.old*"
   ClearErrors
   RMDir "$INSTDIR"

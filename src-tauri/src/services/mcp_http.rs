@@ -16,7 +16,7 @@
 //!
 //! **安全**（这是对外暴露面，下面每一条都不能省）：
 //! 1. 默认关闭，用户显式开启
-//! 2. 默认只读；写工具要再勾一次（沿用 kb-mcp 的 `--writable` 语义）
+//! 2. 默认只读；写工具要再勾一次（沿用 pome-mcp 的 `--writable` 语义）
 //! 3. 强制 Bearer Token —— 没配 token 直接拒绝启动，不给"裸奔"的机会
 //! 4. 绑定地址默认 127.0.0.1；切 0.0.0.0 由前端给醒目警告
 //! 5. DNS rebinding 防护：rmcp 自带 `allowed_hosts` 校验 Host 头，
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn pause_releases_session_connections_and_resume_restarts() {
         let dir = std::env::temp_dir().join(format!(
-            "kb-mcp-http-pause-{}",
+            "pome-mcp-http-pause-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

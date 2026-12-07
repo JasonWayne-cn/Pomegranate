@@ -24,6 +24,8 @@ function configFor(type: string | null | undefined): IconConfig {
   switch ((type ?? "").toLowerCase()) {
     case "pdf":
       return { label: "PDF", color: "#D4380D", bg: "#FFF1F0" };
+    case "epub":
+      return { label: "EP", color: "#722ED1", bg: "#F9F0FF" };
     case "docx":
     case "doc":
     case "docm":

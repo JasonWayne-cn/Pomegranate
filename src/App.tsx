@@ -110,7 +110,7 @@ function App() {
     };
   }, []);
 
-  // 监听 db:external-changed：外部 agent（kb-mcp 独立进程）或内置 AI 的 in-memory MCP
+  // 监听 db:external-changed：外部 agent（pome-mcp 独立进程）或内置 AI 的 in-memory MCP
   // 写入文档/任务后，Rust 侧后台 watcher 轮询 PRAGMA data_version 侦测到变化并 emit 此事件。
   // 前端据此静默重拉各列表（不弹 message，避免外部频繁写入时刷屏）。
   useEffect(() => {

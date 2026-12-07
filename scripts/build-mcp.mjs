@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // scripts/build-mcp.mjs
-// 编译 kb-mcp sidecar，并按 Tauri externalBin 命名规范复制到 src-tauri/binaries/
+// 编译 pome-mcp sidecar，并按 Tauri externalBin 命名规范复制到 src-tauri/binaries/
 //
 // 用法：
 //   pnpm build:mcp                                 — release，host triple
@@ -9,9 +9,9 @@
 //                                                    （CI 多 target 矩阵用，本地很少用）
 //
 // Tauri 要求 externalBin 文件名带 target triple 后缀，例：
-//   binaries/kb-mcp-x86_64-pc-windows-msvc.exe
-//   binaries/kb-mcp-aarch64-apple-darwin
-//   binaries/kb-mcp-x86_64-unknown-linux-gnu
+//   binaries/pome-mcp-x86_64-pc-windows-msvc.exe
+//   binaries/pome-mcp-aarch64-apple-darwin
+//   binaries/pome-mcp-x86_64-unknown-linux-gnu
 
 import { execSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
@@ -60,17 +60,17 @@ const cargoProductDir = explicitTarget
 // ─── 编译 ───────────────────────────────────
 function buildMcp() {
   const targetFlag = explicitTarget ? `--target ${explicitTarget}` : "";
-  const cmd = `cargo build ${profileFlag} ${targetFlag} -p kb-mcp`.replace(/\s+/g, " ");
+  const cmd = `cargo build ${profileFlag} ${targetFlag} -p pome-mcp`.replace(/\s+/g, " ");
   console.log(`[build-mcp] ${cmd}`);
   execSync(cmd, { cwd: SRC_TAURI, stdio: "inherit" });
 }
 
 // ─── 复制到 binaries/ ──────────────────────
 function copyToBinaries() {
-  const src = join(cargoProductDir, `kb-mcp${exeSuffix}`);
+  const src = join(cargoProductDir, `pome-mcp${exeSuffix}`);
   if (!existsSync(src)) throw new Error(`找不到产物: ${src}`);
   if (!existsSync(BINARIES_DIR)) mkdirSync(BINARIES_DIR, { recursive: true });
-  const dst = join(BINARIES_DIR, `kb-mcp-${targetTriple}${exeSuffix}`);
+  const dst = join(BINARIES_DIR, `pome-mcp-${targetTriple}${exeSuffix}`);
   copyFileSync(src, dst);
   console.log(`[build-mcp] copied → ${dst}`);
 }

@@ -4,14 +4,14 @@
 //
 // 用法（在 Win7 目标机上执行，需要 Node 18+）：
 //   node win7-smoke.mjs --app "C:\Program Files\Pomegranate\Pomegranate.exe"
-//   node win7-smoke.mjs --app <exe> --sidecar "C:\...\kb-mcp.exe" --timeout 15000
+//   node win7-smoke.mjs --app <exe> --sidecar "C:\...\pome-mcp.exe" --timeout 15000
 //
 // 检查项：
 //   1. 主程序存在且为 PE（MZ）
 //   2. 启动后存活 N 秒（无 DLL 缺失/秒退）
 //   3. 应用数据目录中 app.db 已创建
 //   4. 日志目录无 panic / ERROR
-//   5. kb-mcp sidecar 可执行（--version）
+//   5. pome-mcp sidecar 可执行（--version）
 //   6. 进程可正常结束
 //
 // 退出码：0 全部通过；1 存在失败项。
@@ -119,17 +119,17 @@ async function main() {
   // sidecar
   if (sidecarPath) {
     if (!checkPe(sidecarPath)) {
-      record("kb-mcp sidecar 存在且为有效 PE", false, sidecarPath);
+      record("pome-mcp sidecar 存在且为有效 PE", false, sidecarPath);
     } else {
       try {
         const out = execFileSync(sidecarPath, ["--version"], { encoding: "utf8", timeout: 15000 });
-        record("kb-mcp sidecar 可执行", true, out.trim());
+        record("pome-mcp sidecar 可执行", true, out.trim());
       } catch (error) {
-        record("kb-mcp sidecar 可执行", false, String(error.message).split("\n")[0]);
+        record("pome-mcp sidecar 可执行", false, String(error.message).split("\n")[0]);
       }
     }
   } else {
-    record("kb-mcp sidecar 可执行", true, "未提供 --sidecar（跳过）");
+    record("pome-mcp sidecar 可执行", true, "未提供 --sidecar（跳过）");
   }
 
   const failures = results.filter((r) => !r.ok).length;

@@ -392,7 +392,7 @@ export function MCPServerSection() {
                   <Alert
                     type="warning"
                     showIcon
-                    message="未找到 kb-mcp binary"
+                    message="未找到 pome-mcp binary"
                     description={
                       <span>
                         开发期请先运行 <code>pnpm build:mcp</code> 编译 sidecar；
@@ -644,16 +644,16 @@ function ExternalServersSubsection({ sidecarBinaryPath, dbPath }: ExternalServer
     setModalOpen(true);
   }
 
-  // 一键添加自家 kb-mcp 作为外部 server（dogfooding）
+  // 一键添加自家 pome-mcp 作为外部 server（dogfooding）
   async function quickAddSelf() {
     if (!sidecarBinaryPath) {
-      message.warning("还没找到 kb-mcp binary，先 pnpm build:mcp");
+      message.warning("还没找到 pome-mcp binary，先 pnpm build:mcp");
       return;
     }
     try {
       await invoke<McpServer>("mcp_create_server", {
         input: {
-          name: "kb-mcp (self)",
+          name: "pome-mcp (self)",
           transport: "stdio",
           command: sidecarBinaryPath,
           args: ["--db-path", dbPath],
@@ -661,7 +661,7 @@ function ExternalServersSubsection({ sidecarBinaryPath, dbPath }: ExternalServer
           enabled: true,
         } as McpServerInput,
       });
-      message.success("已添加 kb-mcp 自身作为外部 server，可点 「列出工具」 测试");
+      message.success("已添加 pome-mcp 自身作为外部 server，可点 「列出工具」 测试");
       void load();
     } catch (e) {
       message.error(`添加失败: ${e}`);
@@ -760,7 +760,7 @@ function ExternalServersSubsection({ sidecarBinaryPath, dbPath }: ExternalServer
         <Text strong>外部 MCP servers · {servers.length}</Text>
         <Space>
           <Button size="small" icon={<PlusOutlined />} onClick={quickAddSelf}>
-            一键添加 kb-mcp（自我集成测试）
+            一键添加 pome-mcp（自我集成测试）
           </Button>
           <Button type="primary" size="small" icon={<PlusOutlined />} onClick={openCreate}>
             添加 server
@@ -770,7 +770,7 @@ function ExternalServersSubsection({ sidecarBinaryPath, dbPath }: ExternalServer
 
       {servers.length === 0 ? (
         <Empty
-          description="还没有外部 MCP server。试试「一键添加 kb-mcp」自我集成测试，或加 GitHub/Filesystem/高德地图 等第三方 server"
+          description="还没有外部 MCP server。试试「一键添加 pome-mcp」自我集成测试，或加 GitHub/Filesystem/高德地图 等第三方 server"
           image={Empty.PRESENTED_IMAGE_SIMPLE}
         />
       ) : (
@@ -851,9 +851,9 @@ function ExternalServersSubsection({ sidecarBinaryPath, dbPath }: ExternalServer
             name="command"
             label="可执行文件路径或命令"
             rules={[{ required: true, message: "必填" }]}
-            extra="例：npx / 绝对路径 / kb-mcp.exe"
+            extra="例：npx / 绝对路径 / pome-mcp.exe"
           >
-            <Input placeholder="C:/path/to/kb-mcp.exe 或 npx" />
+            <Input placeholder="C:/path/to/pome-mcp.exe 或 npx" />
           </Form.Item>
           <Form.Item
             name="argsText"

@@ -41,7 +41,7 @@ interface OutlineItem {
 interface Props {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   editor: any | null;
-  /** 滚动容器（即 .editor-body）。IntersectionObserver 的 root */
+  /** 滚动容器（正文主列 .editor-main-col）。IntersectionObserver 的 root */
   scrollRoot?: HTMLElement | null;
   /** 点击右上角小眼睛 → 隐藏大纲（hover 时才出现，避免常态视觉噪声） */
   onHide?: () => void;

@@ -34,6 +34,7 @@ static SCAN_LOCK: Mutex<()> = Mutex::new(());
 /// 可索引的扩展名
 const TEXT_EXTS: &[&str] = &["md", "markdown", "txt", "text"];
 const PDF_EXTS: &[&str] = &["pdf"];
+const EPUB_EXTS: &[&str] = &["epub"];
 const WORD_EXTS: &[&str] = &["docx", "docm", "doc"];
 const SLIDE_EXTS: &[&str] = &["pptx", "pptm"];
 const SHEET_EXTS: &[&str] = &["xlsx", "xls", "xlsm", "xlsb", "ods", "csv", "tsv"];
@@ -42,6 +43,7 @@ const SHEET_EXTS: &[&str] = &["xlsx", "xls", "xlsm", "xlsb", "ods", "csv", "tsv"
 enum MountFileKind {
     Text,
     Pdf,
+    Epub,
     Word,
     Slide,
     Sheet,
@@ -56,6 +58,7 @@ impl MountFileKind {
         match self {
             Self::Text => "text",
             Self::Pdf => "pdf",
+            Self::Epub => "epub",
             Self::Word => "word",
             Self::Slide => "slide",
             Self::Sheet => "sheet",
@@ -71,6 +74,7 @@ fn extensions_for_category(category: &str) -> &'static [&'static str] {
     match category {
         "text" => TEXT_EXTS,
         "pdf" => PDF_EXTS,
+        "epub" => EPUB_EXTS,
         "word" => WORD_EXTS,
         "slide" => SLIDE_EXTS,
         "sheet" => SHEET_EXTS,
@@ -83,6 +87,8 @@ fn classify_ext(ext: &str) -> Option<MountFileKind> {
         Some(MountFileKind::Text)
     } else if PDF_EXTS.contains(&ext) {
         Some(MountFileKind::Pdf)
+    } else if EPUB_EXTS.contains(&ext) {
+        Some(MountFileKind::Epub)
     } else if WORD_EXTS.contains(&ext) {
         Some(MountFileKind::Word)
     } else if SLIDE_EXTS.contains(&ext) {
@@ -140,6 +146,7 @@ fn extract_binary_content(
             let text = extract_pdf_index_text(path, settings.ocr)?;
             Ok(text_to_paragraph_html(&text))
         }
+        MountFileKind::Epub => crate::services::epub::EpubService::extract_index_html(path),
         MountFileKind::Word => {
             let text = DocExtractService::extract_word_text(path)?;
             if text.trim().is_empty() {
@@ -428,6 +435,79 @@ fn delete_out_of_scope_notes(
     db.delete_notes_by_ids(&ids)
 }
 
+/// 列出 `root` 下 `rel_path` 这一层的直接子文件夹（不下钻）。
+///
+/// 只返回普通目录；跳过点目录与 `node_modules`，不跟随符号链接。
+fn list_subdirs_under(root: &Path, rel_path: Option<&str>) -> Result<Vec<MountSubdir>, AppError> {
+    let rel = rel_path.map(str::trim).unwrap_or("");
+    let rel_norm = if rel.is_empty() {
+        String::new()
+    } else {
+        normalize_scope_path(rel)
+            .ok_or_else(|| AppError::InvalidInput("子文件夹路径非法".into()))?
+    };
+
+    let dir = if rel_norm.is_empty() {
+        root.to_path_buf()
+    } else {
+        let native = rel_norm.replace('/', &std::path::MAIN_SEPARATOR.to_string());
+        let candidate = root.join(native);
+        let canonical = std::fs::canonicalize(&candidate)?;
+        if !canonical.starts_with(root) {
+            return Err(AppError::InvalidInput(
+                "不允许访问挂载目录之外的路径".into(),
+            ));
+        }
+        canonical
+    };
+    if !dir.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "不是文件夹: {}",
+            dir.display()
+        )));
+    }
+
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "node_modules" {
+            continue;
+        }
+        let child_rel = if rel_norm.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_norm}/{name}")
+        };
+        let has_children = std::fs::read_dir(entry.path())
+            .map(|children| {
+                children.filter_map(|child| child.ok()).any(|child| {
+                    child
+                        .file_type()
+                        .map(|kind| kind.is_dir())
+                        .unwrap_or(false)
+                        && !child
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with('.')
+                        && child.file_name().to_string_lossy() != "node_modules"
+                })
+            })
+            .unwrap_or(false);
+        out.push(MountSubdir {
+            name,
+            rel_path: child_rel,
+            has_children,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
 pub struct MountService;
 
 impl MountService {
@@ -518,7 +598,7 @@ impl MountService {
 
         // 类型开关变化：关闭时把已索引文档标记 paused；重新开启时清空状态等待重抽
         if let Some(new_types) = normalized.sync_types.as_ref() {
-            for category in ["text", "pdf", "word", "slide", "sheet"] {
+            for category in ["text", "pdf", "epub", "word", "slide", "sheet"] {
                 let was = old.sync_types.enabled_category(category);
                 let now = new_types.enabled_category(category);
                 if was != now {
@@ -546,8 +626,6 @@ impl MountService {
     }
 
     /// 懒加载浏览挂载目录的直接子文件夹（不下钻）。
-    ///
-    /// 只返回普通目录；跳过点目录与 `node_modules`，不跟随符号链接。
     pub fn list_subdirs(
         db: &Database,
         mount_id: i64,
@@ -557,74 +635,27 @@ impl MountService {
             .get_external_mount_by_id(mount_id)?
             .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", mount_id)))?;
         let root = std::fs::canonicalize(&mount.root_path)?;
+        list_subdirs_under(&root, rel_path)
+    }
 
-        let rel = rel_path.map(str::trim).unwrap_or("");
-        let rel_norm = if rel.is_empty() {
-            String::new()
-        } else {
-            normalize_scope_path(rel)
-                .ok_or_else(|| AppError::InvalidInput("子文件夹路径非法".into()))?
-        };
-
-        let dir = if rel_norm.is_empty() {
-            root.clone()
-        } else {
-            let native = rel_norm.replace('/', &std::path::MAIN_SEPARATOR.to_string());
-            let candidate = root.join(native);
-            let canonical = std::fs::canonicalize(&candidate)?;
-            if !canonical.starts_with(&root) {
-                return Err(AppError::InvalidInput(
-                    "不允许访问挂载目录之外的路径".into(),
-                ));
-            }
-            canonical
-        };
-        if !dir.is_dir() {
+    /// 添加挂载点前预览子文件夹（此时尚无 mount id，用绝对路径）。
+    pub fn list_subdirs_at(
+        root_path: &str,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<MountSubdir>, AppError> {
+        let trimmed = root_path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("目录路径不能为空".into()));
+        }
+        let raw = Path::new(trimmed);
+        if !raw.is_dir() {
             return Err(AppError::InvalidInput(format!(
-                "不是文件夹: {}",
-                dir.display()
+                "目录不存在或不是文件夹: {}",
+                raw.display()
             )));
         }
-
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let file_type = entry.file_type()?;
-            if !file_type.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || name == "node_modules" {
-                continue;
-            }
-            let child_rel = if rel_norm.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_norm}/{name}")
-            };
-            let has_children = std::fs::read_dir(entry.path())
-                .map(|children| {
-                    children.filter_map(|child| child.ok()).any(|child| {
-                        child
-                            .file_type()
-                            .map(|kind| kind.is_dir())
-                            .unwrap_or(false)
-                            && !child
-                                .file_name()
-                                .to_string_lossy()
-                                .starts_with('.')
-                            && child.file_name().to_string_lossy() != "node_modules"
-                    })
-                })
-                .unwrap_or(false);
-            out.push(MountSubdir {
-                name,
-                rel_path: child_rel,
-                has_children,
-            });
-        }
-        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        Ok(out)
+        let root = std::fs::canonicalize(raw)?;
+        list_subdirs_under(&root, rel_path)
     }
 
     /// 批量解析挂载影子文档的原文件路径（「导入为原生文档」用）。

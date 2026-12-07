@@ -19,6 +19,8 @@ pub mod dataset;
 pub mod db_recovery;
 pub mod dataset_detect;
 pub mod dataview;
+// EPUB 导入：zip + OPF/spine 解析，XHTML 转 Tiptap HTML（含 MathML → LaTeX）
+pub mod epub;
 pub mod excel_import;
 // 问题反馈：Gitee OpenAPI 代理 + 令牌加密存储
 pub mod feedback;
@@ -36,6 +38,7 @@ pub mod excel_parser;
 #[cfg(desktop)]
 pub mod component;
 pub mod export;
+pub mod export_epub;
 pub mod export_html;
 // 功能扩展包（Engine Pack）：安装、校验、启停、运行
 pub mod extension;

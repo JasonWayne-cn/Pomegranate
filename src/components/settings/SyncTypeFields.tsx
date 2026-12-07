@@ -9,6 +9,7 @@ export function SyncTypeFields({ counts }: Props) {
   const rows = [
     { key: "text", label: "Markdown / 纯文本" },
     { key: "pdf", label: "PDF" },
+    { key: "epub", label: "EPUB 电子书" },
     { key: "word", label: "Word" },
     { key: "slide", label: "PowerPoint" },
     { key: "sheet", label: "Excel / CSV" },

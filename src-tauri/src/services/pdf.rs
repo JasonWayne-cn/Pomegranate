@@ -123,6 +123,28 @@ pub struct PdfImportOutcome {
     pub extraction: String,
 }
 
+/// 扫描件 OCR 的单页结果：页码（1 起）+ 识别文本 + 该页渲染出的临时 PNG。
+#[cfg(desktop)]
+struct OcrPage {
+    page: usize,
+    text: String,
+    png: PathBuf,
+}
+
+/// OCR 临时目录：离开作用域自动整目录清理（含出错提前返回的路径）。
+#[cfg(desktop)]
+struct OcrScratch {
+    dir: PathBuf,
+    pages: Vec<OcrPage>,
+}
+
+#[cfg(desktop)]
+impl Drop for OcrScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 pub struct PdfService;
 
 impl PdfService {
@@ -247,10 +269,16 @@ impl PdfService {
         };
 
         if is_likely_scanned_pdf(&text) {
-            return Err(AppError::Custom(format!(
-                "PDF 抽出文字过少（仅 {} 字），多半是扫描件 / 图片型 PDF（无文字层）。当前版本不内置 OCR;建议先用 Adobe Acrobat、ABBYY、mineru 等工具把 PDF 转成可搜索文本后再导入。",
-                text.chars().count()
-            )));
+            // 扫描件：本地 OCR 引擎可用时自动识别（文本 + 可选页面图片），
+            // 不可用才报错，避免用户被迫离开应用转格式。
+            return Self::import_scanned_with_ocr(
+                app_data_dir,
+                db,
+                source,
+                folder_id,
+                copy_source,
+                text.chars().count(),
+            );
         }
 
         // 2. 创建文档（先写纯文本 HTML，拿到 note_id 后保存图片并更新为交错 HTML）
@@ -358,6 +386,127 @@ impl PdfService {
             warnings: Vec::new(),
             extraction: "text".to_string(),
         })
+    }
+
+    /// 手动导入扫描件时 OCR 的页数上限（防止几百页 PDF 长时间卡住导入）。
+    #[cfg(desktop)]
+    const MANUAL_OCR_MAX_PAGES: usize = 500;
+
+    /// 扫描件导入：本地 OCR 引擎识别每一页，只写入合并后的 OCR 文本。
+    ///
+    /// 刻意不保留每页整图：扫描件的页面图信息量低且体积大，正文只留可检索文本；
+    /// 需要对照原页时仍可通过关联的源 PDF 打开。
+    #[cfg(desktop)]
+    fn import_scanned_with_ocr(
+        app_data_dir: &Path,
+        db: &Database,
+        source: &Path,
+        folder_id: Option<i64>,
+        copy_source: bool,
+        text_chars: usize,
+    ) -> Result<PdfImportOutcome, AppError> {
+        if !crate::services::ocr::is_available() {
+            return Err(AppError::Custom(format!(
+                "PDF 抽出文字过少（仅 {text_chars} 字），判定为扫描件 / 图片型 PDF，但本地 OCR 引擎不可用（安装包可能未内置 OCR 组件）。请安装完整版，或先用 Adobe Acrobat、ABBYY、mineru 等工具转成可搜索文本后再导入。"
+            )));
+        }
+
+        let mut warnings = Vec::new();
+        let scratch = Self::ocr_scanned_pdf(source, &mut warnings)?;
+        let title = Self::note_title(source);
+        let text_html = Self::ocr_pages_html(&scratch.pages);
+        let note = db.create_note(&NoteInput {
+            title,
+            content: text_html,
+            folder_id,
+        })?;
+
+        if copy_source {
+            Self::attach_pdf(app_data_dir, db, source, note.id)?;
+        }
+
+        let note = db
+            .get_note(note.id)?
+            .ok_or_else(|| AppError::NotFound("刚创建的文档查询失败".into()))?;
+        Ok(PdfImportOutcome {
+            note,
+            image_count: 0,
+            warnings,
+            extraction: "ocr".to_string(),
+        })
+    }
+
+    /// 渲染每一页 → OCR；临时 PNG 由 `OcrScratch` 在离开作用域时整目录删除。
+    #[cfg(desktop)]
+    fn ocr_scanned_pdf(
+        source: &Path,
+        warnings: &mut Vec<String>,
+    ) -> Result<OcrScratch, AppError> {
+        let dir = std::env::temp_dir().join(format!(
+            "kb_pdf_ocr_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let pngs = render_pdf_to_pngs(source, &dir, Self::MANUAL_OCR_MAX_PAGES)
+            .map_err(AppError::Custom)?;
+        if pngs.is_empty() {
+            return Err(AppError::Custom("PDF 没有可渲染的页面".into()));
+        }
+        if pngs.len() >= Self::MANUAL_OCR_MAX_PAGES {
+            warnings.push(format!(
+                "PDF 页数达到上限，仅识别前 {} 页",
+                Self::MANUAL_OCR_MAX_PAGES
+            ));
+        }
+
+        let mut pages = Vec::new();
+        let mut total_chars = 0usize;
+        for (index, png) in pngs.iter().enumerate() {
+            match crate::services::ocr::recognize_image(png) {
+                Ok(text) => {
+                    // 逐行识别结果先合并成自然段，避免正文里一行一个 <br/>。
+                    let merged = merge_ocr_lines(&text);
+                    total_chars += merged.chars().count();
+                    pages.push(OcrPage {
+                        page: index + 1,
+                        text: merged,
+                        png: png.clone(),
+                    });
+                }
+                Err(e) => {
+                    warnings.push(format!("第 {} 页 OCR 失败: {e}", index + 1));
+                    pages.push(OcrPage {
+                        page: index + 1,
+                        text: String::new(),
+                        png: png.clone(),
+                    });
+                }
+            }
+        }
+
+        if total_chars < 20 {
+            return Err(AppError::Custom(
+                "OCR 未能识别出有效文字（扫描质量过低、页面空白或语言不受支持）。建议提高扫描分辨率，或改用 Adobe Acrobat / ABBYY / mineru 等工具预先转换。".into(),
+            ));
+        }
+        Ok(OcrScratch { dir, pages })
+    }
+
+    /// 组装扫描件正文：多页之间用分页线隔开，页面正文为合并后的 OCR 段落。
+    #[cfg(desktop)]
+    fn ocr_pages_html(pages: &[OcrPage]) -> String {
+        let mut out = String::new();
+        let multi_page = pages.len() > 1;
+        for page in pages {
+            if multi_page {
+                out.push_str(&format!("<hr data-pdf-page=\"{}\" />\n", page.page));
+            }
+            if !page.text.trim().is_empty() {
+                out.push_str(&text_to_simple_html(&page.text));
+                out.push('\n');
+            }
+        }
+        out
     }
 
     fn note_title(source: &Path) -> String {
@@ -902,6 +1051,34 @@ fn collapse_blank_lines(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn ocr_pages_html_interleaves_pages_and_images() {
+        let pages = vec![
+            OcrPage {
+                page: 1,
+                text: "第一页内容".into(),
+                png: PathBuf::new(),
+            },
+            OcrPage {
+                page: 2,
+                text: String::new(),
+                png: PathBuf::new(),
+            },
+        ];
+        let mut paths = HashMap::new();
+        paths.insert(1usize, "images/9/pdf-p0001.png".to_string());
+        let html = PdfService::ocr_pages_html(&pages, &paths, true);
+        assert!(html.contains("<hr data-pdf-page=\"1\" />"), "{html}");
+        assert!(html.contains("<p>第一页内容</p>"), "{html}");
+        assert!(
+            html.contains("kb-asset://images/9/pdf-p0001.png"),
+            "{html}"
+        );
+        // 第 2 页没有图，也应保留分页线
+        assert!(html.contains("<hr data-pdf-page=\"2\" />"), "{html}");
+    }
 
     #[test]
     fn pua_at_line_start_becomes_bullet() {

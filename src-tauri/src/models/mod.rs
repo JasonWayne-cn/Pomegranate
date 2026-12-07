@@ -601,8 +601,12 @@ pub struct AiConversation {
     pub agent_tool_timeout: i64,
     /// 是否启用外部 MCP 工具
     pub agent_mcp_enabled: bool,
-    /// RAG 检索范围限定到某文件夹（含所有子孙文件夹）；None = 全库
+    /// 兼容字段：RAG 范围的首个文件夹（旧单选取值）；None = 全库。
+    /// 新逻辑以 `scope_folder_ids` 为准，这里保留给旧前端/旧数据读取。
     pub scope_folder_id: Option<i64>,
+    /// RAG 检索范围限定的文件夹列表（每个均含所有子孙文件夹）；空 = 全库
+    #[serde(default)]
+    pub scope_folder_ids: Vec<i64>,
     /// 角色预设（提示词库 prompt_templates.id）；None = 默认助手
     pub preset_id: Option<i64>,
     /// 是否置顶（置顶会话列表永远排在前面，见 v93 迁移）
@@ -3114,6 +3118,9 @@ pub struct SyncTypeSettings {
     pub text: bool,
     #[serde(default = "sync_default_true")]
     pub pdf: bool,
+    /// EPUB 电子书（.epub）。旧挂载点 JSON 没有该字段时默认开启。
+    #[serde(default = "sync_default_true")]
+    pub epub: bool,
     #[serde(default = "sync_default_true")]
     pub word: bool,
     #[serde(default = "sync_default_true")]
@@ -3131,6 +3138,7 @@ impl Default for SyncTypeSettings {
         Self {
             text: true,
             pdf: true,
+            epub: true,
             word: true,
             sheet: true,
             slide: true,
@@ -3144,6 +3152,7 @@ impl SyncTypeSettings {
         match category {
             "text" => self.text,
             "pdf" => self.pdf,
+            "epub" => self.epub,
             "word" => self.word,
             "sheet" => self.sheet,
             "slide" => self.slide,

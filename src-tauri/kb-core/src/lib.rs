@@ -1,7 +1,7 @@
 //! kb-core · Knowledge Base MCP Server 共享库
 //!
 //! 抽离自 src-tauri/mcp/src/main.rs，让两个消费方共用同一份工具实现：
-//! - **kb-mcp** binary：跑 stdio MCP server，给 Claude Desktop / Cursor 等外部客户端用
+//! - **pome-mcp** binary：跑 stdio MCP server，给 Claude Desktop / Cursor 等外部客户端用
 //! - **主应用 (knowledge_base)**：在 Tauri 进程内 spawn in-memory MCP server，
 //!   让自家 AI 对话页通过 MCP 协议消费同一套工具
 //!
@@ -89,7 +89,7 @@ impl KbDb {
 
     /// 读 app_config 里的 MCP 工具白名单（key = `mcp_tool_whitelist`，value = JSON 字符串数组）。
     /// 返回要**保留**的工具名集合；缺失 / 空数组 / 解析失败一律返回 `None` = 不过滤（保留全部）。
-    /// 供 sidecar（kb-mcp）与主应用 in-memory server 在构造 KbServer 时裁剪工具集（省 token）。
+    /// 供 sidecar（pome-mcp）与主应用 in-memory server 在构造 KbServer 时裁剪工具集（省 token）。
     pub fn read_tool_whitelist(&self) -> Option<std::collections::HashSet<String>> {
         let conn = self.conn.lock().ok()?;
         let raw: String = conn
@@ -635,7 +635,7 @@ impl KbServer {
     fn ensure_writable(&self) -> Result<(), McpError> {
         if !self.writable {
             return Err(McpError::invalid_params(
-                "kb-mcp 当前是只读模式，无法写入。\
+                "pome-mcp 当前是只读模式，无法写入。\
                  启动时加 --writable 开关后再调用写工具。"
                     .to_string(),
                 None,
@@ -1445,7 +1445,7 @@ impl KbServer {
     }
 }
 
-/// CLI 查询命令（kb-mcp 子命令用，#6）。只读查询，复用 MCP 工具**完全相同**的过滤逻辑
+/// CLI 查询命令（pome-mcp 子命令用，#6）。只读查询，复用 MCP 工具**完全相同**的过滤逻辑
 /// （回收站 / 隐藏 / 加密文档一律不暴露），不重写 SQL。
 pub enum CliQuery {
     /// 全文搜索文档
@@ -1497,7 +1497,7 @@ impl ServerHandler for KbServer {
     fn get_info(&self) -> ServerInfo {
         // 注意：Implementation::from_build_env() 会读 rmcp 自己的 cargo env，必须手动 new
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("kb-mcp", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("pome-mcp", env!("CARGO_PKG_VERSION")))
             .with_protocol_version(ProtocolVersion::V_2024_11_05)
             .with_instructions(format!(
                 "本 MCP server 暴露本地知识库（文档 / 标签 / 双链 / 任务 / 日记 / Prompt / 文件夹）。\
@@ -1638,7 +1638,7 @@ fn fetch_note(conn: &Connection, id: i64) -> Result<Option<NoteDetail>, rusqlite
     }
 
     let safe_content = if is_encrypted {
-        "🔒 已加密文档（kb-mcp 不暴露密文，请在主应用内解锁查看）".to_string()
+        "🔒 已加密文档（pome-mcp 不暴露密文，请在主应用内解锁查看）".to_string()
     } else {
         content
     };

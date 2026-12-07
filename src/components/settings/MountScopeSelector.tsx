@@ -64,7 +64,10 @@ function topmostPaths(keys: string[]): string[] {
 }
 
 interface Props {
-  mountId: number;
+  /** 已存在的挂载点；新增流程尚无 mount id 时改用 rootPath */
+  mountId?: number;
+  /** 新增流程：直接按绝对路径浏览（挂载点还没创建） */
+  rootPath?: string | null;
   value: MountSyncScope;
   onChange: (value: MountSyncScope) => void;
 }
@@ -82,19 +85,36 @@ const MODE_OPTIONS: Array<{ value: MountScopeMode; label: string }> = [
  * - 仅同步选中：勾选 = 同步
  * - 排除选中：勾选 = 排除
  */
-export function MountScopeSelector({ mountId, value, onChange }: Props) {
+export function MountScopeSelector({
+  mountId,
+  rootPath,
+  value,
+  onChange,
+}: Props) {
   const { message } = AntdApp.useApp();
   const [treeData, setTreeData] = useState<ScopeNode[]>([]);
   const [loadedKeys, setLoadedKeys] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
 
+  const listSubdirs = useCallback(
+    (rel?: string) => {
+      if (mountId != null) return mountApi.listSubdirs(mountId, rel);
+      if (rootPath) return mountApi.listSubdirsAt(rootPath, rel);
+      return Promise.resolve([]);
+    },
+    [mountId, rootPath],
+  );
+
   useEffect(() => {
     let alive = true;
     setTreeData([]);
     setLoadedKeys([]);
+    if (mountId == null && !rootPath) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
-    mountApi
-      .listSubdirs(mountId)
+    listSubdirs()
       .then((list) => {
         if (alive) setTreeData(toNodes(list));
       })
@@ -107,20 +127,20 @@ export function MountScopeSelector({ mountId, value, onChange }: Props) {
     return () => {
       alive = false;
     };
-  }, [mountId, message]);
+  }, [listSubdirs, mountId, rootPath, message]);
 
   const loadData = useCallback(
     async (node: TreeDataNode): Promise<void> => {
       const key = String(node.key);
       if (loadedKeys.includes(key)) return;
       try {
-        const list = await mountApi.listSubdirs(mountId, key);
+        const list = await listSubdirs(key);
         setTreeData((previous) => updateChildren(previous, key, toNodes(list)));
       } catch (e) {
         message.error(`读取子文件夹失败：${e}`);
       }
     },
-    [loadedKeys, message, mountId],
+    [loadedKeys, listSubdirs, message],
   );
 
   const sortedChecked = useMemo(

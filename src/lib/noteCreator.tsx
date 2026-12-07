@@ -6,7 +6,16 @@ import { List, Modal, Typography, message } from "antd";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type { NavigateFunction } from "react-router-dom";
 
-import { noteApi, whiteboardApi, importApi, pdfApi, sourceFileApi, tagApi, folderApi } from "./api";
+import {
+  noteApi,
+  whiteboardApi,
+  importApi,
+  pdfApi,
+  epubApi,
+  sourceFileApi,
+  tagApi,
+  folderApi,
+} from "./api";
 import { importWordFiles } from "./wordImport";
 import { confirmMountedDuplicates } from "./mountedImportGuard";
 import { useAppStore } from "@/store";
@@ -269,6 +278,7 @@ export async function importPdfsFlow(
     const ok = results.filter((r) => r.noteId !== null);
     const fail = results.filter((r) => r.noteId === null);
     const totalImages = ok.reduce((sum, r) => sum + r.imageCount, 0);
+    const ocrCount = ok.filter((r) => r.extraction === "ocr").length;
     const warnings = ok.flatMap((r) =>
       r.warnings.map(
         (w) => `${r.sourcePath.split(/[\\/]/).pop()}: ${w}`,
@@ -277,7 +287,7 @@ export async function importPdfsFlow(
     hide();
     if (ok.length > 0) {
       message.success(
-        `成功导入 ${ok.length} 个 PDF${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
+        `成功导入 ${ok.length} 个 PDF${ocrCount > 0 ? `（OCR ${ocrCount} 个扫描件）` : ""}${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
       );
     }
     if (fail.length > 0) {
@@ -301,6 +311,79 @@ export async function importPdfsFlow(
     if (warnings.length > 0) {
       Modal.info({
         title: "PDF 导入提示",
+        content: (
+          <List
+            size="small"
+            dataSource={warnings}
+            renderItem={(w) => (
+              <List.Item>
+                <Typography.Text style={{ fontSize: 12 }}>{w}</Typography.Text>
+              </List.Item>
+            )}
+          />
+        ),
+      });
+    }
+    useAppStore.getState().bumpNotesRefresh();
+    const ids = ok.map((r) => r.noteId).filter((v): v is number => v != null);
+    navigateAfterImport(navigate, ids, []);
+  } catch (e) {
+    hide();
+    message.error(`导入失败: ${e}`);
+  }
+}
+
+/** EPUB 导入流程：按章节合并正文，保留表格与公式，内嵌图片落盘 */
+export async function importEpubsFlow(
+  folderId: number | null,
+  navigate?: NavigateFunction,
+): Promise<void> {
+  const picked = await openDialog({
+    multiple: true,
+    filters: [{ name: "EPUB", extensions: ["epub"] }],
+  });
+  if (!picked) return;
+  const paths = Array.isArray(picked) ? picked : [picked];
+  if (paths.length === 0) return;
+  if (!(await confirmMountedDuplicates(paths, navigate))) return;
+  const hide = message.loading(`正在导入 ${paths.length} 个 EPUB...`, 0);
+  try {
+    const results = await epubApi.importEpubs(paths, folderId);
+    const ok = results.filter((r) => r.noteId !== null);
+    const fail = results.filter((r) => r.noteId === null);
+    const totalImages = ok.reduce((sum, r) => sum + r.imageCount, 0);
+    const warnings = ok.flatMap((r) =>
+      r.warnings.map(
+        (w) => `${r.sourcePath.split(/[\\/]/).pop()}: ${w}`,
+      ),
+    );
+    hide();
+    if (ok.length > 0) {
+      message.success(
+        `成功导入 ${ok.length} 个 EPUB${totalImages > 0 ? `，保留 ${totalImages} 张图片` : ""}`,
+      );
+    }
+    if (fail.length > 0) {
+      Modal.warning({
+        title: `${fail.length} 个 EPUB 导入失败`,
+        content: (
+          <List
+            size="small"
+            dataSource={fail}
+            renderItem={(r) => (
+              <List.Item>
+                <Typography.Text type="danger" style={{ fontSize: 12 }}>
+                  {r.sourcePath.split(/[\\/]/).pop()}: {r.error}
+                </Typography.Text>
+              </List.Item>
+            )}
+          />
+        ),
+      });
+    }
+    if (warnings.length > 0) {
+      Modal.info({
+        title: "EPUB 导入提示",
         content: (
           <List
             size="small"

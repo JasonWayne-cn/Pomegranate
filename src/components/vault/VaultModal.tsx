@@ -16,6 +16,11 @@ interface VaultModalProps {
   open: boolean;
   /** 打开时预期的动作：setup（首次设置）或 unlock（已设置时解锁） */
   mode: "setup" | "unlock";
+  /**
+   * 打开原因：access = 查看 / 编辑加密文档；encrypt = 继续切换当前文档的加密态。
+   * 只影响提示文案，解锁成功后由调用方决定后续动作。
+   */
+  intent?: "access" | "encrypt";
   onClose: () => void;
   /** 成功 setup 或 unlock 后回调（vault 已解锁） */
   onSuccess?: () => void;
@@ -30,7 +35,13 @@ interface VaultModalProps {
  *
  * 不处理"更换密码"流程（v1 不做，T-007b 再加）。
  */
-export function VaultModal({ open, mode, onClose, onSuccess }: VaultModalProps) {
+export function VaultModal({
+  open,
+  mode,
+  intent = "access",
+  onClose,
+  onSuccess,
+}: VaultModalProps) {
   const { token } = antdTheme.useToken();
   const [password, setPassword] = useState("");
   const [password2, setPassword2] = useState("");
@@ -204,7 +215,11 @@ export function VaultModal({ open, mode, onClose, onSuccess }: VaultModalProps) 
             type="info"
             showIcon
             icon={<Lock size={16} />}
-            message="本会话未解锁。输入主密码以查看 / 编辑加密文档。"
+            message={
+              intent === "encrypt"
+                ? "本会话未解锁。输入主密码后将继续处理此文档的加密状态。"
+                : "本会话未解锁。输入主密码以查看 / 编辑加密文档。"
+            }
           />
           <Input.Password
             value={password}

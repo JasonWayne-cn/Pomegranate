@@ -181,11 +181,13 @@ export async function exportFolderAsTree(
 const MERGE_FILTERS: Record<MergeFormat, { name: string; extensions: string[] }> = {
   markdown: { name: "Markdown", extensions: ["md"] },
   html: { name: "HTML", extensions: ["html", "htm"] },
+  epub: { name: "EPUB", extensions: ["epub"] },
   word: { name: "Word", extensions: ["docx"] },
 };
 const MERGE_EXT: Record<MergeFormat, string> = {
   markdown: "md",
   html: "html",
+  epub: "epub",
   word: "docx",
 };
 

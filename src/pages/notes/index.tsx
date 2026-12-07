@@ -125,6 +125,7 @@ type ViewMode = "list" | "card" | "timeline";
 const NOTE_FILE_FILTERS = [
   { value: "text", label: "原生/文本（.md, .txt）" },
   { value: "pdf", label: "PDF 文件（.pdf）" },
+  { value: "epub", label: "EPUB 电子书（.epub）" },
   { value: "word", label: "Word 文件（.docx, .doc, .docm）" },
   { value: "sheet", label: "Excel 表格（.xlsx, .xls, .csv 等）" },
   { value: "slide", label: "PowerPoint 文件（.pptx, .pptm）" },
@@ -145,6 +146,8 @@ function fileTypeLabel(sourceType: string | null | undefined): string {
       return "TXT";
     case "pdf":
       return "PDF";
+    case "epub":
+      return "EPUB";
     case "docx":
     case "docm":
     case "doc":
@@ -669,6 +672,7 @@ function DesktopNoteListPage() {
               case "pdf":
                 migrated.add("pdf");
                 break;
+              case "epub":
               case "word":
               case "sheet":
               case "slide":
@@ -1270,6 +1274,42 @@ function DesktopNoteListPage() {
       });
     } catch (e) {
       message.error(`导出 HTML 失败: ${e}`);
+    }
+  }, []);
+
+  /** 单条 EPUB 导出（公式转 MathML，图片拆为独立资源） */
+  const handleExportEpubSingle = useCallback(async (record: Note) => {
+    const safeName = record.title.replace(/[/\\:*?"<>|]/g, "_").trim() || "未命名";
+    const filePath = await save({
+      defaultPath: `${safeName}.epub`,
+      filters: [{ name: "EPUB", extensions: ["epub"] }],
+    });
+    if (!filePath) return;
+    try {
+      const result = await exportApi.exportSingleToEpub(record.id, filePath);
+      const parts = [
+        `${result.chapters} 章`,
+        result.imagesEmbedded > 0 ? `图片 ${result.imagesEmbedded} 张` : "",
+        result.mathConverted > 0 ? `公式 ${result.mathConverted} 个` : "",
+        result.mathFailed > 0 ? `${result.mathFailed} 个公式降级为文本` : "",
+        result.imagesMissing > 0 ? `${result.imagesMissing} 张图片缺失` : "",
+      ].filter(Boolean);
+      Modal.success({
+        title: "导出 EPUB 成功",
+        content: (
+          <div>
+            <p style={{ marginBottom: 4 }}>{parts.join("，")}，文件：</p>
+            <p style={{ fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
+              {result.filePath}
+            </p>
+          </div>
+        ),
+        okText: "打开所在文件夹",
+        onOk: () => revealItemInDir(result.filePath).catch(() => {}),
+        closable: true,
+      });
+    } catch (e) {
+      message.error(`导出 EPUB 失败: ${e}`);
     }
   }, []);
 
@@ -2302,6 +2342,11 @@ function DesktopNoteListPage() {
                                               key: "html",
                                               label: "导出为 HTML (单文件)",
                                               onClick: () => runAfterMenuClose(() => void handleExportHtmlSingle(note)),
+                                            },
+                                            {
+                                              key: "epub",
+                                              label: "导出为 EPUB (.epub)",
+                                              onClick: () => runAfterMenuClose(() => void handleExportEpubSingle(note)),
                                             },
                                           ],
                                         }}

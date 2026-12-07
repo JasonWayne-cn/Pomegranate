@@ -51,6 +51,15 @@ pub fn mount_list_subdirs(
         .map_err(|e| e.to_string())
 }
 
+/// 添加挂载点前按绝对路径浏览子文件夹（新增弹窗里选同步范围用，尚无 mount id）。
+#[tauri::command(async)]
+pub fn mount_list_subdirs_at(
+    root_path: String,
+    rel_path: Option<String>,
+) -> Result<Vec<MountSubdir>, String> {
+    MountService::list_subdirs_at(&root_path, rel_path.as_deref()).map_err(|e| e.to_string())
+}
+
 /// 删除挂载点。`detach=true` 保留影子文档并转为本地文档
 #[tauri::command]
 pub fn mount_remove(

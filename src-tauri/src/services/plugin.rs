@@ -213,10 +213,10 @@ fn readme_template(name: &str) -> String {
 ## 想读写知识库内容？
 
 插件读写文档有两条路：
-- 让插件**调用 `kb-mcp` CLI**（`kb-mcp --db-path <app.db> search "关键词"` 等）拿 JSON；
+- 让插件**调用 `pome-mcp` CLI**（`pome-mcp --db-path <app.db> search "关键词"` 等）拿 JSON；
 - 或在插件里直接打开 app.db（只读）查询（注意并发与 schema 兼容）。
 
-> 建议优先用 `kb-mcp` CLI，schema 变动时不易出错。
+> 建议优先用 `pome-mcp` CLI，schema 变动时不易出错。
 "#
     )
 }

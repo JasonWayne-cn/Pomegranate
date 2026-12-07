@@ -35,6 +35,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { mountApi } from "@/lib/api";
 import { formatOf } from "@/lib/office/formats";
 import { SyncTypeFields } from "@/components/settings/SyncTypeFields";
+import { MountScopeSelector } from "@/components/settings/MountScopeSelector";
 import { buildFlatList, buildTree } from "@/components/mounts/mountTree";
 import type {
   ExternalEntry,
@@ -43,7 +44,14 @@ import type {
   ExternalMountUpdate,
   ExternalSyncState,
   MountScanProgress,
+  MountSyncScope,
 } from "@/types";
+
+const DEFAULT_SCOPE: MountSyncScope = {
+  mode: "all",
+  paths: [],
+  rootFiles: true,
+};
 
 /** Windows canonicalize 会带 \\?\ 前缀，展示时去掉 */
 function displayPath(path: string): string {
@@ -62,10 +70,13 @@ export default function MountsPage() {
   const [progress, setProgress] = useState<MountScanProgress | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [form] = Form.useForm<ExternalMountInput>();
+  const [addScope, setAddScope] = useState<MountSyncScope>(DEFAULT_SCOPE);
+  const addRootPath = Form.useWatch("rootPath", form);
   const [editOpen, setEditOpen] = useState(false);
   const [editingMount, setEditingMount] = useState<ExternalMount | null>(null);
   const [editEntries, setEditEntries] = useState<ExternalEntry[]>([]);
   const [editForm] = Form.useForm<ExternalMountUpdate>();
+  const [editScope, setEditScope] = useState<MountSyncScope>(DEFAULT_SCOPE);
   const [entryFilter, setEntryFilter] = useState<"all" | ExternalSyncState>("all");
   // 文档列表展示风格：false = 原始树形，true = 扁平列表
   const [flatView, setFlatView] = useState(false);
@@ -168,6 +179,7 @@ export default function MountsPage() {
         dailyMode: false,
         scanInterval: 600,
       });
+      setAddScope(DEFAULT_SCOPE);
       setAddOpen(true);
     } catch (e) {
       message.error(`选择目录失败: ${e}`);
@@ -175,12 +187,23 @@ export default function MountsPage() {
   }
 
   async function submitAdd() {
+    if (
+      addScope.mode === "include" &&
+      addScope.paths.length === 0 &&
+      !addScope.rootFiles
+    ) {
+      message.error(
+        "白名单模式至少选择一个子文件夹，或开启「同步根目录直属文件」。",
+      );
+      return;
+    }
     try {
       const values = await form.validateFields();
-      const mount = await mountApi.add(values);
+      const mount = await mountApi.add({ ...values, syncScope: addScope });
       message.success(`已挂载「${mount.name}」，开始建立索引…`);
       setAddOpen(false);
       form.resetFields();
+      setAddScope(DEFAULT_SCOPE);
       await loadMounts();
       setActiveMountId(mount.id);
       await runScan(mount.id);
@@ -192,6 +215,7 @@ export default function MountsPage() {
 
   async function openEdit(m: ExternalMount) {
     setEditingMount(m);
+    setEditScope(m.syncScope ?? DEFAULT_SCOPE);
     editForm.setFieldsValue({
       name: m.name,
       readOnly: m.readOnly,
@@ -218,22 +242,35 @@ export default function MountsPage() {
   async function submitEdit() {
     if (!editingMount) return;
     const mount = editingMount;
+    if (
+      editScope.mode === "include" &&
+      editScope.paths.length === 0 &&
+      !editScope.rootFiles
+    ) {
+      message.error(
+        "白名单模式至少选择一个子文件夹，或开启「同步根目录直属文件」。",
+      );
+      return;
+    }
     try {
       const values = await editForm.validateFields();
-      await mountApi.update(mount.id, values);
+      const scopeChanged =
+        JSON.stringify(mount.syncScope ?? DEFAULT_SCOPE) !==
+        JSON.stringify(editScope);
+      await mountApi.update(mount.id, { ...values, syncScope: editScope });
       message.success("同步设置已更新");
       setEditOpen(false);
       setEditingMount(null);
       await loadMounts(true);
 
-      // 新开启的类型需要立即扫描一次，否则要等下一轮轮询
+      // 新开启的类型或新纳入的文件夹需要立即扫描一次，否则要等下一轮轮询
       const after = values.syncTypes;
       const enabledAdded =
         after &&
         (Object.keys(after) as Array<keyof typeof after>).some(
           (key) => after[key] && !mount.syncTypes[key],
         );
-      if (enabledAdded) void runScan(mount.id);
+      if (enabledAdded || scopeChanged) void runScan(mount.id);
     } catch (e) {
       if (e && typeof e === "object" && "errorFields" in e) return;
       message.error(`保存失败: ${e}`);
@@ -388,6 +425,7 @@ export default function MountsPage() {
     const labels: string[] = [];
     if (m.syncTypes.text) labels.push("文本");
     if (m.syncTypes.pdf) labels.push("PDF");
+    if (m.syncTypes.epub) labels.push("EPUB");
     if (m.syncTypes.word) labels.push("Word");
     if (m.syncTypes.slide) labels.push("演示文稿");
     if (m.syncTypes.sheet) labels.push("表格");
@@ -636,10 +674,14 @@ export default function MountsPage() {
         width={620}
         open={addOpen}
         onOk={submitAdd}
-        onCancel={() => setAddOpen(false)}
+        onCancel={() => {
+          setAddOpen(false);
+          setAddScope(DEFAULT_SCOPE);
+        }}
         okText="挂载并扫描"
         cancelText="取消"
         destroyOnClose
+        styles={{ body: { maxHeight: "70vh", overflowY: "auto" } }}
       >
         <Form
           form={form}
@@ -652,6 +694,7 @@ export default function MountsPage() {
             syncTypes: {
               text: true,
               pdf: true,
+              epub: true,
               word: true,
               slide: true,
               sheet: true,
@@ -689,9 +732,14 @@ export default function MountsPage() {
             <div className="mb-2 text-sm">同步文件类型</div>
             <SyncTypeFields />
             <div className="mt-2 text-xs opacity-60">
-              关闭的类型不会扫描新文件；已索引文档可在创建后的「设置」中查看。
+              关闭的类型不会扫描新文件；可在下方设置子文件夹同步范围（白名单 / 黑名单），首次扫描即生效。
             </div>
           </div>
+          <MountScopeSelector
+            rootPath={addRootPath ?? null}
+            value={addScope}
+            onChange={setAddScope}
+          />
           <Space size="large">
             <Form.Item
               name="readOnly"
@@ -762,6 +810,13 @@ export default function MountsPage() {
               关闭类型后已索引的文档会保留，但停止同步；重新开启后会在下一次扫描时恢复。
             </div>
           </div>
+          {editingMount && (
+            <MountScopeSelector
+              mountId={editingMount.id}
+              value={editScope}
+              onChange={setEditScope}
+            />
+          )}
           <Space size="large">
             <Form.Item
               name="readOnly"

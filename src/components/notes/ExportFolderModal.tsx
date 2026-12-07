@@ -121,11 +121,12 @@ export function ExportFolderModal({ target, onClose }: Props) {
                 { label: "Markdown", value: "markdown" },
                 { label: "Word (.docx)", value: "word" },
                 { label: "HTML", value: "html" },
+                { label: "EPUB (.epub)", value: "epub" },
               ]}
             />
           ) : (
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              保留目录结构时固定导出 Markdown；要 Word / HTML 请选「合并为单个文件」。
+              保留目录结构时固定导出 Markdown；要 Word / HTML / EPUB 请选「合并为单个文件」。
             </Typography.Text>
           )}
         </Field>

@@ -564,6 +564,22 @@ html[data-os="mac"] .app-focus-mode .editor-topbar {
   align-items: start;
 }
 
+/* 笔记编辑页：把滚动层从 .editor-body 下移到正文主列。
+   .editor-body 此时只是布局容器（正文 | 分隔条 | 大纲），
+   文档的垂直滚动条因此落在大纲左侧，而不是整页最右缘。 */
+.editor-body--scroll-main {
+  overflow: hidden;
+}
+.editor-body--scroll-main .editor-main-col {
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.editor-body--scroll-main[data-outline="on"] {
+  align-items: stretch;
+}
+
 
 .editor-content-area {
   /* 底部 10vh 空白：兼顾大纲跳转的 scrollIntoView 余量与视觉紧凑感；
@@ -732,11 +748,16 @@ html[data-os="mac"] .app-focus-mode .editor-topbar {
   flex-shrink: 0;
 }
 
-.editor-title .ant-input {
-  font-size: 28px !important;
+/* 标题输入框：字号与正文一级标题（1.875em）一致，并跟随编辑区字号缩放。
+   注意 className 挂在 input 元素本身，选择器不能再写成 `.editor-title .ant-input`。 */
+.editor-title {
+  font-size: calc(var(--editor-font-size, 15px) * 1.875) !important;
   font-weight: 700 !important;
   padding: 12px 0 !important;
-  line-height: 1.4 !important;
+  line-height: 1.3 !important;
+  /* TextArea autoSize：长标题自动折行并随内容增高，禁用右下角手动 resize */
+  resize: none;
+  display: block;
 }
 
 
@@ -3010,4 +3031,224 @@ main.ant-layout-content:has(.kb-home) {
   box-sizing: border-box;
   padding-left: 8mm;
   padding-right: 8mm;
+}
+
+/* ═══════════════════════════════════════════════════════════
+   标签页（对齐 KB）：页头 + 左「关联文档」+ 右「编辑标签」
+   ═══════════════════════════════════════════════════════════ */
+.kb-tags-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.kb-tag-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.kb-tag-head h1 {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--kb-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-tag-sub {
+  margin-top: 1px;
+  font-size: 12.5px;
+  color: var(--kb-text-secondary);
+}
+.kb-tag-ico {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 11px;
+  color: var(--kb-primary);
+  background: var(--kb-primary-light);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, currentColor 32%, transparent);
+}
+.kb-danger-soft.ant-btn {
+  border: none;
+  color: var(--ant-color-error, #f5222d) !important;
+  background: color-mix(in srgb, var(--ant-color-error, #f5222d) 10%, transparent) !important;
+  font-weight: 600;
+}
+.kb-danger-soft.ant-btn:hover {
+  background: color-mix(in srgb, var(--ant-color-error, #f5222d) 16%, transparent) !important;
+}
+.kb-bar-btn-p.ant-btn {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.kb-tags-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .kb-tags-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.kb-cards-panel {
+  border-radius: 14px;
+  background: var(--kb-bg-raised, #fff);
+  box-shadow: inset 0 0 0 1px var(--kb-border);
+}
+.kb-card-stat-ico {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--kb-primary);
+  background: var(--kb-primary-light);
+}
+.kb-cl-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 46px;
+  padding: 0 4px 0 12px;
+}
+.kb-cl-head > b {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--kb-text-primary);
+}
+.kb-cl-count {
+  font-size: 12px;
+  color: var(--kb-text-secondary);
+}
+.kb-tag-notes {
+  padding: 0 6px 8px;
+}
+.kb-sr-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--kb-border);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+.kb-sr-row:hover {
+  background: var(--kb-bg-hover);
+}
+.kb-sr-ico {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--kb-primary);
+  background: var(--kb-primary-light);
+}
+.kb-sr-main {
+  flex: 1;
+  min-width: 0;
+}
+.kb-sr-title {
+  font-size: 13.5px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--kb-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-sr-snippet {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--kb-text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.kb-sr-snippet.is-one {
+  -webkit-line-clamp: 1;
+  color: var(--kb-text-secondary);
+}
+.kb-sr-time {
+  flex: none;
+  min-width: 64px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--kb-text-secondary);
+  white-space: nowrap;
+}
+.kb-qc {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 0 18px 16px;
+}
+.kb-qc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 46px;
+  margin: 0 0 -10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--kb-text-primary);
+}
+.kb-qc-ico {
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 8px;
+  color: var(--kb-primary);
+  background: var(--kb-primary-light);
+}
+.kb-rv-lb {
+  font-size: 12px;
+  color: var(--kb-text-secondary);
+}
+.kb-tag-edit .kb-rv-lb {
+  margin-top: 0;
+}
+.kb-tag-tip {
+  margin: -6px 0 0;
+  font-size: 12px;
+  color: var(--kb-text-tertiary);
+}
+.kb-tag-edit input.ant-input,
+.kb-tag-edit .ant-select {
+  height: 32px;
+}
+.kb-tag-edit .ant-btn-block {
+  height: 30px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+/* 禁用态不要白字：浅色主题下白字落在浅底上几乎看不见 */
+.kb-tag-edit .ant-btn-primary:disabled,
+.kb-tag-edit .ant-btn-primary.ant-btn-disabled {
+  color: var(--kb-text-tertiary) !important;
+  background: var(--kb-bg-hover) !important;
+  border-color: transparent !important;
+}
+.kb-tag-edit .flex-wrap > div {
+  width: 24px !important;
+  height: 24px !important;
+  border-radius: 7px !important;
 }

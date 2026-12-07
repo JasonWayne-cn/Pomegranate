@@ -15,6 +15,7 @@ pub mod embedding;
 pub mod component;
 pub mod dataview;
 pub mod diagnostics;
+pub mod epub;
 pub mod excel_import;
 pub mod export;
 pub mod extension;

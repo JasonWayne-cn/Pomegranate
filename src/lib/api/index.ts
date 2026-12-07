@@ -92,6 +92,7 @@ import type {
   DailyConvertOptions,
   DailyConvertResult,
   PdfImportResult,
+  EpubImportResult,
   ExcelImportResult,
   NoteTagBrief,
   DocConverter,
@@ -154,6 +155,7 @@ import type {
   MigrationMarker,
   WordExportResult,
   HtmlExportResult,
+  EpubExportResult,
   MergeExportResult,
   MergeFormat,
   ShortcutBinding,
@@ -308,6 +310,13 @@ export const pdfApi = {
   /** 获取文档关联 PDF 的绝对路径（无则返回 null） */
   getAbsolutePath: (noteId: number) =>
     invoke<string | null>("get_pdf_absolute_path", { noteId }),
+};
+
+/** EPUB 导入 API：按 spine 合并章节，保留表格与 MathML 公式，抽出图片 */
+export const epubApi = {
+  /** 批量导入 EPUB 为文档，返回每条结果（含错误、图片数量与警告） */
+  importEpubs: (paths: string[], folderId?: number | null) =>
+    invoke<EpubImportResult[]>("import_epubs", { paths, folderId }),
 };
 
 /** Excel / ODS / CSV 导入 API（仅桌面端；移动端未注册该 command） */
@@ -1158,11 +1167,11 @@ export const aiChatApi = {
       conversationId,
       noteIds,
     }),
-  /** 设置/清除对话的 RAG 文件夹范围；scopeFolderId 传 null 清除（恢复全库） */
-  setScopeFolder: (conversationId: number, scopeFolderId: number | null) =>
+  /** 设置/清除对话的 RAG 文件夹范围（可多选）；传空数组清除（恢复全库） */
+  setScopeFolders: (conversationId: number, scopeFolderIds: number[]) =>
     invoke<void>("set_ai_conversation_scope_folder", {
       conversationId,
-      scopeFolderId,
+      scopeFolderIds,
     }),
   /**
    * 设置/清除对话的角色预设（提示词库里的一条）；presetId 传 null 取消角色。
@@ -1263,6 +1272,12 @@ export const mountApi = {
   listSubdirs: (mountId: number, relPath?: string | null) =>
     invoke<MountSubdir[]>("mount_list_subdirs", {
       mountId,
+      relPath: relPath ?? null,
+    }),
+  /** 添加挂载点前按绝对路径浏览子文件夹（尚无 mount id） */
+  listSubdirsAt: (rootPath: string, relPath?: string | null) =>
+    invoke<MountSubdir[]>("mount_list_subdirs_at", {
+      rootPath,
       relPath: relPath ?? null,
     }),
   add: (input: ExternalMountInput) =>
@@ -1431,6 +1446,9 @@ export const exportApi = {
       bodyHtml,
       fonts: currentExportFonts(),
     }),
+  /** 导出单条文档为 EPUB 3（公式转 MathML，图片拆为独立资源） */
+  exportSingleToEpub: (id: number, targetPath: string) =>
+    invoke<EpubExportResult>("export_single_note_to_epub", { id, targetPath }),
   /** R-005 渲染文档为 HTML 字符串（不写文件），供前端 iframe 打印为 PDF。
    *  返回的 HTML 与 exportSingleToHtml 同构：图片已 inline 为 base64，自包含。 */
   renderHtmlForPdf: (id: number) =>

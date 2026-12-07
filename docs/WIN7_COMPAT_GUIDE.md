@@ -31,7 +31,7 @@ src-tauri/target/release/bundle/nsis/
 
 ```
 shim DLL（win7rt / win7synch / WinRT）
-  → kb-mcp sidecar（win7-compat）
+  → pome-mcp sidecar（win7-compat）
   → tauri build --features win7-compat
       beforeBundleCommand:
         patch-win7-pe.mjs      # 结构化 PE 补丁
@@ -66,7 +66,7 @@ Win7 实机冒烟：
 
 ```bash
 node scripts/win7-smoke.mjs --app "C:\Program Files\Pomegranate\Pomegranate.exe" ^
-  --sidecar "C:\Program Files\Pomegranate\kb-mcp.exe"
+  --sidecar "C:\Program Files\Pomegranate\pome-mcp.exe"
 ```
 
 ## 常见启动错误
@@ -84,7 +84,7 @@ node scripts/win7-smoke.mjs --app "C:\Program Files\Pomegranate\Pomegranate.exe"
 
 | 文件 | 作用 |
 |------|------|
-| `src-tauri/win7-shims/` | 主应用与 kb-mcp 共享的 Rust stub |
+| `src-tauri/win7-shims/` | 主应用与 pome-mcp 共享的 Rust stub |
 | `src-tauri/win7_winrt_shim/` | WinRT shim + `win7rt.dll` |
 | `src-tauri/win7_synch_shim/` | `win7synch.dll` |
 | `scripts/build-win7.mjs` | 双产物构建流水线 |

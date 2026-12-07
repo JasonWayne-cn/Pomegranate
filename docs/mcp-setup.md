@@ -1,10 +1,10 @@
-# kb-mcp · 把知识库接到 Claude Desktop / Cursor
+# pome-mcp · 把知识库接到 Claude Desktop / Cursor
 
-`kb-mcp` 是一个独立的 MCP（Model Context Protocol）Server sidecar。它把本地知识库以 stdio MCP 协议暴露出来，让 Claude Desktop / Cursor / Cherry Studio 等任何兼容 MCP 的 LLM 客户端都能直接搜索、读取你的笔记。
+`pome-mcp` 是一个独立的 MCP（Model Context Protocol）Server sidecar。它把本地知识库以 stdio MCP 协议暴露出来，让 Claude Desktop / Cursor / Cherry Studio 等任何兼容 MCP 的 LLM 客户端都能直接搜索、读取你的笔记。
 
 ## 它是什么
 
-- **完全独立的 binary** —— 不是 Tauri 主应用的一部分；编译后是单文件 `kb-mcp.exe`（Windows）/ `kb-mcp`（macOS/Linux）
+- **完全独立的 binary** —— 不是 Tauri 主应用的一部分；编译后是单文件 `pome-mcp.exe`（Windows）/ `pome-mcp`（macOS/Linux）
 - **只读 SQLite** —— 直接打开主应用的 `app.db`，不写入，不抢锁；与主应用同时运行无冲突（依赖 WAL 模式）
 - **隐私默认安全** —— 自动过滤回收站 / 隐藏 / 加密笔记，不会把这些内容暴露给 LLM
 
@@ -43,11 +43,11 @@ pnpm build:mcp           # release 模式（推荐）
 pnpm build:mcp:debug     # debug 模式（编译快）
 ```
 
-产物路径：`src-tauri/binaries/kb-mcp-<host-triple>.exe`
+产物路径：`src-tauri/binaries/pome-mcp-<host-triple>.exe`
 
-例如 Windows x64 上是 `src-tauri/binaries/kb-mcp-x86_64-pc-windows-msvc.exe`。
+例如 Windows x64 上是 `src-tauri/binaries/pome-mcp-x86_64-pc-windows-msvc.exe`。
 
-> ⚠️ 直接 `cargo build -p kb-mcp` 也行，但产物在 `target/release/kb-mcp.exe`，
+> ⚠️ 直接 `cargo build -p pome-mcp` 也行，但产物在 `target/release/pome-mcp.exe`，
 > Tauri 打包不会自动带上。`pnpm build:mcp` 会同时复制到 `binaries/` 让 Tauri externalBin
 > 在下次 `pnpm tauri build` 时把它带进安装包。
 
@@ -69,7 +69,7 @@ pnpm build:mcp:debug     # debug 模式（编译快）
 {
   "mcpServers": {
     "knowledge-base": {
-      "command": "C:\\full\\path\\to\\kb-mcp.exe",
+      "command": "C:\\full\\path\\to\\pome-mcp.exe",
       "args": [
         "--db-path",
         "C:\\Users\\YOUR_NAME\\AppData\\Roaming\\edu.bit.inb\\app.db"
@@ -94,7 +94,7 @@ pnpm build:mcp:debug     # debug 模式（编译快）
 {
   "mcpServers": {
     "knowledge-base": {
-      "command": "C:/full/path/to/kb-mcp.exe",
+      "command": "C:/full/path/to/pome-mcp.exe",
       "args": ["--db-path", "C:/Users/YOUR_NAME/AppData/Roaming/edu.bit.inb/app.db"]
     }
   }
@@ -103,7 +103,7 @@ pnpm build:mcp:debug     # debug 模式（编译快）
 
 ## 接入 Cherry Studio
 
-设置 → MCP 服务器 → 添加 → 选 stdio → 命令填 `kb-mcp.exe` 全路径，参数填 `--db-path <db 全路径>`。
+设置 → MCP 服务器 → 添加 → 选 stdio → 命令填 `pome-mcp.exe` 全路径，参数填 `--db-path <db 全路径>`。
 
 ## 自检 / 调试
 
@@ -128,7 +128,7 @@ bash src-tauri/mcp/test-handshake.sh
 
 ### sidecar 会写数据吗
 
-不会。`kb-mcp` 用 `SQLITE_OPEN_READ_ONLY` 打开数据库，从代码层面禁止任何 INSERT/UPDATE/DELETE。
+不会。`pome-mcp` 用 `SQLITE_OPEN_READ_ONLY` 打开数据库，从代码层面禁止任何 INSERT/UPDATE/DELETE。
 
 ### 加密笔记的内容会被泄露吗
 
@@ -159,7 +159,7 @@ stdio + 直连 SQLite，单次 search_notes 在 1 万条笔记规模下 < 50ms�
 
 ### 2. .app Bundle 里 sidecar 的位置
 
-打包后 `kb-mcp` binary 自动放进 `知识库.app/Contents/MacOS/` 与主可执行文件同目录。设置页「Sidecar binary」字段会显示这个路径。
+打包后 `pome-mcp` binary 自动放进 `知识库.app/Contents/MacOS/` 与主可执行文件同目录。设置页「Sidecar binary」字段会显示这个路径。
 
 ### 3. Code Signing & Gatekeeper
 
@@ -175,7 +175,7 @@ macOS db 路径形如 `/Users/you/Library/Application Support/edu.bit.inb/app.db
 
 ### 5. Sidecar binary 可执行权限
 
-`pnpm build:mcp` 用 Node `copyFileSync` 复制，**保留 +x 位**（POSIX 系统）。`cargo build` 出来的产物本身就是 +x。如果手动 mv/cp 后丢了权限，`chmod +x kb-mcp` 修复。
+`pnpm build:mcp` 用 Node `copyFileSync` 复制，**保留 +x 位**（POSIX 系统）。`cargo build` 出来的产物本身就是 +x。如果手动 mv/cp 后丢了权限，`chmod +x pome-mcp` 修复。
 
 ---
 
@@ -194,7 +194,7 @@ macOS db 路径形如 `/Users/you/Library/Application Support/edu.bit.inb/app.db
 
 ```bash
 npx @modelcontextprotocol/inspector \
-  /path/to/kb-mcp \
+  /path/to/pome-mcp \
   --db-path /path/to/app.db
 ```
 

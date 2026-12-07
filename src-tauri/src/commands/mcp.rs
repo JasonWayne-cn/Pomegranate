@@ -81,7 +81,7 @@ pub fn mcp_get_setup_doc() -> &'static str {
 pub struct McpRuntimeInfo {
     /// in-memory MCP server 是否就绪
     pub internal_ready: bool,
-    /// kb-mcp sidecar binary 在本机的绝对路径（None 表示找不到，提示用户先 pnpm build:mcp）
+    /// pome-mcp sidecar binary 在本机的绝对路径（None 表示找不到，提示用户先 pnpm build:mcp）
     pub sidecar_binary_path: Option<String>,
     /// 知识库 db 绝对路径，给 Claude Desktop config JSON 用
     pub db_path: String,
@@ -145,7 +145,7 @@ pub fn mcp_get_claude_md_template(
 fn build_claude_md_template() -> String {
     // 这里硬编码模板，避免读盘 / 拼接复杂度。条目名跟随开发版 / 正式版，
     // 否则开发版接入会把正式版那条改指到开发库。
-    let raw = r#"# 知识库助手 (kb-mcp)
+    let raw = r#"# 知识库助手 (pome-mcp)
 
 本环境已接入用户的本地知识库（MCP server `{entry}`，由 zhuawashi/knowledge_base 桌面应用提供）。
 处理用户问题时遵循以下准则。
@@ -310,7 +310,7 @@ fn build_settings_snippet(sidecar: &str, db: &str, writable: bool) -> String {
     serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// 找 kb-mcp binary：优先主 exe 同目录（externalBin 打包后位置 = cargo workspace target/<profile>/）
+/// 找 pome-mcp binary：优先主 exe 同目录（externalBin 打包后位置 = cargo workspace target/<profile>/）
 /// dev 期主 exe 与 sidecar 都在 target/debug/，安装后 externalBin 也在主 exe 旁边
 fn locate_sidecar_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -321,14 +321,14 @@ fn locate_sidecar_binary() -> Option<PathBuf> {
     } else {
         ""
     };
-    // 候选 1：dev 期 cargo build -p kb-mcp 出来的产物（无 triple 后缀）
-    let dev_path = dir.join(format!("kb-mcp{}", exe_suffix));
+    // 候选 1：dev 期 cargo build -p pome-mcp 出来的产物（无 triple 后缀）
+    let dev_path = dir.join(format!("pome-mcp{}", exe_suffix));
     if dev_path.exists() {
         return Some(dev_path);
     }
     // 候选 2：Tauri externalBin 打包后通常去掉 triple 直接放主 exe 旁边
     // 但少数版本会保留带 triple 的名字，加 fallback
-    let triple_path = dir.join(format!("kb-mcp-{}{}", TARGET_TRIPLE, exe_suffix));
+    let triple_path = dir.join(format!("pome-mcp-{}{}", TARGET_TRIPLE, exe_suffix));
     if triple_path.exists() {
         return Some(triple_path);
     }
@@ -493,7 +493,7 @@ pub fn mcp_get_tool_whitelist(
 }
 
 /// 设置工具白名单（保留哪些工具）。空数组 = 清除过滤、保留全部。
-/// 生效时机：自家 AI 对话 = 重启应用；外部客户端 = 重连 kb-mcp（无需改客户端配置）。
+/// 生效时机：自家 AI 对话 = 重启应用；外部客户端 = 重连 pome-mcp（无需改客户端配置）。
 #[tauri::command]
 pub fn mcp_set_tool_whitelist(
     state: tauri::State<'_, AppState>,
@@ -743,7 +743,7 @@ pub fn mcp_install_to_client(
     let db_path = state.data_dir.join(format!("{}app.db", prefix));
     let db_path_str = db_path.to_string_lossy().to_string();
     let sidecar = locate_sidecar_binary()
-        .ok_or_else(|| "找不到 kb-mcp binary，请先 pnpm build:mcp".to_string())?;
+        .ok_or_else(|| "找不到 pome-mcp binary，请先 pnpm build:mcp".to_string())?;
     let sidecar_str = sidecar.to_string_lossy().to_string();
 
     let config_path = match target {

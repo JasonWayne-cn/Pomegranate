@@ -5,6 +5,7 @@ use tauri::AppHandle;
 
 use crate::models::{ExportResult, SingleExportResult};
 use crate::services;
+use crate::services::export_epub::EpubExportResult;
 use crate::services::export_html::{ExportFonts, HtmlExportResult, ResolvedAssetUrl};
 use crate::services::export_merge::{MergeExportResult, MergeFormat};
 // Word 导出仅桌面端（docx_rs 移动端编译失败）
@@ -257,6 +258,24 @@ pub fn export_single_note_to_html(
             fonts.as_ref(),
         ),
     }
+    .map_err(|e| e.to_string())
+}
+
+/// 导出单条文档为 EPUB 3
+///
+/// 正文走 markdown 重渲（不依赖编辑器实时 DOM），公式转 MathML、图片抽成独立资源。
+#[tauri::command(async)]
+pub fn export_single_note_to_epub(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    target_path: String,
+) -> Result<EpubExportResult, String> {
+    services::export_epub::EpubExportService::export_single(
+        &state.db,
+        &state.data_dir,
+        id,
+        &PathBuf::from(&target_path),
+    )
     .map_err(|e| e.to_string())
 }
 

@@ -21,7 +21,7 @@
 
 ## 使用与集成指南
 
-- [mcp-setup.md](./mcp-setup.md) — kb-mcp 接入 Claude Desktop / Cursor
+- [mcp-setup.md](./mcp-setup.md) — pome-mcp 接入 Claude Desktop / Cursor
 - [asr-integration-guide.md](./asr-integration-guide.md) — 语音输入集成指南
 - [WIN7_COMPAT_GUIDE.md](./WIN7_COMPAT_GUIDE.md) — Windows 7 兼容构建
 - [ppt-template-import.md](./ppt-template-import.md) — PPT 用户模板导入

@@ -11,7 +11,7 @@
 //
 // 流程：
 //   1. 校验工具链，构建/校验三个 shim DLL（win7synch / win7rt / WinRT）
-//   2. 以 win7-compat feature 构建 kb-mcp sidecar
+//   2. 以 win7-compat feature 构建 pome-mcp sidecar
 //   3. 逐 variant：切换 tauri 配置 → tauri build（内部执行 PE 补丁 + 导入门禁）
 //      → 校验新产物 → 重命名
 //   4. try/finally 恢复 tauri.conf.json
@@ -167,18 +167,18 @@ function buildShims() {
   }
 }
 
-// ─── kb-mcp sidecar ────────────────────────────────────────────
+// ─── pome-mcp sidecar ──────────────────────────────────────────
 
 function buildSidecar() {
-  console.log("[build-win7] 构建 kb-mcp sidecar（win7-compat）...");
-  execSync("cargo build -p kb-mcp --release --features win7-compat", {
+  console.log("[build-win7] 构建 pome-mcp sidecar（win7-compat）...");
+  execSync("cargo build -p pome-mcp --release --features win7-compat", {
     cwd: SRC_TAURI,
     stdio: "inherit",
   });
-  const src = join(SRC_TAURI, "target", "release", "kb-mcp.exe");
+  const src = join(SRC_TAURI, "target", "release", "pome-mcp.exe");
   if (!existsSync(src)) throw new Error(`未找到 sidecar 产物：${src}`);
   mkdirSync(BINARIES, { recursive: true });
-  const dst = join(BINARIES, `kb-mcp-${TARGET_TRIPLE}.exe`);
+  const dst = join(BINARIES, `pome-mcp-${TARGET_TRIPLE}.exe`);
   copyFileSync(src, dst);
   console.log(`[build-win7] sidecar → ${dst}`);
 }

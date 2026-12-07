@@ -1,9 +1,9 @@
 # ─── Workspace 根 ────────────────────────────────────
-# 引入 mcp/ 子 crate 用来构建独立的 kb-mcp.exe（MCP Server sidecar）。
+# 引入 mcp/ 子 crate 用来构建独立的 pome-mcp.exe（MCP Server sidecar）。
 # 主 package（knowledge_base）仍然是 root member，原有 cargo build 行为不变。
-# kb-mcp 完全独立、不依赖主包，避免被 cdylib + tauri 牵扯，编译出独立 binary。
+# mcp crate 完全独立、不依赖主包，避免被 cdylib + tauri 牵扯，编译出独立 binary。
 [workspace]
-# kb-core: 共享 lib，KbDb + KbServer + 12 个工具实现，主应用和 kb-mcp 都依赖它
+# kb-core: 共享 lib，KbDb + KbServer + 12 个工具实现，主应用和 pome-mcp 都依赖它
 # mcp: stdio MCP server binary，依赖 kb-core
 members = ["kb-core", "mcp"]
 
@@ -130,6 +130,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 if-addrs = "0.15"
 # mDNS 广播 / 发现：换 IP 后手机按证书指纹找回电脑
 mdns-sd = "0.21"
+latex2mathml = "0.2.3"
 
 # ─── 桌面专属依赖（cfg(desktop) 编译时启用；移动端不引入）────
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]

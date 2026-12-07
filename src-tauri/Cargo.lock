@@ -3696,17 +3696,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kb-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "kb-core",
- "rmcp",
- "tokio",
-]
-
-[[package]]
 name = "keyboard-types"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3738,6 +3727,12 @@ dependencies = [
  "indexmap 2.13.0",
  "selectors 0.24.0",
 ]
+
+[[package]]
+name = "latex2mathml"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "678cf5bdb3ba63a264e6e0c9eee36538ca1d2da0afa4dd801c1f96309e710765"
 
 [[package]]
 name = "lazy_static"
@@ -5174,6 +5169,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60f6ce597ecdcc9a098e7fddacb1065093a3d66446fa16c675e7e71d1b5c28e6"
 
 [[package]]
+name = "pome-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "kb-core",
+ "rmcp",
+ "tokio",
+]
+
+[[package]]
 name = "pomegranate"
 version = "2.3.0"
 dependencies = [
@@ -5205,6 +5211,7 @@ dependencies = [
  "image 0.25.10",
  "jni 0.21.1",
  "kb-core",
+ "latex2mathml",
  "log",
  "mdns-sd",
  "minisign-verify",

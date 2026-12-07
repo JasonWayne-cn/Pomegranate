@@ -115,16 +115,16 @@ pub fn create_ai_conversation(
         .map_err(|e| e.to_string())
 }
 
-/// 设置对话的 RAG 文件夹范围（AI 页"限定文件夹"）；None = 恢复全库。
+/// 设置对话的 RAG 文件夹范围（AI 页"限定文件夹"，可多选）；空数组 = 恢复全库。
 #[tauri::command]
 pub fn set_ai_conversation_scope_folder(
     state: State<'_, AppState>,
     conversation_id: i64,
-    scope_folder_id: Option<i64>,
+    scope_folder_ids: Vec<i64>,
 ) -> Result<(), String> {
     state
         .db
-        .set_conversation_scope_folder(conversation_id, scope_folder_id)
+        .set_conversation_scope_folders(conversation_id, &scope_folder_ids)
         .map_err(|e| e.to_string())
 }
 

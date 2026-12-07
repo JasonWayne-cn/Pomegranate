@@ -1,6 +1,14 @@
-use crate::models::Note;
+use crate::models::{DailyEntry, Note};
 use crate::services::daily::DailyService;
 use crate::state::AppState;
+
+/// 列出全部日记（轻量元数据，前端按年月分组）
+#[tauri::command]
+pub fn list_all_dailies(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<DailyEntry>, String> {
+    DailyService::list_all(&state.db).map_err(|e| e.to_string())
+}
 
 /// 查询每日笔记（不创建）
 #[tauri::command]

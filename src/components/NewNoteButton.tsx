@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Plus,
+  FilePlus2,
   ChevronDown,
   LayoutTemplate,
   FolderOpen,
@@ -22,6 +23,7 @@ import {
   createBlankAndOpen,
   createMindMapAndOpen,
   createWhiteboardAndOpen,
+  importEpubsFlow,
   importPdfsFlow,
   importTextFlow,
   importWordFlow,
@@ -46,7 +48,7 @@ interface Props {
 
 /**
  * "+ 新建文档"分段按钮：主按钮直接创建空白文档并跳转编辑器，
- * 右侧 ▼ 下拉承载"从模板 / 导入 MD / PDF / Word"的次要入口。
+ * 右侧 ▼ 下拉承载"从模板 / 导入 MD / PDF / EPUB / Word"的次要入口。
  *
  * 取代了旧的 CreateNoteModal（Tab 切换式）—— 常用路径 1 次点击可达，
  * 模板/导入仍然发现性足够。
@@ -138,6 +140,12 @@ export function NewNoteButton({
       label: "导入 PDF…",
       icon: <FileTypeIcon type="pdf" size={14} />,
       onClick: () => importPdfsFlow(folderId, navigate),
+    },
+    {
+      key: "import-epub",
+      label: "导入 EPUB…",
+      icon: <FileTypeIcon type="epub" size={14} />,
+      onClick: () => importEpubsFlow(folderId, navigate),
     },
     {
       key: "import-docx",
@@ -290,7 +298,7 @@ export function NewNoteButton({
           <Button
             type="text"
             size="small"
-            icon={<Plus size={14} />}
+            icon={<FilePlus2 size={15} />}
             title="新建文档"
             style={{ width: 24, height: 24, padding: 0, ...style }}
           />
@@ -307,7 +315,7 @@ export function NewNoteButton({
         <Button
           type="primary"
           size={size}
-          icon={<Plus size={14} />}
+          icon={<FilePlus2 size={14} />}
           onClick={handleCreate}
           title="新建文档 (Ctrl+N)"
           style={block ? { flex: 1 } : undefined}

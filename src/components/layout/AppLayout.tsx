@@ -30,8 +30,6 @@ import { createBlankAndOpen } from "@/lib/noteCreator";
 import { UpdateBadge } from "@/components/ui/UpdateBadge";
 import { UpdateModal } from "@/components/ui/UpdateModal";
 import { ExternalOpenPrompt } from "@/components/ExternalOpenPrompt";
-import { ExitConfirmListener } from "@/components/ui/ExitConfirmListener";
-import { CloseRequestedListener } from "@/components/ui/CloseRequestedListener";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncStatusButton } from "./SyncStatusButton";
 import { TourEntry } from "@/components/onboarding/TourEntry";
@@ -685,8 +683,6 @@ export function AppLayout() {
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}
       />
-      <ExitConfirmListener />
-      <CloseRequestedListener />
       <AsrToggleController />
     </Layout>
   );

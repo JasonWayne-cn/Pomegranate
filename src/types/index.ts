@@ -724,8 +724,22 @@ export interface PdfImportResult {
   imageCount: number;
   /** 非致命警告（图片跳过、上限截断等） */
   warnings: string[];
-  /** structured = PDFium 结构化抽取；text = 回退纯文本 */
-  extraction: "structured" | "text";
+  /** structured = PDFium 结构化抽取；text = 回退纯文本；ocr = 扫描件本地 OCR */
+  extraction: "structured" | "text" | "ocr";
+}
+
+/** EPUB 导入结果（单个文件，与 Rust `EpubImportResult` 对齐） */
+export interface EpubImportResult {
+  sourcePath: string;
+  noteId: number | null;
+  title: string | null;
+  error: string | null;
+  /** 成功抽取的图片数量 */
+  imageCount: number;
+  /** 非致命警告（章节缺失、图片跳过等） */
+  warnings: string[];
+  /** 成功解析的 spine 章节数 */
+  chapterCount: number;
 }
 
 /** Excel / ODS / CSV 导入单个文件的结果（与 Rust `ExcelImportResult` 对齐） */
@@ -1383,8 +1397,10 @@ export interface AiConversation {
   model_id: number;
   /** 附加给本对话的文档 ID 列表，整个对话共享 */
   attached_note_ids: number[];
-  /** RAG 检索范围限定到某文件夹（含子孙）；null = 全库。「对此文件夹问 AI」发起时带上 */
+  /** 兼容字段：RAG 范围的首个文件夹（旧单选取值）；null = 全库 */
   scope_folder_id: number | null;
+  /** RAG 检索范围限定的文件夹列表（每个均含子孙）；空数组 = 全库 */
+  scope_folder_ids: number[];
   /** 角色预设：提示词库里的一条（prompt_templates.id）；null = 不套角色 */
   preset_id: number | null;
   /** Agent 工具调用轮数上限（1-30） */
@@ -1905,8 +1921,22 @@ export interface HtmlExportResult {
   attachmentsMissing: number;
 }
 
+/** EPUB 导出结果（单篇 / 合并共用） */
+export interface EpubExportResult {
+  filePath: string;
+  /** 合并进 EPUB 的章节数 */
+  chapters: number;
+  /** 复制进 EPUB 的图片数 */
+  imagesEmbedded: number;
+  imagesMissing: number;
+  /** 成功转为 MathML 的公式数 */
+  mathConverted: number;
+  /** 转换失败、降级为文本的公式数 */
+  mathFailed: number;
+}
+
 /** 合并导出的目标格式（与 Rust 侧 MergeFormat 对齐） */
-export type MergeFormat = "markdown" | "html" | "word";
+export type MergeFormat = "markdown" | "html" | "epub" | "word";
 
 /** 合并导出结果：一个文件夹合成的单个文件 */
 export interface MergeExportResult {
@@ -3291,6 +3321,7 @@ export interface PushPopupData {
 export interface SyncTypeSettings {
   text: boolean;
   pdf: boolean;
+  epub: boolean;
   word: boolean;
   slide: boolean;
   sheet: boolean;
@@ -3414,7 +3445,7 @@ export interface ExternalEntry {
   /** 统一同步状态 */
   syncState: ExternalSyncState;
   /** text / pdf / word / sheet */
-  typeCategory: "text" | "pdf" | "word" | "slide" | "sheet" | null;
+  typeCategory: "text" | "pdf" | "epub" | "word" | "slide" | "sheet" | null;
   /** 原文件绝对路径（挂载根 + 相对路径），供 Office 工作台直接打开 */
   absPath: string;
 }
@@ -3432,7 +3463,7 @@ export interface MountedDuplicate {
   /** 原文件绝对路径 */
   absPath: string;
   sourceType: string | null;
-  typeCategory: "text" | "pdf" | "word" | "slide" | "sheet" | null;
+  typeCategory: "text" | "pdf" | "epub" | "word" | "slide" | "sheet" | null;
   /** 索引-only（二进制外部文档，不在文档列表展示） */
   indexOnly: boolean;
   readOnly: boolean;

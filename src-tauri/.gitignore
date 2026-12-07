@@ -6,5 +6,5 @@
 # will have schema files for capabilities auto-completion
 /gen/schemas
 
-# kb-mcp sidecar binary：由 `pnpm build:mcp` 重新生成，不入库
+# pome-mcp sidecar binary：由 `pnpm build:mcp` 重新生成，不入库
 /binaries/

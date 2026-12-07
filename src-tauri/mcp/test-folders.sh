@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 验证新加的 3 个工具
 set -e
-BIN="$(dirname "$0")/../target/debug/kb-mcp.exe"
+BIN="$(dirname "$0")/../target/debug/pome-mcp.exe"
 DB="C:/Users/yecha/AppData/Roaming/edu.bit.inb/app.db"
 
 {

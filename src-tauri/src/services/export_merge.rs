@@ -23,6 +23,8 @@ use crate::services::export_word::WordExportService;
 pub enum MergeFormat {
     Markdown,
     Html,
+    /// EPUB 3：章节结构 + MathML 公式 + 独立图片资源
+    Epub,
     /// 仅桌面端：docx_rs 在移动端编译失败
     Word,
 }
@@ -38,11 +40,12 @@ pub struct MergeExportResult {
 }
 
 /// 合并器的输入单元：一篇文档 + 它相对导出根的文件夹路径
-struct MergeNote {
-    title: String,
-    content: String,
+pub(crate) struct MergeNote {
+    pub(crate) title: String,
+    pub(crate) content: String,
     /// 相对导出根的文件夹层级（不含根自身）。根直属文档为空数组
-    rel_path: Vec<String>,
+    #[allow(dead_code)] // EPUB 导出目前用标题顺序，不消费层级
+    pub(crate) rel_path: Vec<String>,
 }
 
 /// markdown 标题最深只到 h6，再深 CommonMark 就不认了
@@ -114,6 +117,22 @@ impl MergeExportService {
                     images_missing: r.images_missing,
                 })
             }
+            MergeFormat::Epub => {
+                let r = crate::services::export_epub::EpubExportService::export_merged(
+                    db,
+                    instance_data_dir,
+                    folder_id,
+                    recursive,
+                    title,
+                    target_path,
+                )?;
+                Ok(MergeExportResult {
+                    file_path: r.file_path,
+                    notes_merged: r.chapters,
+                    images_inlined: r.images_embedded,
+                    images_missing: r.images_missing,
+                })
+            }
             #[cfg(desktop)]
             MergeFormat::Word => {
                 // body_html 传 None：合并场景没有"前端编辑器实时 DOM"可用，
@@ -145,7 +164,7 @@ impl MergeExportService {
     /// 排序：先按文件夹路径、再按标题 —— 同一个文件夹的文档聚在一起，
     /// 章节顺序才符合"目录树从上到下"的直觉（`export_notes` 按 updated_at 排是因为
     /// 它落的是独立文件，顺序无所谓）。
-    fn collect_notes(
+    pub(crate) fn collect_notes(
         db: &Database,
         folder_id: Option<i64>,
         recursive: bool,

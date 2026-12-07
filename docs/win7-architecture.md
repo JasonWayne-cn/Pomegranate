@@ -1,7 +1,7 @@
 # Windows 7 兼容技术架构
 
 > 状态：已实施
-> 适用范围：Tauri 2.x 桌面端 + kb-mcp sidecar
+> 适用范围：Tauri 2.x 桌面端 + pome-mcp sidecar
 > 参考实现：`D:\Agent\dsh-win7`（Electron 版验证过的导入表改写 / 全量转发 shim / 基线门禁方法论）
 
 ## 1. 目标
@@ -34,7 +34,7 @@ lite/full 使用同一份二进制，仅 WebView2 分发方式不同。
 │ L3 加载期    win7rt.dll / win7synch.dll / api-ms-win-core-winrt-* │
 │              非 KnownDLL 命名 + 完整转发 + 本地实现                │
 ├──────────────────────────────────────────────────────────────────┤
-│ L2 链接期    win7-shims crate（主应用与 kb-mcp 共用）              │
+│ L2 链接期    win7-shims crate（主应用与 pome-mcp 共用）              │
 │              stub + __imp_ ALTERNATENAME + FORCE:MULTIPLE + DELAYLOAD│
 ├──────────────────────────────────────────────────────────────────┤
 │ L1 编译期    win7-compat feature + getrandom windows_legacy        │
@@ -44,7 +44,7 @@ lite/full 使用同一份二进制，仅 WebView2 分发方式不同。
 
 ### L1 编译期
 
-- `[features] win7-compat`：主应用与 `kb-mcp` 各自定义，启用共享 stub crate
+- `[features] win7-compat`：主应用与 `pome-mcp` 各自定义，启用共享 stub crate
 - `build.rs` 的 DELAYLOAD / `__imp_` ALTERNATENAME / `/FORCE:MULTIPLE` / 子系统 6.01 **仅在 feature 启用时**生效；Win10/11 构建保持 Tauri 默认链接行为
 - `getrandom` 0.3/0.4 通过 `--cfg getrandom_backend="windows_legacy"` 固定使用 `RtlGenRandom`（advapi32，XP+），不使用 RDRAND（老 CPU 风险）
 - `tauri-plugin-notification` 在 Win7 构建中跳过注册（消除 WinRT 依赖链）
@@ -75,7 +75,7 @@ lite/full 使用同一份二进制，仅 WebView2 分发方式不同。
 Rust x64 通过 `__imp_<func>` IAT 槽位间接调用导入函数，仅定义同名函数不足以消除导入。
 因此 `win7-shims/link_args.rs` 用 `/ALTERNATENAME:__imp_<func>=win7_imp_<func>`
 把 IAT 引用重定向到 crate 内导出的函数指针静态变量；`force_link()` 引用全部符号，
-防止 LTO/GC 丢弃；`/FORCE:MULTIPLE` 解决其余 rlib 符号冲突。主应用与 kb-mcp 共用该文件。
+防止 LTO/GC 丢弃；`/FORCE:MULTIPLE` 解决其余 rlib 符号冲突。主应用与 pome-mcp 共用该文件。
 
 ### L3 加载期（shim DLL）
 
@@ -95,7 +95,7 @@ Rust x64 通过 `__imp_<func>` IAT 槽位间接调用导入函数，仅定义同
 2. 静态 + 延迟导入描述符：DLL 名原地重映射（NUL 填充，长度不得增加）
 3. 导入名表：函数名原地替换（`GetSystemTimePreciseAsFileTime`、`CoIncrementMTAUsage`、`RoGetAgileReference`）
 4. 清空 Bound Import 目录
-5. 自动发现 release/debug 主程序与 `binaries/*.exe`（包括 kb-mcp sidecar）
+5. 自动发现 release/debug 主程序与 `binaries/*.exe`（包括 pome-mcp sidecar）
 6. 幂等；失败非零退出
 
 重映射表：
@@ -127,11 +127,11 @@ Rust x64 通过 `__imp_<func>` IAT 槽位间接调用导入函数，仅定义同
 
 ### ADR-2：stub 以源码内联共享
 
-- **背景**：主应用与 kb-mcp 都是 Rust 进程，都会静态导入 GST / WaitOnAddress / ProcessPrng；
+- **背景**：主应用与 pome-mcp 都是 Rust 进程，都会静态导入 GST / WaitOnAddress / ProcessPrng；
   独立 rlib 在 debug 的 CGU 分区下可能不被链接器拉入
 - **决策**：stub 与 `__imp_*` 覆盖符号通过 `#[path]` 内联到两个 **bin** crate；
   lib/cdylib 不包含 `__imp_` 定义
-- **影响**：避免双份维护；kb-mcp 子系统保持 CONSOLE；`__imp_` 不进 cdylib 以规避 LNK1106
+- **影响**：避免双份维护；pome-mcp 子系统保持 CONSOLE；`__imp_` 不进 cdylib 以规避 LNK1106
 
 ### ADR-3：结构化 PE 补丁，不做全文件字符串替换
 
@@ -147,8 +147,8 @@ Rust x64 通过 `__imp_<func>` IAT 槽位间接调用导入函数，仅定义同
 
 ### ADR-5：sidecar 纳入同一构建与补丁链
 
-- **背景**：`externalBin` 的 kb-mcp 不经过主应用 build.rs
-- **决策**：`cargo build -p kb-mcp --features win7-compat` → 复制到 binaries → 同一 PE 补丁与门禁
+- **背景**：`externalBin` 的 pome-mcp 不经过主应用 build.rs
+- **决策**：`cargo build -p pome-mcp --features win7-compat` → 复制到 binaries → 同一 PE 补丁与门禁
 - **影响**：sidecar 的 CONSOLE 子系统保持 6.01
 
 ## 5. 构建流程
@@ -156,7 +156,7 @@ Rust x64 通过 `__imp_<func>` IAT 槽位间接调用导入函数，仅定义同
 ```
 pnpm build:win7 [--variant lite|full|both] [--debug] [--force-shim]
   1. 构建/校验 shim DLL（按源文件 mtime 增量）
-  2. 构建 kb-mcp sidecar（win7-compat）
+  2. 构建 pome-mcp sidecar（win7-compat）
   3. 逐 variant：
      切换 tauri.win7[.full].conf.json → tauri.conf.json
      tauri build --bundles nsis --features win7-compat
@@ -187,7 +187,7 @@ src-tauri/target/release/bundle/nsis/
 
 构建期自动：
 
-- [x] `cargo check --features win7-compat`（主应用 + kb-mcp）
+- [x] `cargo check --features win7-compat`（主应用 + pome-mcp）
 - [x] PE 补丁报告：DLL/函数重映射计数
 - [x] 导入门禁：黑名单 + shim 覆盖
 - [x] lite / full NSIS 产物生成（63 MB / 210 MB），打包前门禁 PASS
@@ -200,7 +200,7 @@ Win7 实机/虚拟机：
 - [ ] 新建/保存笔记，SQLite 读写
 - [ ] 全文搜索、PDF 导入（pdfium）
 - [ ] AI 对话（HTTP + rustls）
-- [ ] kb-mcp sidecar 启动（设置页 MCP 状态）
+- [ ] pome-mcp sidecar 启动（设置页 MCP 状态）
 - [ ] 安装/卸载，shim DLL 清理
 - [ ] lite 无 WebView2 时给出明确提示；full 开箱可用
 
@@ -215,7 +215,7 @@ Win7 实机/虚拟机：
 | shim 存在但不生效 | 撞 KnownDLLs / 未重映射 | 门禁应阻断；检查 shim 文件名与导入表 |
 | 多线程死锁/CPU 偏高 | WaitOnAddress 轮询回退 | 预期现象；Win8+ 自动转发真实实现 |
 | 安装包 >500MB | 未跳过 Evergreen WebView2 | lite 使用 `skip`，full 使用 fixedRuntime |
-| kb-mcp 启动失败 | sidecar 未打补丁 | 检查 `binaries/kb-mcp-*.exe` 的门禁结果 |
+| pome-mcp 启动失败 | sidecar 未打补丁 | 检查 `binaries/pome-mcp-*.exe` 的门禁结果 |
 
 ## 9. 与 dsh-win7 的对应关系
 

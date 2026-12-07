@@ -277,20 +277,20 @@ const MCP_TOOL_PREFIX: &str = "mcp__";
 ///   2) dispatch 时一眼能看出走 in-memory MCP 路径而不是 5 skills 的 db 直连
 const KB_TOOL_PREFIX: &str = "kb__";
 
-/// 外部 MCP server 是不是「指向本库的 kb-mcp」—— 即用户把设置页给的 kb-mcp 片段
+/// 外部 MCP server 是不是「指向本库的 pome-mcp」—— 即用户把设置页给的 pome-mcp 片段
 /// 又注册回了自家应用。
 ///
 /// 这种注册对 AI 助手是纯负收益：内置 `kb__*` 已覆盖同一套工具且带写权限，
 /// 外部这份多半没加 `--writable`，模型看到两套同名工具会随机挑，挑中只读那份就写失败
-/// （用户反馈「偶尔存不进文档」的根因）。判定要求 exe 名以 `kb-mcp` 开头 **且**
-/// `--db-path` 指向本应用当前的库 —— 用 kb-mcp 挂别的库是正当用法，不能误伤。
+/// （用户反馈「偶尔存不进文档」的根因）。判定要求 exe 名以 `pome-mcp` 开头 **且**
+/// `--db-path` 指向本应用当前的库 —— 用 pome-mcp 挂别的库是正当用法，不能误伤。
 #[cfg(desktop)]
-fn is_self_kb_mcp(server: &crate::models::McpServer, own_db: &std::path::Path) -> bool {
+fn is_self_pome_mcp(server: &crate::models::McpServer, own_db: &std::path::Path) -> bool {
     let stem = std::path::Path::new(server.command.trim_matches('"'))
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    if !stem.starts_with("kb-mcp") {
+    if !stem.starts_with("pome-mcp") {
         return false;
     }
     let mut db_arg: Option<&str> = None;
@@ -409,9 +409,9 @@ pub async fn tool_schemas_with_mcp(app: &AppHandle) -> Vec<Value> {
 
         let own_db = own_db_path(&state);
         for server in servers {
-            if is_self_kb_mcp(&server, &own_db) {
+            if is_self_pome_mcp(&server, &own_db) {
                 log::info!(
-                    "[ai-mcp] server '{}' (id={}) 是指向本库的 kb-mcp，与内置 kb__* 工具重复，跳过",
+                    "[ai-mcp] server '{}' (id={}) 是指向本库的 pome-mcp，与内置 kb__* 工具重复，跳过",
                     server.name,
                     server.id
                 );
@@ -770,7 +770,7 @@ async fn dispatch_mcp(
 
     // 列表阶段已经过滤掉了，这里兜的是历史对话里残留的旧工具名：
     // 不去调那个多半只读的子进程，直接把模型指到内置工具
-    if is_self_kb_mcp(&server, &own_db_path(&state)) {
+    if is_self_pome_mcp(&server, &own_db_path(&state)) {
         return Err(AppError::Custom(format!(
             "「{}」是对本知识库的重复注册，已停用。请改用内置工具 {KB_TOOL_PREFIX}{tool_name}（参数相同）。",
             server.name
@@ -1185,29 +1185,29 @@ mod tests {
 
     #[cfg(desktop)]
     #[test]
-    fn self_kb_mcp_detected_only_for_own_db() {
+    fn self_pome_mcp_detected_only_for_own_db() {
         let own = std::path::Path::new(r"C:\Users\x\AppData\Roaming\com.agilefr.kb\app.db");
-        let sidecar = r"C:\Program Files\kb\kb-mcp-x86_64-pc-windows-msvc.exe";
+        let sidecar = r"C:\Program Files\kb\pome-mcp-x86_64-pc-windows-msvc.exe";
         // 指向本库：分隔符 / 大小写不同、--db-path=X 写法都算
-        assert!(is_self_kb_mcp(
+        assert!(is_self_pome_mcp(
             &mcp_server(sidecar, &["--db-path", r"C:\Users\x\AppData\Roaming\com.agilefr.kb\app.db"]),
             own
         ));
         if cfg!(windows) {
-            assert!(is_self_kb_mcp(
+            assert!(is_self_pome_mcp(
                 &mcp_server(sidecar, &["--db-path=c:/users/x/appdata/roaming/com.agilefr.kb/app.db", "--writable"]),
                 own
             ));
         }
         // 挂别的库是正当用法
-        assert!(!is_self_kb_mcp(&mcp_server(sidecar, &["--db-path", r"D:\other\app.db"]), own));
-        // 不是 kb-mcp
-        assert!(!is_self_kb_mcp(
+        assert!(!is_self_pome_mcp(&mcp_server(sidecar, &["--db-path", r"D:\other\app.db"]), own));
+        // 不是 pome-mcp
+        assert!(!is_self_pome_mcp(
             &mcp_server("npx", &["--db-path", r"C:\Users\x\AppData\Roaming\com.agilefr.kb\app.db"]),
             own
         ));
         // 没给 --db-path 无法判断，不跳过
-        assert!(!is_self_kb_mcp(&mcp_server(sidecar, &[]), own));
+        assert!(!is_self_pome_mcp(&mcp_server(sidecar, &[]), own));
     }
 
     #[test]

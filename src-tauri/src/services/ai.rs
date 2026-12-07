@@ -12,7 +12,7 @@ use crate::models::ai_provider::{
     ProviderStreamEvent,
 };
 use crate::models::{
-    AiMessage, AiModel, AiModelInput, AiModelTestResult, AttachmentPreview, DraftNoteRequest,
+    AiConversation, AiMessage, AiModel, AiModelInput, AiModelTestResult, AttachmentPreview, DraftNoteRequest,
     DraftNoteResponse, ExcelPreview, Folder, MessageAttachment, MilestoneDraft, PdfPreview,
     PlanFromExcelRequest, PlanFromGoalRequest, PlanFromGoalResponse, PlanTodayRequest,
     PlanTodayResponse, PluginAiChatInput, PluginAiTokenPayload, SkillCall, TaskQuery,
@@ -20,6 +20,34 @@ use crate::models::{
 };
 use crate::services::provider_registry::{ensure_builtin, get_provider_registry};
 use crate::services::skills;
+
+/// 把对话的多文件夹范围展开成「文件夹 + 所有子孙文件夹」的 id 列表。
+/// None = 无范围（全库检索）。兼容旧数据里只有 `scope_folder_id` 的情况。
+fn conversation_scope_ids(db: &Database, conv: &AiConversation) -> Option<Vec<i64>> {
+    let roots: Vec<i64> = if conv.scope_folder_ids.is_empty() {
+        conv.scope_folder_id.into_iter().collect()
+    } else {
+        conv.scope_folder_ids.clone()
+    };
+    if roots.is_empty() {
+        return None;
+    }
+    let mut all: Vec<i64> = Vec::new();
+    for root in roots {
+        if let Ok(ids) = db.collect_descendant_folder_ids(root) {
+            for id in ids {
+                if !all.contains(&id) {
+                    all.push(id);
+                }
+            }
+        }
+    }
+    if all.is_empty() {
+        None
+    } else {
+        Some(all)
+    }
+}
 
 /// 事件发射器 trait，用于抽象不同事件前缀
 trait AiEventEmitter: Send + Sync {
@@ -1185,10 +1213,7 @@ impl AiService {
 
         // 1.1 文件夹范围会话（"对此文件夹问 AI"）：展开成「文件夹 + 所有子孙文件夹」的 id。
         // None = 全库。RAG 与工具路径共用这一份范围。
-        let scope_ids: Option<Vec<i64>> = match conv.scope_folder_id {
-            Some(fid) => db.collect_descendant_folder_ids(fid).ok(),
-            None => None,
-        };
+        let scope_ids = conversation_scope_ids(db, &conv);
 
         // 1.2 角色预设正文（提示词库）；查不到 = 默认助手。
         let preset = db
@@ -1568,10 +1593,7 @@ impl AiService {
 
         // 文件夹范围会话（"对此文件夹问 AI"）：展开成「该文件夹 + 所有子孙文件夹」，
         // 传给工具 dispatch，让检索/读取类工具只在范围内作答。None = 全库。
-        let scope_ids: Option<Vec<i64>> = match conv.scope_folder_id {
-            Some(fid) => db.collect_descendant_folder_ids(fid).ok(),
-            None => None,
-        };
+        let scope_ids = conversation_scope_ids(db, &conv);
 
         // 能力驱动：Skills 工具循环要求模型支持 Function Calling。
         // 用 AiModel.supports_tools 判断，而非硬编码 provider 字符串
@@ -1597,7 +1619,7 @@ impl AiService {
             - web_search(query, top_k?, allowed_domains?, blocked_domains?)：联网搜索（仅当用户已启用网络检索）\n\
             - web_fetch(url, max_chars?)：抓取网页正文（仅当用户已启用网络检索）\n\
             \n此外可能有外部 MCP 工具可用（名字以 `mcp__` 开头，描述里有 `[MCP/server名]` 标签）。\
-            这些工具来自用户在「设置 → MCP 服务器」加的第三方服务（如 GitHub / Filesystem / 高德地图 / kb-mcp 自身等）。\
+            这些工具来自用户在「设置 → MCP 服务器」加的第三方服务（如 GitHub / Filesystem / 高德地图 / pome-mcp 自身等）。\
             描述中 `[MCP/...]` 是工具来源标记，调用时仍按工具名（含 mcp__ 前缀）调用。\n\
             \n原则：\n\
             1. 回答涉及用户文档内容时，先用 search_notes 搜索，再按需 get_note 读全文；不要凭空编造。\n\

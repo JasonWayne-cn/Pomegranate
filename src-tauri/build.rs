@@ -1,5 +1,5 @@
 // DELAYLOAD + __imp_ ALTERNATENAME + FORCE:MULTIPLE
-// （与 kb-mcp sidecar 共用同一份链接参数）
+// （与 pome-mcp sidecar 共用同一份链接参数）
 include!("win7-shims/link_args.rs");
 
 fn main() {

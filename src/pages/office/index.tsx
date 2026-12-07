@@ -1096,14 +1096,28 @@ export default function OfficeWorkspacePage() {
     }
   }
 
-  /** 连续/多页模式：接近底部时自动追加下一批页面。 */
+  /** 连续/多页模式：接近底部时自动追加下一批页面，并按滚动位置更新当前页码。 */
   function handlePdfScroll(e: ReactUIEvent<HTMLDivElement>) {
     if (pdfViewMode === "single" || !activeMeta) return;
-    if (runtime?.pdfLoadingMore) return;
     const el = e.currentTarget;
-    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 480) {
+    if (!runtime?.pdfLoadingMore && el.scrollTop + el.clientHeight >= el.scrollHeight - 480) {
       void loadPdfPages(activeMeta, false);
     }
+
+    // 以视口上方 35% 处的页作为"当前页"：既不会刚滚一点就跳页，
+    // 也能在一页滚出屏幕大半时及时更新底部状态栏页码。
+    const nodes = el.querySelectorAll<HTMLElement>("[data-pdf-page]");
+    if (nodes.length === 0) return;
+    const anchor = el.getBoundingClientRect().top + el.clientHeight * 0.35;
+    let current = Number(nodes[0].dataset.pdfPage ?? 1) - 1;
+    for (const node of nodes) {
+      if (node.getBoundingClientRect().top <= anchor) {
+        current = Number(node.dataset.pdfPage ?? 1) - 1;
+      } else {
+        break;
+      }
+    }
+    setActiveSlide((prev) => (prev === current ? prev : current));
   }
 
   // 切换视图模式时回到顶部，避免连续模式沿用单页的滚动位置
@@ -1716,7 +1730,11 @@ export default function OfficeWorkspacePage() {
     const pdfPageWidth = Math.max(120, Math.round((pdfBaseWidth * zoom) / 100));
     const maxWidth = zoom > 100 ? undefined : pdfViewMode === "multi" ? 1600 : 1200;
     const pageCard = (page: PdfPagePreview) => (
-      <div key={page.page} className="rounded bg-white p-2 shadow-sm">
+      <div
+        key={page.page}
+        data-pdf-page={page.page}
+        className="rounded bg-white p-2 shadow-sm"
+      >
         <img
           src={`data:image/png;base64,${page.png_base64}`}
           alt={`第 ${page.page} 页`}

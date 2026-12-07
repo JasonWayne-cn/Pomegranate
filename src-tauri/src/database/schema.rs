@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 98;
+pub const SCHEMA_VERSION: i32 = 99;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -135,6 +135,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             95 => migrate_v95_to_v96(conn)?,
             96 => migrate_v96_to_v97(conn)?,
             97 => migrate_v97_to_v98(conn)?,
+            98 => migrate_v98_to_v99(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3613,6 +3614,31 @@ fn migrate_v97_to_v98(conn: &Connection) -> Result<(), AppError> {
     }
 
     set_version(conn, 98)?;
+    Ok(())
+}
+
+/// v98 -> v99：AI 对话的检索范围支持多文件夹。
+///
+/// 保留旧的 `scope_folder_id`（首项，兼容旧代码/旧数据），
+/// 新增 `scope_folder_ids` 存 JSON 数组；迁移时把旧单值回填成单元素数组。
+fn migrate_v98_to_v99(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v98 -> v99 (ai_conversations.scope_folder_ids 多文件夹范围)");
+
+    let cols = list_columns(conn, "ai_conversations")?;
+    if !cols.iter().any(|c| c == "scope_folder_ids") {
+        conn.execute_batch(
+            "ALTER TABLE ai_conversations ADD COLUMN scope_folder_ids TEXT NOT NULL DEFAULT '[]';",
+        )?;
+    }
+    conn.execute(
+        "UPDATE ai_conversations
+            SET scope_folder_ids = '[' || scope_folder_id || ']'
+          WHERE scope_folder_id IS NOT NULL
+            AND (scope_folder_ids IS NULL OR scope_folder_ids = '' OR scope_folder_ids = '[]')",
+        [],
+    )?;
+
+    set_version(conn, 99)?;
     Ok(())
 }
 

@@ -63,8 +63,8 @@ function patchOne(path, apply) {
 
   const isDebugPath = /[\\/]debug[\\/]/i.test(path);
   const isExe = path.toLowerCase().endsWith(".exe");
-  // kb-mcp 是 stdio sidecar，必须保持 CONSOLE 子系统
-  const isSidecar = /kb-mcp/i.test(path);
+  // pome-mcp 是 stdio sidecar，必须保持 CONSOLE 子系统
+  const isSidecar = /pome-mcp/i.test(path);
 
   // 子系统版本 6.1；仅主程序 release exe 的 CONSOLE(3) → GUI(2)
   const currentSubsystem = buffer.readUInt16LE(pe.subsystemOffset);

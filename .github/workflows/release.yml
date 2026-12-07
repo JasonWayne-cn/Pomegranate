@@ -103,7 +103,7 @@ jobs:
 
       # 钉死 Rust 版本，不跟 stable：1.100.0 的 cargo 换了 build 目录布局
       # （build/<包名>/<hash>/out），tauri-build 仍按旧布局从 OUT_DIR 往上找 target 目录，
-      # 复制 kb-mcp sidecar 时 remove_file 报「Is a directory」，构建全挂。
+      # 复制 pome-mcp sidecar 时 remove_file 报「Is a directory」，构建全挂。
       # tauri-build 适配新布局后再放开；升级工具链时同步验证安装包内的 sidecar。
       # 显式版本装的是 minimal 工具链、不带 rustfmt，bindgen 依赖（如 apple-sys）需要，故补装。
       - name: Install Rust
@@ -121,10 +121,10 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      # ─── kb-mcp sidecar：MCP server binary，由 Tauri externalBin 带进安装包 ───
-      # 必须在 tauri build 之前完成，否则 bundle 阶段找不到 binaries/kb-mcp-<triple>(.exe)
+      # ─── pome-mcp sidecar：MCP server binary，由 Tauri externalBin 带进安装包 ───
+      # 必须在 tauri build 之前完成，否则 bundle 阶段找不到 binaries/pome-mcp-<triple>(.exe)
       # macOS 矩阵会传 --target，让 sidecar binary 与 tauri build 同 triple 对齐
-      - name: Build kb-mcp sidecar
+      - name: Build pome-mcp sidecar
         shell: bash
         run: |
           if [ -n "${{ matrix.target }}" ]; then

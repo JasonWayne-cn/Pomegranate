@@ -35,7 +35,12 @@ import { listen } from "@tauri-apps/api/event";
 import { relativeTime, stripHtml } from "@/lib/utils";
 import { buildTagPathMap } from "@/lib/tagTree";
 import { calcTextStats } from "@/lib/textStats";
-import { editorDomToSelfContainedHtml, printEditorContent } from "@/lib/printNote";
+import {
+  copyEditorContentForWord,
+  editorDomToSelfContainedHtml,
+  printEditorContent,
+} from "@/lib/printNote";
+import { printHtmlAsPdf } from "@/lib/exportPdf";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
 import { useCtrlWheelZoom } from "@/hooks/useCtrlWheelZoom";
 import { TiptapEditor } from "@/components/editor";
@@ -523,17 +528,13 @@ function MetaBar({
           <Select
             mode="multiple"
             size="small"
-            placeholder={
-              allTags.length === 0
-                ? "输入标签名后回车创建"
-                : "+ 添加 / 搜索 / 新建"
-            }
-            style={{ minWidth: 160, maxWidth: 240 }}
+            placeholder="+ 标签"
+            style={{ minWidth: 96, maxWidth: 140 }}
             value={selectedTagIds}
             onChange={onTagsChange}
             options={tagOptions}
             maxTagCount={0}
-            maxTagPlaceholder={`+ 添加`}
+            maxTagPlaceholder="+ 标签"
             popupMatchSelectWidth={240}
             notFoundContent={
               trimmedSearch
@@ -748,6 +749,12 @@ function DesktopNoteEditorPage() {
   const bindEditorBody = useCallback((el: HTMLDivElement | null) => {
     editorBodyRef.current = el;
     setEditorBodyEl(el);
+  }, []);
+  // 真正的滚动容器（正文主列）：大纲打开时滚动条应停在大纲左侧，
+  // 而不是整页最右缘。大纲的 scrollspy / 跳转都以它为 root。
+  const [editorScrollEl, setEditorScrollEl] = useState<HTMLDivElement | null>(null);
+  const bindEditorScroll = useCallback((el: HTMLDivElement | null) => {
+    setEditorScrollEl(el);
   }, []);
 
   // 工具栏独立吸顶槽位：TiptapEditor 通过 portal 把工具栏渲染到这里，
@@ -1512,29 +1519,12 @@ function DesktopNoteEditorPage() {
     open: boolean;
     mode: "setup" | "unlock";
   }>({ open: false, mode: "unlock" });
+  /** 本次打开保险库弹窗是否为了继续切换加密态（解锁成功后自动继续） */
+  const vaultPendingToggleRef = useRef(false);
 
-  async function handleToggleEncrypt() {
+  /** vault 已就绪时真正执行加密 / 取消加密 */
+  async function applyEncryptToggle() {
     if (!note) return;
-    // 先确认 vault 状态
-    let vs;
-    try {
-      vs = await vaultApi.status();
-    } catch (e) {
-      message.error(`读取 vault 状态失败：${e}`);
-      return;
-    }
-    if (vs === "notset") {
-      // 首次设置
-      setVaultModal({ open: true, mode: "setup" });
-      message.info("请先设置主密码，然后再点加密");
-      return;
-    }
-    if (vs === "locked") {
-      setVaultModal({ open: true, mode: "unlock" });
-      message.info("请先解锁保险库，然后再点加密");
-      return;
-    }
-    // unlocked
     try {
       if (note.is_encrypted) {
         await vaultApi.disableEncrypt(noteId);
@@ -1555,6 +1545,33 @@ function DesktopNoteEditorPage() {
     } catch (e) {
       message.error(String(e));
     }
+  }
+
+  async function handleToggleEncrypt() {
+    if (!note) return;
+    // 先确认 vault 状态
+    let vs;
+    try {
+      vs = await vaultApi.status();
+    } catch (e) {
+      message.error(`读取 vault 状态失败：${e}`);
+      return;
+    }
+    if (vs === "notset") {
+      // 首次设置：设置成功后自动继续本次加密操作
+      vaultPendingToggleRef.current = true;
+      setVaultModal({ open: true, mode: "setup" });
+      message.info("请先设置主密码，设置后将自动完成加密");
+      return;
+    }
+    if (vs === "locked") {
+      // 已设置但本会话未解锁：解锁成功后自动继续本次加密操作
+      vaultPendingToggleRef.current = true;
+      setVaultModal({ open: true, mode: "unlock" });
+      return;
+    }
+    // unlocked
+    await applyEncryptToggle();
   }
 
   /** Ctrl/Cmd + 点击 [[标题]] 时跳转到对应文档 */
@@ -1806,6 +1823,61 @@ function DesktopNoteEditorPage() {
     }
   }
 
+  /** R-005 导出为 PDF（旧版排版）— 复用 HTML 渲染管线，iframe 拉起系统打印对话框后另存为 PDF。 */
+  async function handleExportPdf() {
+    const hide = message.loading("正在准备 PDF 打印…", 0);
+    try {
+      const html = await exportApi.renderHtmlForPdf(noteId);
+      hide();
+      message.info("请在打印对话框中选择「另存为 PDF」", 3);
+      const safeName = title.replace(/[/\\:*?"<>|]/g, "_").trim() || "未命名";
+      await printHtmlAsPdf(html, safeName);
+    } catch (e) {
+      hide();
+      message.error(`导出 PDF 失败: ${e}`);
+    }
+  }
+
+  /** 导出为 EPUB 3：正文走 markdown 重渲，公式转 MathML，图片拆成独立资源 */
+  async function handleExportEpub() {
+    const safeName = title.replace(/[/\\:*?"<>|]/g, "_").trim() || "未命名";
+    let hideLoading: (() => void) | null = null;
+    try {
+      const filePath = await save({
+        defaultPath: `${safeName}.epub`,
+        filters: [{ name: "EPUB", extensions: ["epub"] }],
+      });
+      if (!filePath) return;
+      hideLoading = message.loading("正在生成 EPUB…", 0);
+      const result = await exportApi.exportSingleToEpub(noteId, filePath);
+      const parts = [
+        `${result.chapters} 章`,
+        result.imagesEmbedded > 0 ? `图片 ${result.imagesEmbedded} 张` : "",
+        result.mathConverted > 0 ? `公式 ${result.mathConverted} 个` : "",
+        result.mathFailed > 0 ? `${result.mathFailed} 个公式降级为文本` : "",
+        result.imagesMissing > 0 ? `${result.imagesMissing} 张图片缺失` : "",
+      ].filter(Boolean);
+      Modal.success({
+        title: "导出 EPUB 成功",
+        content: (
+          <div>
+            <p style={{ marginBottom: 4 }}>{parts.join("，")}，文件：</p>
+            <p style={{ fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
+              {result.filePath}
+            </p>
+          </div>
+        ),
+        okText: "打开所在文件夹",
+        onOk: () => revealItemInDir(result.filePath).catch(() => {}),
+        closable: true,
+      });
+    } catch (e) {
+      message.error(`导出 EPUB 失败: ${e}`);
+    } finally {
+      hideLoading?.();
+    }
+  }
+
   /**
    * 延迟到菜单关闭动画结束后再执行动作。
    *
@@ -1817,21 +1889,83 @@ function DesktopNoteEditorPage() {
     setTimeout(fn, 250);
   }
 
-  /** R-005b 打印 / 打印成 PDF：编辑器实时 DOM → 系统打印对话框（可另存为 PDF）。 */
+  /** R-005b 打印 / 打印成 PDF（所见即所得）：编辑器实时 DOM → 系统打印对话框。 */
   async function handlePrint() {
     if (!editorInstance) {
-      message.warning("编辑器尚未就绪，请稍后再试");
+      message.warning(
+        viewMode === "source"
+          ? "源码模式下无法所见即所得打印，请先退出源码模式"
+          : "编辑器尚未就绪，请稍候再试",
+      );
       return;
     }
-    // 图多的文档内嵌资源要几秒，先给个 loading；HTML 准备好并交给独立
-    // 打印窗口后即可收起——真正的 window.print() 在独立窗口里执行。
-    const hideLoading = message.loading("正在准备打印内容…", 0);
+    // 图多的文档内嵌资源要走几秒到几十秒，用可更新的 loading 报进度
+    const KEY = "kb-print-progress";
+    message.open({
+      key: KEY,
+      type: "loading",
+      content: "正在准备打印…",
+      duration: 0,
+    });
+    let skipped = 0;
     try {
-      await printEditorContent(editorInstance, title);
+      await printEditorContent(editorInstance, title, (p) => {
+        if (p.phase === "images" && p.total > 0) {
+          message.open({
+            key: KEY,
+            type: "loading",
+            content: `正在内嵌图片 ${p.current}/${p.total}…`,
+            duration: 0,
+          });
+        } else if (p.phase === "attachments" && p.total > 0) {
+          message.open({
+            key: KEY,
+            type: "loading",
+            content: "正在内嵌附件…",
+            duration: 0,
+          });
+        } else if (p.phase === "done") {
+          skipped = p.skipped ?? 0;
+          message.open({
+            key: KEY,
+            type: "loading",
+            content: "正在生成打印文档…",
+            duration: 0,
+          });
+        }
+      });
+      message.destroy(KEY);
+      message.info("请在打印对话框中选择打印机，或「另存为 PDF」", 3);
+      if (skipped > 0) {
+        message.warning(
+          `有 ${skipped} 个图片/附件体积过大未内嵌，打印结果可能缺失`,
+          5,
+        );
+      }
     } catch (e) {
-      message.error(`打印准备失败: ${e}`);
-    } finally {
-      hideLoading();
+      message.destroy(KEY);
+      message.error(`打印失败: ${e}`);
+    }
+  }
+
+  /** #12 复制为 Word：把当前文档复制成富文本（图片内嵌），可直接粘贴到 Word / WPS。 */
+  async function handleCopyForWord() {
+    if (!editorInstance) {
+      message.warning(
+        viewMode === "source"
+          ? "源码模式下无法复制为富文本，请先退出源码模式"
+          : "编辑器尚未就绪，请稍候再试",
+      );
+      return;
+    }
+    const hide = message.loading("正在复制为富文本…", 0);
+    try {
+      await copyEditorContentForWord(editorInstance, title);
+      hide();
+      message.success("已复制为富文本，可直接粘贴到 Word / WPS / 邮件");
+    } catch (e) {
+      hide();
+      message.error(`复制失败: ${e}`);
     }
   }
 
@@ -2218,16 +2352,32 @@ function DesktopNoteEditorPage() {
                     onClick: () => runAfterMenuClose(() => void handleExportWord()),
                   },
                   {
+                    key: "copy-word",
+                    label: "复制为 Word（富文本，可直接粘贴）",
+                    onClick: () =>
+                      runAfterMenuClose(() => void handleCopyForWord()),
+                  },
+                  {
                     key: "html",
                     label: "导出为 HTML (单文件)",
                     onClick: () => runAfterMenuClose(() => void handleExportHtml()),
                   },
+                  {
+                    key: "epub",
+                    label: "导出为 EPUB (.epub)",
+                    onClick: () => runAfterMenuClose(() => void handleExportEpub()),
+                  },
                   { type: "divider" },
                   {
                     key: "print",
-                    label: "打印 / 打印成 PDF",
+                    label: "打印 / 打印成 PDF（所见即所得）",
                     icon: <Printer size={14} />,
                     onClick: () => runAfterMenuClose(() => void handlePrint()),
+                  },
+                  {
+                    key: "pdf",
+                    label: "导出为 PDF (旧版排版)",
+                    onClick: () => runAfterMenuClose(() => void handleExportPdf()),
                   },
                 ],
               }}
@@ -2271,7 +2421,7 @@ function DesktopNoteEditorPage() {
       >
       {/* 可滚动的编辑主体 */}
       <div
-        className="editor-body"
+        className="editor-body editor-body--scroll-main"
         ref={bindEditorBody}
         data-outline={effectiveOutlineVisible ? "on" : undefined}
         data-outline-pos={outlinePosition}
@@ -2288,7 +2438,7 @@ function DesktopNoteEditorPage() {
           }),
         }}
       >
-        <div className="editor-main-col">
+        <div className="editor-main-col" ref={bindEditorScroll}>
         {/* 工具栏吸顶槽位：编辑器内的工具栏 portal 到这里 */}
         <div className="editor-toolbar-slot" ref={bindToolbarSlot} />
         <div className="editor-content-area">
@@ -2296,20 +2446,26 @@ function DesktopNoteEditorPage() {
               不直接用 antd Input.suffix / allowClear——两者都会包一层
               .ant-input-affix-wrapper 把 borderless 大标题撑成白底大框。 */}
           <div style={{ position: "relative" }}>
-            <Input
+            <Input.TextArea
               value={title}
               onChange={(e) => handleTitleChange(e.target.value)}
               placeholder="文档标题"
               variant="borderless"
               className="editor-title"
+              autoSize={{ minRows: 1, maxRows: 6 }}
+              onKeyDown={(e) => {
+                // 标题是单行语义：Enter 不插入换行，长标题仅靠自动折行显示
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                }
+              }}
               style={{ paddingRight: 64 }}
             />
             <div
               style={{
                 position: "absolute",
                 right: 4,
-                top: "50%",
-                transform: "translateY(-50%)",
+                top: 14,
                 display: "flex",
                 alignItems: "center",
                 gap: 6,
@@ -2454,7 +2610,7 @@ function DesktopNoteEditorPage() {
           <aside className="editor-outline-aside" data-outline-pos={outlinePosition}>
             <EditorOutline
               editor={editorInstance}
-              scrollRoot={editorBodyRef.current}
+              scrollRoot={editorScrollEl}
               onHide={toggleOutline}
             />
           </aside>
@@ -2804,9 +2960,17 @@ function DesktopNoteEditorPage() {
       <VaultModal
         open={vaultModal.open}
         mode={vaultModal.mode}
-        onClose={() => setVaultModal((s) => ({ ...s, open: false }))}
+        intent="encrypt"
+        onClose={() => {
+          // 用户取消：放弃本次待执行的加密操作
+          vaultPendingToggleRef.current = false;
+          setVaultModal((s) => ({ ...s, open: false }));
+        }}
         onSuccess={() => {
-          message.info("保险库已就绪，再次点击锁图标即可加密此文档");
+          if (!vaultPendingToggleRef.current) return;
+          vaultPendingToggleRef.current = false;
+          // 解锁 / 首次设置成功后直接继续加密，不再要求用户点第二次
+          void applyEncryptToggle();
         }}
       />
 

@@ -48,6 +48,7 @@ function syncSummary(m: ExternalMount): string {
   const labels: string[] = [];
   if (m.syncTypes.text) labels.push("文本");
   if (m.syncTypes.pdf) labels.push("PDF");
+  if (m.syncTypes.epub) labels.push("EPUB");
   if (m.syncTypes.word) labels.push("Word");
   if (m.syncTypes.slide) labels.push("演示文稿");
   if (m.syncTypes.sheet) labels.push("表格");
@@ -68,6 +69,8 @@ export function MountSettingsSection({ compact }: Props) {
   const [progress, setProgress] = useState<MountScanProgress | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [addForm] = Form.useForm<ExternalMountInput>();
+  const [addScope, setAddScope] = useState<MountSyncScope>(DEFAULT_SCOPE);
+  const addRootPath = Form.useWatch("rootPath", addForm);
   const [editOpen, setEditOpen] = useState(false);
   const [editingMount, setEditingMount] = useState<ExternalMount | null>(null);
   const [editForm] = Form.useForm<ExternalMountUpdate>();
@@ -136,16 +139,28 @@ export function MountSettingsSection({ compact }: Props) {
       dailyMode: false,
       scanInterval: 600,
     });
+    setAddScope(DEFAULT_SCOPE);
     setAddOpen(true);
   }
 
   async function submitAdd() {
+    if (
+      addScope.mode === "include" &&
+      addScope.paths.length === 0 &&
+      !addScope.rootFiles
+    ) {
+      message.error(
+        "白名单模式至少选择一个子文件夹，或开启「同步根目录直属文件」。",
+      );
+      return;
+    }
     try {
       const values = await addForm.validateFields();
-      const mount = await mountApi.add(values);
+      const mount = await mountApi.add({ ...values, syncScope: addScope });
       message.success(`已挂载「${mount.name}」，开始建立索引…`);
       setAddOpen(false);
       addForm.resetFields();
+      setAddScope(DEFAULT_SCOPE);
       await loadMounts();
       void runScan(mount.id);
     } catch (e) {
@@ -402,7 +417,10 @@ export function MountSettingsSection({ compact }: Props) {
         width={620}
         open={addOpen}
         onOk={() => void submitAdd()}
-        onCancel={() => setAddOpen(false)}
+        onCancel={() => {
+          setAddOpen(false);
+          setAddScope(DEFAULT_SCOPE);
+        }}
         okText="挂载并扫描"
         cancelText="取消"
         destroyOnHidden
@@ -420,6 +438,7 @@ export function MountSettingsSection({ compact }: Props) {
             syncTypes: {
               text: true,
               pdf: true,
+              epub: true,
               word: true,
               slide: true,
               sheet: true,
@@ -457,9 +476,14 @@ export function MountSettingsSection({ compact }: Props) {
             <div className="mb-2 text-sm">同步文件类型</div>
             <SyncTypeFields />
             <div className="mt-2 text-xs opacity-60">
-              关闭的类型不会扫描新文件。子文件夹同步范围可在创建后的「同步设置」中选择。
+              关闭的类型不会扫描新文件；可在下方设置子文件夹同步范围（白名单 / 黑名单），首次扫描即生效。
             </div>
           </div>
+          <MountScopeSelector
+            rootPath={addRootPath ?? null}
+            value={addScope}
+            onChange={setAddScope}
+          />
           <Space size="large" wrap>
             <Form.Item name="readOnly" label="只读" valuePropName="checked">
               <Switch />

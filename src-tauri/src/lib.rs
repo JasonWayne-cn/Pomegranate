@@ -1426,6 +1426,7 @@ pub fn run() {
             commands::trash::get_trash_auto_purge,
             commands::trash::set_trash_auto_purge,
             // 每日笔记模块
+            commands::daily::list_all_dailies,
             commands::daily::get_daily,
             commands::daily::get_or_create_daily,
             commands::daily::list_daily_dates,
@@ -1532,6 +1533,7 @@ pub fn run() {
             commands::mount::mount_update,
             commands::mount::mount_list,
             commands::mount::mount_list_subdirs,
+            commands::mount::mount_list_subdirs_at,
             commands::mount::mount_remove,
             commands::mount::mount_scan,
             commands::mount::mount_find_duplicates,
@@ -1555,11 +1557,13 @@ pub fn run() {
             commands::export::export_notes,
             commands::export::export_notes_zip,
             commands::export::export_single_note,
+            commands::export::export_folder_merged,
             // T-020 导出 Word / HTML
             // Word 导出仅桌面端（docx_rs 移动端编译失败）
             #[cfg(desktop)]
             commands::export::export_single_note_to_word,
             commands::export::export_single_note_to_html,
+            commands::export::export_single_note_to_epub,
             // R-005 / R-005b 打印：HTML 字符串 → 前端 hidden iframe → 系统打印对话框
             commands::export::render_note_html_for_pdf,
             commands::export::inline_note_html_assets,
@@ -1600,6 +1604,8 @@ pub fn run() {
             // PDF 模块
             commands::pdf::import_pdfs,
             commands::pdf::get_pdf_absolute_path,
+            // EPUB 模块
+            commands::epub::import_epubs,
             // 通用源文件 / Word 模块
             commands::source_file::get_converter_status,
             commands::source_file::diagnose_doc_converter,

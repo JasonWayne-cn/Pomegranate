@@ -3,7 +3,7 @@
 # 用法：./test-handshake.sh
 set -e
 
-BIN="$(dirname "$0")/../target/debug/kb-mcp.exe"
+BIN="$(dirname "$0")/../target/debug/pome-mcp.exe"
 DB="C:/Users/yecha/AppData/Roaming/edu.bit.inb/app.db"
 
 # 一次性把所有请求喂到 stdin（每行一个 JSON-RPC 帧），收集 stdout

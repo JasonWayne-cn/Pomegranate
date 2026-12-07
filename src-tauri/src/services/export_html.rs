@@ -710,7 +710,7 @@ fn inline_attachments(html: &str, data_dir: &Path) -> (String, usize, usize) {
     (result.into_owned(), inlined, missing)
 }
 
-fn guess_mime(path: &Path) -> String {
+pub(crate) fn guess_mime(path: &Path) -> String {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

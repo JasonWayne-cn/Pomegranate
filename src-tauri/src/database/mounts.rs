@@ -41,6 +41,7 @@ fn category_for_ext(ext: &str) -> Option<&'static str> {
     match ext {
         "md" | "markdown" | "txt" | "text" => Some("text"),
         "pdf" => Some("pdf"),
+        "epub" => Some("epub"),
         "docx" | "docm" | "doc" => Some("word"),
         "pptx" | "pptm" => Some("slide"),
         "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "csv" | "tsv" => Some("sheet"),

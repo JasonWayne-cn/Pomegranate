@@ -241,7 +241,7 @@ impl DocExtractService {
     }
 }
 
-fn read_zip_bytes(
+pub(crate) fn read_zip_bytes(
     zip: &mut zip::ZipArchive<std::fs::File>,
     name: &str,
 ) -> Result<Option<Vec<u8>>, AppError> {
@@ -399,12 +399,12 @@ fn push_docx_image_ref(
     out.push((rid, clean_caption(context)));
 }
 
-fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, AppError> {
+pub(crate) fn open_zip(path: &Path) -> Result<zip::ZipArchive<std::fs::File>, AppError> {
     let file = std::fs::File::open(path)?;
     Ok(zip::ZipArchive::new(file)?)
 }
 
-fn read_zip_part(
+pub(crate) fn read_zip_part(
     zip: &mut zip::ZipArchive<std::fs::File>,
     name: &str,
 ) -> Result<Option<String>, AppError> {

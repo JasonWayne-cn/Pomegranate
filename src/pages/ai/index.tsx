@@ -200,10 +200,30 @@ function DesktopAiChatPage() {
   // 角色预设（复用提示词库）：选中后由后端把正文追加到 system prompt 末尾
   const [presets, setPresets] = useState<PromptTemplate[]>([]);
 
-  // 文件夹范围（scope_folder_id）：限定本对话的 RAG / 工具检索范围
+  // 文件夹范围（scope_folder_ids）：限定本对话的 RAG / 工具检索范围（可多选）
   const [scopeModalOpen, setScopeModalOpen] = useState(false);
   const [folders, setFolders] = useState<Folder[]>([]);
-  const [scopePick, setScopePick] = useState<number | undefined>(undefined);
+  const [scopePick, setScopePick] = useState<number[]>([]);
+
+  // 范围 chip 需要显示文件夹名：进入页面就先拉一次文件夹树
+  useEffect(() => {
+    folderApi
+      .list()
+      .then(setFolders)
+      .catch(() => setFolders([]));
+  }, []);
+
+  const folderNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    const walk = (list: Folder[]) => {
+      for (const f of list) {
+        map.set(f.id, f.name);
+        if (f.children?.length) walk(f.children);
+      }
+    };
+    walk(folders);
+    return map;
+  }, [folders]);
 
   // 「全部收起」按钮每点一次 +1，TurnCard 据此收起执行过程
   const [collapseSignal, setCollapseSignal] = useState(0);
@@ -611,19 +631,30 @@ function DesktopAiChatPage() {
   function openScopeModal() {
     if (!activeConvId) return;
     const conv = conversations.find((c) => c.id === activeConvId);
-    setScopePick(conv?.scope_folder_id ?? undefined);
+    const fromList = conv?.scope_folder_ids ?? [];
+    setScopePick(
+      fromList.length > 0
+        ? fromList
+        : conv?.scope_folder_id != null
+          ? [conv.scope_folder_id]
+          : [],
+    );
     folderApi.list().then(setFolders).catch(() => setFolders([]));
     setScopeModalOpen(true);
   }
 
-  /** 确认设置文件夹范围（含子孙）；留空则清除范围 */
+  /** 确认设置文件夹范围（每个文件夹均含子孙）；留空则清除范围 */
   async function handleConfirmScope() {
     if (!activeConvId) return;
     try {
-      await aiChatApi.setScopeFolder(activeConvId, scopePick ?? null);
+      await aiChatApi.setScopeFolders(activeConvId, scopePick);
       await loadConversations();
       setScopeModalOpen(false);
-      message.success(scopePick == null ? "已清除文件夹范围" : "已限定文件夹范围");
+      message.success(
+        scopePick.length === 0
+          ? "已清除文件夹范围"
+          : `已限定 ${scopePick.length} 个文件夹范围`,
+      );
     } catch (e) {
       message.error(`设置范围失败: ${e}`);
     }
@@ -633,7 +664,7 @@ function DesktopAiChatPage() {
   async function handleClearScope() {
     if (!activeConvId) return;
     try {
-      await aiChatApi.setScopeFolder(activeConvId, null);
+      await aiChatApi.setScopeFolders(activeConvId, []);
       await loadConversations();
     } catch (e) {
       message.error(`清除范围失败: ${e}`);
@@ -906,6 +937,19 @@ function DesktopAiChatPage() {
   }
 
   const activeConv = conversations.find((c) => c.id === activeConvId);
+  // 当前会话的文件夹范围（兼容旧单值字段）及用于 chip 展示的名称
+  const activeScopeIds = useMemo(() => {
+    if (!activeConv) return [] as number[];
+    const ids = activeConv.scope_folder_ids ?? [];
+    if (ids.length > 0) return ids;
+    return activeConv.scope_folder_id != null
+      ? [activeConv.scope_folder_id]
+      : [];
+  }, [activeConv]);
+  const scopeNames = useMemo(
+    () => activeScopeIds.map((id) => folderNameById.get(id) ?? `#${id}`),
+    [activeScopeIds, folderNameById],
+  );
 
   return (
     <div className="h-full flex flex-col min-h-0" style={{ overflow: "hidden" }}>
@@ -1268,11 +1312,11 @@ function DesktopAiChatPage() {
                 }}
               >
                 {/* 顶部小标签行：文件夹范围 / 已附加文档 / 本次附件，有任一项才出现 */}
-                {(activeConv?.scope_folder_id != null ||
+                {(activeScopeIds.length > 0 ||
                   attachedNotes.length > 0 ||
                   pendingAttachments.length > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                    {activeConv?.scope_folder_id != null && (
+                    {activeScopeIds.length > 0 && (
                       <span
                         className="inline-flex items-center gap-1.5 text-xs"
                         style={{
@@ -1282,11 +1326,20 @@ function DesktopAiChatPage() {
                           background: token.colorFillTertiary,
                           boxShadow: `inset 0 0 0 0.5px ${token.colorBorder}`,
                           color: token.colorTextSecondary,
+                          maxWidth: "100%",
                         }}
-                        title="本会话只在该文件夹及其子文件夹的文档里检索作答"
+                        title={`本会话只在以下文件夹及其子文件夹的文档里检索作答：${scopeNames.join("、")}`}
                       >
-                        <FolderOpen size={12} />
-                        已限定在此文件夹（含子文件夹）范围内检索
+                        <FolderOpen size={12} style={{ flexShrink: 0 }} />
+                        <span className="truncate">
+                          已限定：
+                          {scopeNames.length <= 2
+                            ? scopeNames.join("、")
+                            : `${scopeNames.slice(0, 2).join("、")} 等 ${
+                                scopeNames.length
+                              } 个文件夹`}
+                          （含子文件夹）
+                        </span>
                         <X
                           size={11}
                           style={{ cursor: "pointer", flexShrink: 0, opacity: 0.6 }}
@@ -1372,7 +1425,7 @@ function DesktopAiChatPage() {
                       disabled={streaming}
                       style={{ height: 26, padding: "0 10px", fontSize: 12, color: token.colorTextSecondary }}
                     >
-                      附加笔记
+                      附加文档
                     </Button>
                   </Tooltip>
                   <Tooltip title="限定文件夹：只在某文件夹（含子文件夹）范围内检索作答">
@@ -1462,19 +1515,22 @@ function DesktopAiChatPage() {
         destroyOnHidden
       >
         <p className="text-xs mb-2" style={{ color: token.colorTextSecondary }}>
-          选定后，本对话的 AI 只在该文件夹及其所有子文件夹的文档里检索作答；留空 = 全库检索。
+          选定后，本对话的 AI 只在这些文件夹及其所有子文件夹的文档里检索作答（可多选）；留空 = 全库检索。
         </p>
         <TreeSelect
           style={{ width: "100%" }}
+          multiple
+          treeCheckable
           value={scopePick}
-          onChange={(v) => setScopePick(v as number | undefined)}
+          onChange={(v) => setScopePick((v as number[]) ?? [])}
           treeData={folders as unknown as Record<string, unknown>[]}
           fieldNames={{ label: "name", value: "id", children: "children" }}
-          placeholder="选择文件夹（不选 = 全库）"
+          placeholder="选择文件夹（可多选；不选 = 全库）"
           allowClear
           treeDefaultExpandAll
           showSearch
           treeNodeFilterProp="name"
+          maxTagCount="responsive"
         />
       </Modal>
 
@@ -1530,6 +1586,34 @@ function AttachNotesModal({
   const [includeDaily, setIncludeDaily] = useState(false);
   const [selected, setSelected] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
+  // 弹窗拖拽偏移：按住标题栏拖动，关闭后复位
+  const [drag, setDrag] = useState({ x: 0, y: 0 });
+
+  useEffect(() => {
+    if (!open) setDrag({ x: 0, y: 0 });
+  }, [open]);
+
+  function handleTitleMouseDown(e: React.MouseEvent<HTMLDivElement>) {
+    const target = e.target as HTMLElement;
+    if (!target.closest(".ant-modal-title")) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const originX = drag.x;
+    const originY = drag.y;
+    const handleMove = (ev: MouseEvent) => {
+      setDrag({
+        x: originX + ev.clientX - startX,
+        y: originY + ev.clientY - startY,
+      });
+    };
+    const handleUp = () => {
+      window.removeEventListener("mousemove", handleMove);
+      window.removeEventListener("mouseup", handleUp);
+    };
+    window.addEventListener("mousemove", handleMove);
+    window.addEventListener("mouseup", handleUp);
+  }
 
   // 打开时拉全部文档 + 日记，并把当前已挂载的 ID 同步到选择器
   // 日记本质是 notes 表里 is_daily=1 的文档，id 与文档同一空间，后端 get_note 透明可拉
@@ -1537,9 +1621,29 @@ function AttachNotesModal({
     if (!open) return;
     setSelected(currentIds);
     setLoading(true);
-    Promise.all([noteApi.list({ page: 1, page_size: 500 }), dailyApi.listAll()])
-      .then(([notesRes, dailies]) => {
-        setAllNotes(notesRes.items);
+
+    // 后端 list_notes 把 page_size 夹在 1~100，单次请求 500 实际只回 100 条。
+    // 文档多时后面的文档永远进不了选项（表现为"查询不到文档"），这里分页拉全。
+    const PAGE_SIZE = 100;
+    const MAX_PAGES = 100; // 兜底：最多 1 万篇，避免异常 total 导致死循环
+    async function loadAllNotes(): Promise<Note[]> {
+      const out: Note[] = [];
+      for (let page = 1; page <= MAX_PAGES; page += 1) {
+        const res = await noteApi.list({ page, page_size: PAGE_SIZE });
+        out.push(...res.items);
+        if (res.items.length === 0 || out.length >= res.total) break;
+      }
+      return out;
+    }
+
+    // 日记接口失败不应连累文档列表：单独兜底为空数组
+    const dailiesPromise = dailyApi.listAll().catch((e) => {
+      console.warn("[ai-attach] 日记列表加载失败，已忽略:", e);
+      return [] as DailyEntry[];
+    });
+    Promise.all([loadAllNotes(), dailiesPromise])
+      .then(([notes, dailies]) => {
+        setAllNotes(notes);
         setAllDailies(dailies);
         const dailyIdSet = new Set(dailies.map((d) => d.id));
         setIncludeDaily(currentIds.some((id) => dailyIdSet.has(id)));
@@ -1587,7 +1691,11 @@ function AttachNotesModal({
 
   return (
     <Modal
-      title="附加文档 / 日记到对话上下文"
+      title={
+        <span style={{ cursor: "move", userSelect: "none" }}>
+          附加文档 / 日记到对话上下文
+        </span>
+      }
       open={open}
       onCancel={onClose}
       onOk={() => onConfirm(selected)}
@@ -1595,6 +1703,14 @@ function AttachNotesModal({
       cancelText="取消"
       width={560}
       destroyOnHidden
+      modalRender={(node) => (
+        <div
+          onMouseDown={handleTitleMouseDown}
+          style={{ transform: `translate(${drag.x}px, ${drag.y}px)` }}
+        >
+          {node}
+        </div>
+      )}
     >
       <div className="flex flex-col gap-2">
         <div className="text-xs" style={{ color: "var(--kb-text-tertiary)" }}>

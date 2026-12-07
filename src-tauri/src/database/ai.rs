@@ -32,14 +32,17 @@ const AI_MODEL_COLS: &str =
 
 /// 把一行 ai_conversations 查询结果转成 AiConversation
 ///
-/// 列顺序约定（12 列）：
+/// 列顺序约定（13 列）：
 ///   id, title, model_id, attached_note_ids, created_at, updated_at,
 ///   agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned,
-///   scope_folder_id, preset_id
+///   scope_folder_id, preset_id, scope_folder_ids
 fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversation> {
     let attached_json: String = row.get(3)?;
     // 反序列化失败回退空数组（防御性：旧数据 / 手动改坏的情况下不让查询炸）
     let attached_note_ids: Vec<i64> = serde_json::from_str(&attached_json).unwrap_or_default();
+    let scope_json: String = row.get(12)?;
+    let scope_folder_ids: Vec<i64> =
+        serde_json::from_str(&scope_json).unwrap_or_default();
     Ok(AiConversation {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -53,10 +56,11 @@ fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversatio
         is_pinned: row.get::<_, i32>(9)? != 0,
         scope_folder_id: row.get(10)?,
         preset_id: row.get(11)?,
+        scope_folder_ids,
     })
 }
 
-const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned, scope_folder_id, preset_id";
+const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned, scope_folder_id, preset_id, scope_folder_ids";
 
 #[cfg(test)]
 mod tests {
@@ -488,13 +492,17 @@ impl Database {
         model_id: i64,
         scope_folder_id: Option<i64>,
     ) -> Result<AiConversation, AppError> {
+        let scope_ids: Vec<i64> = scope_folder_id.into_iter().collect();
+        let scope_json = serde_json::to_string(&scope_ids)
+            .map_err(|e| AppError::Custom(format!("序列化范围文件夹失败: {}", e)))?;
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         conn.execute(
-            "INSERT INTO ai_conversations (title, model_id, scope_folder_id) VALUES (?1, ?2, ?3)",
-            rusqlite::params![title, model_id, scope_folder_id],
+            "INSERT INTO ai_conversations (title, model_id, scope_folder_id, scope_folder_ids)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![title, model_id, scope_folder_id, scope_json],
         )?;
         let id = conn.last_insert_rowid();
         let sql = format!(
@@ -536,24 +544,36 @@ impl Database {
         Ok(())
     }
 
-    /// 设置对话的 RAG 文件夹范围（"对此文件夹问 AI"在对话里随时改）。
+    /// 设置对话的 RAG 文件夹范围（支持多个文件夹，每个含所有子孙）。
     ///
-    /// scope_folder_id = None 表示清除范围（恢复全库检索）。
-    pub fn set_conversation_scope_folder(
+    /// 空数组表示清除范围（恢复全库检索）。旧字段 `scope_folder_id` 同步写首项，
+    /// 供尚未升级的读取路径兼容。
+    pub fn set_conversation_scope_folders(
         &self,
         conversation_id: i64,
-        scope_folder_id: Option<i64>,
+        folder_ids: &[i64],
     ) -> Result<(), AppError> {
+        // 去重且保持用户选择顺序
+        let mut unique: Vec<i64> = Vec::with_capacity(folder_ids.len());
+        for id in folder_ids {
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        let json = serde_json::to_string(&unique)
+            .map_err(|e| AppError::Custom(format!("序列化范围文件夹失败: {}", e)))?;
+        let first = unique.first().copied();
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let affected = conn.execute(
             "UPDATE ai_conversations
-                 SET scope_folder_id = ?1,
+                 SET scope_folder_ids = ?1,
+                     scope_folder_id = ?2,
                      updated_at = datetime('now', 'localtime')
-             WHERE id = ?2",
-            rusqlite::params![scope_folder_id, conversation_id],
+             WHERE id = ?3",
+            rusqlite::params![json, first, conversation_id],
         )?;
         if affected == 0 {
             return Err(AppError::NotFound(format!(
@@ -671,9 +691,11 @@ impl Database {
         let affected = tx.execute(
             "INSERT INTO ai_conversations
                  (title, model_id, attached_note_ids, agent_max_rounds,
-                  agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id)
+                  agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
+                  scope_folder_ids)
              SELECT title, model_id, attached_note_ids, agent_max_rounds,
-                    agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id
+                    agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
+                    scope_folder_ids
              FROM ai_conversations WHERE id = ?1",
             [id],
         )?;
@@ -734,9 +756,11 @@ impl Database {
         let affected = tx.execute(
             "INSERT INTO ai_conversations
                  (title, model_id, attached_note_ids, agent_max_rounds,
-                  agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id)
+                  agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
+                  scope_folder_ids)
              SELECT title, model_id, attached_note_ids, agent_max_rounds,
-                    agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id
+                    agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
+                    scope_folder_ids
              FROM ai_conversations WHERE id = ?1",
             [id],
         )?;

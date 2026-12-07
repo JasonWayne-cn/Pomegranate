@@ -457,7 +457,7 @@ impl SyncService {
     /// 3. **清 `-wal` / `-shm`**：WAL 模式下这两个文件与 db 主文件是一套。只换 db 主文件而留下
     ///    旧 WAL，SQLite 下次打开会把旧 WAL 的页回放到新库上 → **数据库损坏**。
     ///    （正常情况 `Database::release()` 关连接时 SQLite 会自行清掉，但只有它是最后一个连接时才成立；
-    ///    本项目存在 kb-mcp sidecar 也连同一个库的场景，所以必须显式删。）
+    ///    本项目存在 pome-mcp sidecar 也连同一个库的场景，所以必须显式删。）
     /// 4. **最后 rename**：同目录内 rename 是原子的，要么新库生效要么原库原封不动，不存在中间态。
     fn commit_db_replacement(db_path: &Path, tmp_path: &Path) -> Result<(), AppError> {
         // 1. 校验新库
@@ -501,7 +501,7 @@ impl SyncService {
                         let _ = fs::remove_file(tmp_path);
                         return Err(AppError::Custom(format!(
                             "清理 {} 失败，已中止导入（原数据未受影响）。\
-                             常见原因：接入了知识库的外部 AI 工具（Claude、Cursor 等，进程名 kb-mcp）\
+                             常见原因：接入了知识库的外部 AI 工具（Claude、Cursor 等，进程名 pome-mcp）\
                              正打开着数据库，请先退出这些工具再重试: {}",
                             side.display(),
                             e
@@ -1640,7 +1640,7 @@ mod tests {
 
         let dest = dir.join("app.db");
         mk_db(&dest, "旧数据");
-        // 伪造遗留的 WAL 三件套（真实场景：kb-mcp 等第二个连接在开着，SQLite 关连接时没清掉）
+        // 伪造遗留的 WAL 三件套（真实场景：pome-mcp 等第二个连接在开着，SQLite 关连接时没清掉）
         fs::write(dir.join("app.db-wal"), b"stale-wal-content").unwrap();
         fs::write(dir.join("app.db-shm"), b"stale-shm-content").unwrap();
 

@@ -1,4 +1,4 @@
-//! Windows 7 compatibility stubs shared by the desktop app and the kb-mcp sidecar.
+//! Windows 7 compatibility stubs shared by the desktop app and the pome-mcp sidecar.
 //!
 //! 这些函数在 Windows 8+ 由系统 DLL 提供，Windows 7 上不存在。启用 `win7-compat`
 //! feature 时通过 `#[no_mangle]` 导出，配合 build.rs 的 `/DEF` 与 `/FORCE:MULTIPLE`

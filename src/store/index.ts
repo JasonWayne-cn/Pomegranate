@@ -557,16 +557,16 @@ interface AppStore {
    */
   notesHeadingFolded: Record<number, string[]>;
   /**
-   * NotesPanel 首次进入是否已执行"全部折叠初始化"（持久化）。
-   * false = 用户从未打开过侧栏（或老版本升级），首次拿到 folders 时把全部 id 灌进 collapsed。
+   * NotesPanel 首次进入是否已执行"树展开初始化"（持久化）。
+   * false = 用户从未打开过侧栏（或老版本升级），首次拿到 folders 时清空折叠集合（全部展开）。
    * true = 已初始化，后续完全由用户操作驱动展开/折叠。
    */
   notesFoldersInitialCollapseDone: boolean;
   /**
    * NotesPanel「每次启动默认收起所有文件夹」开关（持久化，默认 true）。
-   * 开启时：每次应用启动后首次拿到文件夹，就把全部文件夹折叠一次；
+   * 开启时（默认）：每次应用启动后首次拿到文件夹，就把全部文件夹折叠一次；
    *        之后由用户操作驱动展开/折叠（本次会话内记忆，重启再次收起）。
-   * 关闭时：回到"跨重启记住上次展开/折叠状态"的行为。
+   * 关闭时：跨重启记住上次展开/折叠状态。
    */
   notesCollapseFoldersOnStartup: boolean;
   /** 文档侧栏目录树是否画层级连线（点线参考线，类似 Windows 资源管理器） */
@@ -2064,16 +2064,19 @@ export async function loadThemeFromStore() {
       useAppStore.getState().setTasksCalendarColorBy(tccb);
     }
 
-    // 先恢复"启动默认收起"开关（默认 true）。必须先读它，再决定是否恢复折叠集合：
-    // 开启时启动要全部收起，恢复上次会话的折叠集合没意义且会与"启动收起"逻辑打架，直接跳过。
+    // 先恢复"启动默认收起"开关（默认 true = 每次启动全部收起）。
+    // 没有显式持久化该键（老版本 / 从未改动）时也按默认收起处理。
     const ncfos = await store.get<boolean>("notesCollapseFoldersOnStartup");
-    const collapseOnStartup = typeof ncfos === "boolean" ? ncfos : true;
-    if (typeof ncfos === "boolean") {
-      useAppStore.setState({ notesCollapseFoldersOnStartup: ncfos });
-    }
+    const hasExplicitCollapseOnStartup = typeof ncfos === "boolean";
+    const collapseOnStartup = hasExplicitCollapseOnStartup ? ncfos : true;
+    useAppStore.setState({ notesCollapseFoldersOnStartup: collapseOnStartup });
     // 恢复 NotesPanel 折叠偏好（仅"启动收起"关闭时恢复；开启时交给启动收起逻辑全部收起）
     const nck = await store.get<string[]>("notesCollapsedFolderKeys");
-    if (!collapseOnStartup && Array.isArray(nck)) {
+    if (
+      hasExplicitCollapseOnStartup &&
+      !collapseOnStartup &&
+      Array.isArray(nck)
+    ) {
       useAppStore.setState({
         notesCollapsedFolderKeys: nck.filter((k) => typeof k === "string"),
       });
