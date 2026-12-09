@@ -420,6 +420,21 @@ fn scope_file_allowed(scope: &MountSyncScope, rel_file: &str) -> bool {
     }
 }
 
+/// WalkDir 剪枝谓词：目录按同步范围剪枝；文件不在剪枝阶段过滤。
+///
+/// 文件必须留给后续 `scope_file_allowed` 判定。否则白名单（Include）模式下
+/// 根目录直属文件的相对路径既不等于也不包含于任何选中子目录，
+/// 会被当作"范围外目录"直接剪掉，导致新文件漏检、已有根目录文档被误标缺失。
+fn walk_entry_allowed(scope: &MountSyncScope, root: &Path, entry: &walkdir::DirEntry) -> bool {
+    if should_skip_dir(entry) {
+        return false;
+    }
+    if !entry.file_type().is_dir() {
+        return true;
+    }
+    scope_dir_allowed(scope, &rel_path_of(entry.path(), root))
+}
+
 /// 删除当前范围之外的影子文档（只删数据库行，不动磁盘文件）。
 fn delete_out_of_scope_notes(
     db: &Database,
@@ -736,13 +751,7 @@ impl MountService {
         let files: Vec<PathBuf> = WalkDir::new(&root)
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|e| {
-                !should_skip_dir(e)
-                    && scope_dir_allowed(
-                        &mount.sync_scope,
-                        &rel_path_of(e.path(), &root),
-                    )
-            })
+            .filter_entry(|e| walk_entry_allowed(&mount.sync_scope, &root, e))
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_type().is_file()
@@ -1664,6 +1673,45 @@ mod tests {
     fn include_scope_requires_something_to_sync() {
         assert!(normalize_scope(scope(MountScopeMode::Include, &[], false)).is_err());
         assert!(normalize_scope(scope(MountScopeMode::Include, &[], true)).is_ok());
+    }
+
+    /// 回归测试：白名单模式下根目录直属文件曾被 `filter_entry` 误剪。
+    #[test]
+    fn include_scope_walk_keeps_root_files_when_enabled() {
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_walk_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let selected = root.join("工程制图教改");
+        let other = root.join("其他目录");
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(root.join("Pomegranate Readme.md"), "# hi").unwrap();
+        std::fs::write(selected.join("a.md"), "a").unwrap();
+        std::fs::write(other.join("c.md"), "c").unwrap();
+
+        let scope = scope(MountScopeMode::Include, &["工程制图教改"], true);
+        let files: Vec<String> = walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_entry(|e| walk_entry_allowed(&scope, &root, e))
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_type().is_file()
+                    && scope_file_allowed(&scope, &rel_path_of(e.path(), &root))
+            })
+            .map(|e| rel_path_of(e.path(), &root))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            files.contains(&"Pomegranate Readme.md".to_string()),
+            "根目录文件不应被剪枝: {files:?}"
+        );
+        assert!(files.contains(&"工程制图教改/a.md".to_string()));
+        assert!(
+            !files.contains(&"其他目录/c.md".to_string()),
+            "未选中子目录的文件仍应排除: {files:?}"
+        );
     }
 }
 
