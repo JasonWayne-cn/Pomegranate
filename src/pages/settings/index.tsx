@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Card,
   Typography,
@@ -18,16 +18,14 @@ import {
   Slider,
   Spin,
 } from "antd";
-import { SyncOutlined, PlusOutlined, PictureOutlined } from "@ant-design/icons";
-import { Trash2, Pencil, LayoutTemplate, Power, Palette, Cog, UserRound, Monitor, Rocket, Info, Layers, Package, Heart } from "lucide-react";
+import { PlusOutlined, PictureOutlined } from "@ant-design/icons";
+import { Trash2, Pencil, LayoutTemplate, Power, Palette, Layers, Puzzle } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import type { NoteTemplate, NoteTemplateInput } from "@/types";
-import { systemApi, templateApi, autostartApi, configApi } from "@/lib/api";
+import { templateApi, autostartApi, configApi } from "@/lib/api";
 import { useAppStore } from "@/store";
-import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncTabs } from "@/components/settings/SyncTabs";
 import { ComponentsSection } from "@/components/settings/ComponentsSection";
 import { DataDirSection } from "@/components/settings/DataDirSection";
@@ -39,11 +37,18 @@ import { McpHttpSection } from "@/components/settings/McpHttpSection";
 import { TiptapEditor } from "@/components/editor";
 import { AboutDetails, CommunitySection, SponsorSection } from "@/pages/about";
 import { FeedbackSection } from "@/components/feedback/FeedbackSection";
+import { SettingsNav } from "@/components/settings/SettingsNav";
 
-// 插件 / 扩展包管理按需加载：只有切到对应 Tab 才拉取，不影响设置页首屏
-const ExtensionsPage = lazy(() => import("@/pages/extensions"));
+// 扩展 / 模板库按需加载：只有切到对应 Tab 才拉取，不影响设置页首屏
+const ExtensionsView = lazy(() =>
+  import("@/pages/extensions").then((m) => ({ default: m.ExtensionsView })),
+);
+const TemplateLibrary = lazy(() => import("@/pages/extensions/TemplateLibrary"));
 
-const { Title, Text } = Typography;
+/** 复用扩展安装服务、由「扩展」列表统一管理的组件 id（避免两处重复展示） */
+const EXTENSION_MANAGED_COMPONENT_IDS = ["ppt-master", "research-assistant"];
+
+const { Text } = Typography;
 
 /**
  * 把回调推迟到浏览器空闲时段。
@@ -73,32 +78,19 @@ function cancelIdle(handle: IdleHandle): void {
   }
 }
 
-// ─── 竖直 Tab 配置 ────────────────────────────────────
+// ─── 旧 Tab 深链兼容：/settings?tab=xxx → 滚动到对应分区 ────────
 
-const TAB_KEYS = {
-  about: "about",
-  community: "community",
-  plugins: "plugins",
-  extensions: "extensions",
-  appConfig: "app-config",
-  extras: "extras",
-  personal: "personal",
-  display: "display",
-  startup: "startup",
-} as const;
-
-type TabKey = (typeof TAB_KEYS)[keyof typeof TAB_KEYS];
-
-function sectionIdToTab(sectionId: string): TabKey | null {
-  if (/^settings-(data-dir|data-migration|sync|auto-save)$/.test(sectionId)) return TAB_KEYS.appConfig;
-  if (/^settings-app-lock$/.test(sectionId)) return TAB_KEYS.about;
-  if (/^settings-mcp-http$/.test(sectionId)) return TAB_KEYS.extras;
-  if (/^settings-(templates|shortcuts)$/.test(sectionId)) return TAB_KEYS.personal;
-  if (/^settings-appearance$/.test(sectionId)) return TAB_KEYS.display;
-  if (/^settings-(update|startup|features)$/.test(sectionId)) return TAB_KEYS.startup;
-  if (/^settings-/.test(sectionId)) return TAB_KEYS.about;
-  return null;
-}
+const LEGACY_TAB_TARGETS: Record<string, string> = {
+  about: "settings-about",
+  community: "settings-community",
+  plugins: "settings-extensions",
+  extensions: "settings-extensions",
+  "app-config": "settings-data-dir",
+  extras: "settings-sidebar",
+  personal: "settings-templates",
+  display: "settings-notes-list",
+  startup: "settings-startup",
+};
 
 /** ─── 笔记列表偏好 ───────────────────────────────────── */
 
@@ -259,10 +251,6 @@ function AppearanceSection() {
   );
 }/** 插件设置 Tab 的 DOM 挂载器（参考 PluginPanelViewPage 模式） */
 function DesktopSettingsPage() {
-  const [checking, setChecking] = useState(false);
-  const updater = useUpdater();
-  const [appVersion, setAppVersion] = useState("0.1.0");
-
   // 模板管理状态
   const [tplList, setTplList] = useState<NoteTemplate[]>([]);
   const [tplLoading, setTplLoading] = useState(false);
@@ -275,27 +263,10 @@ function DesktopSettingsPage() {
   const [startMinimized, setStartMinimized] = useState(false);
   const [autostartLoading, setAutostartLoading] = useState(false);
   const [startMinimizedLoading, setStartMinimizedLoading] = useState(false);
-  const [multiInstanceEnabled, setMultiInstanceEnabled] = useState(false);
-  const [multiInstanceLoading, setMultiInstanceLoading] = useState(false);
   // 关闭按钮行为：ask=每次询问 / minimize=最小化到托盘 / exit=直接退出
   const [closeAction, setCloseAction] = useState<"ask" | "minimize" | "exit">(
     "ask",
   );
-
-  async function handleCheckUpdate() {
-    if (!updater) return;
-    setChecking(true);
-    try {
-      const r = await updater.checkManually();
-      if (r.error) {
-        message.warning(`检查更新失败: ${r.error}`);
-      } else if (!r.hasUpdate) {
-        message.success("当前已是最新版本");
-      }
-    } finally {
-      setChecking(false);
-    }
-  }
 
   async function loadTemplates() {
     setTplLoading(true);
@@ -353,35 +324,36 @@ function DesktopSettingsPage() {
     }
   }
 
-  // ─── 竖直 Tab 状态 ────────────────────────────────
-  const [searchParams, setSearchParams] = useSearchParams();
-  const rawTab = searchParams.get("tab") as TabKey | null;
-  // 「插件」页签已并入「扩展」：旧链接仍然落到扩展管理
-  const activeTab =
-    rawTab === TAB_KEYS.plugins ? TAB_KEYS.extensions : (rawTab ?? TAB_KEYS.about);
-  function setActiveTab(key: TabKey) {
-    setSearchParams({ tab: key }, { replace: true });
+  // ─── 左导航滚动区 ────────────────────────────────
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  function scrollToSection(id: string) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    el.classList.add("settings-target-flash");
+    setTimeout(() => el.classList.remove("settings-target-flash"), 1800);
   }
 
-  // 从其他页面带 state.scrollTo 跳转过来时，切到对应 Tab
+  // 旧深链 /settings?tab=xxx → 滚动到对应分区
+  const [searchParams] = useSearchParams();
+  useEffect(() => {
+    const tab = searchParams.get("tab");
+    if (!tab) return;
+    const target = LEGACY_TAB_TARGETS[tab];
+    if (target) {
+      const raf = requestAnimationFrame(() => scrollToSection(target));
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [searchParams]);
+
+  // 从其他页面带 state.scrollTo 跳转过来时，滚动到对应分区
   const location = useLocation();
   useEffect(() => {
     const target = (location.state as { scrollTo?: string } | null)?.scrollTo;
     if (!target) return;
-    const tab = sectionIdToTab(target);
-    if (tab) {
-      setActiveTab(tab);
-      const raf = requestAnimationFrame(() => {
-        const el = document.getElementById(target);
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "start" });
-          el.classList.add("settings-target-flash");
-          const t = setTimeout(() => el.classList.remove("settings-target-flash"), 1800);
-          return () => clearTimeout(t);
-        }
-      });
-      return () => cancelAnimationFrame(raf);
-    }
+    const raf = requestAnimationFrame(() => scrollToSection(target));
+    return () => cancelAnimationFrame(raf);
   }, [location.state]);
 
   useEffect(() => {
@@ -391,20 +363,11 @@ function DesktopSettingsPage() {
     const handle = scheduleIdle(() => {
       // loadFolders 已由 foldersRefreshTick useEffect 在首次挂载时触发
       loadTemplates();
-      systemApi
-        .getSystemInfo()
-        .then((info) => setAppVersion(info.appVersion))
-        .catch(() => {});
       // 读取启动设置：autostart 状态来自系统注册项，start_minimized 存在 app_config 表
       autostartApi.isEnabled().then(setAutostartEnabled).catch(() => {});
       configApi
         .get("start_minimized")
         .then((v) => setStartMinimized(v === "1"))
-        .catch(() => {});
-      // 多开开关存在 framework_app_data_dir 下的 flag 文件，启动早期就要读得到
-      systemApi
-        .getMultiInstanceEnabled()
-        .then(setMultiInstanceEnabled)
         .catch(() => {});
       configApi
         .get("window.close_action")
@@ -444,23 +407,6 @@ function DesktopSettingsPage() {
     }
   }
 
-  async function handleMultiInstanceToggle(next: boolean) {
-    setMultiInstanceLoading(true);
-    try {
-      await systemApi.setMultiInstanceEnabled(next);
-      setMultiInstanceEnabled(next);
-      message.info(
-        next
-          ? "已允许多开实例，下次启动生效"
-          : "已禁止多开，下次再启动会唤起当前窗口",
-      );
-    } catch (e) {
-      message.error(`设置失败: ${e}`);
-    } finally {
-      setMultiInstanceLoading(false);
-    }
-  }
-
   async function handleCloseActionChange(next: "ask" | "minimize" | "exit") {
     try {
       await configApi.set("window.close_action", next);
@@ -470,286 +416,237 @@ function DesktopSettingsPage() {
     }
   }
 
-  /** 扁平化文件夹树为选项列表 */
   return (
-    <div className="settings-tabs-page">
-      <div style={{ marginBottom: 16 }}>
-        <Title level={3}>设置</Title>
-      </div>
+    <div className="editor-page kb-settings">
+      <SettingsNav scrollRef={scrollRef} />
 
-      <Tabs
-        activeKey={activeTab}
-        onChange={(key) => setActiveTab(key as TabKey)}
-        tabPosition="left"
-        destroyInactiveTabPane={false}
-        className="settings-tabs-shell"
-        items={[
-          // ─── Tab 1: 关于（系统信息 / 社区 / 赞赏 / 推荐，置于首位）────
-          {
-            key: TAB_KEYS.about,
-            label: <span className="flex items-center gap-2"><Info size={16} />关于</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                {/* 社区 / 赞赏已拆成独立 Tab */}
-                <AboutDetails
-                  showHeader={false}
-                  showAnchorNav={false}
-                  showSettingsButton={false}
-                  sections={{ community: false, sponsor: false }}
+      <div className="kb-set-scroll" ref={scrollRef}>
+        <div className="kb-set-inner">
+          {/* ─── 关于（系统信息 / 推荐，社区/赞赏拆到独立分区）──── */}
+          <div id="settings-about">
+            <AboutDetails
+              showHeader={false}
+              showAnchorNav={false}
+              showSettingsButton={false}
+              sections={{ community: false, sponsor: false }}
+            />
+          </div>
+
+          {/* ─── 启动设置（含应用启动锁）────────────────── */}
+          <div id="settings-startup">
+            <Card
+              title={
+                <span className="flex items-center gap-2">
+                  <Power size={16} />
+                  启动设置
+                </span>
+              }
+            >
+            <div className="grid grid-cols-2 gap-6 py-1">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div>开机自动启动</div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    登录系统后自动打开 Pomegranate，用于定时提醒等后台任务
+                  </Text>
+                </div>
+                <Switch
+                  checked={autostartEnabled}
+                  loading={autostartLoading}
+                  onChange={handleAutostartToggle}
                 />
-                <AppLockSection />
               </div>
-            ),
-          },
-          // ─── Tab 2: 扩展（统一管理内部插件与扩展包）─────
-          {
-            key: TAB_KEYS.extensions,
-            label: <span className="flex items-center gap-2"><Package size={16} />扩展</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <ComponentsSection />
-                <Suspense
-                  fallback={
-                    <div className="flex justify-center py-12">
-                      <Spin />
-                    </div>
-                  }
-                >
-                  <ExtensionsPage />
-                </Suspense>
-              </div>
-            ),
-          },
-          // ─── Tab 4: 侧边栏（原「功能扩展」）──────────────
-          {
-            key: TAB_KEYS.extras,
-            label: <span className="flex items-center gap-2"><Layers size={16} />侧边栏</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <McpHttpSection />
-                <FeatureModulesSection title="侧边栏" />
-              </div>
-            ),
-          },
-          // ─── Tab 5: 应用设置 ──────────────────────────
-          {
-            key: TAB_KEYS.appConfig,
-            label: <span className="flex items-center gap-2"><Cog size={16} />应用设置</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <div id="settings-data-dir">
-                  <DataDirSection />
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div>启动时最小化到托盘</div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    仅在开机自动启动时生效；手动双击打开仍会正常显示窗口
+                  </Text>
                 </div>
-
-                <DocumentSettingsSection />
-
-                <div id="settings-sync">
-                  <SyncTabs />
+                <Switch
+                  checked={startMinimized}
+                  loading={startMinimizedLoading}
+                  disabled={!autostartEnabled}
+                  onChange={handleStartMinimizedToggle}
+                />
+              </div>
+            </div>
+            <div
+              className="py-1 mt-2"
+              style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div style={{ flex: 1 }}>
+                  <div>关闭窗口时</div>
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    点击右上角关闭按钮的行为。选"每次询问"会弹出三选一对话框。
+                  </Text>
                 </div>
-              </div>
-            ),
-          },
-          // ─── Tab 6: 显示设置 ──────────────────────────
-          {
-            key: TAB_KEYS.display,
-            label: <span className="flex items-center gap-2"><Monitor size={16} />显示设置</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <NotesListSection />
-                <AppearanceSection />
-              </div>
-            ),
-          },
-          // ─── Tab 7: 个性设置 ──────────────────────────
-          {
-            key: TAB_KEYS.personal,
-            label: <span className="flex items-center gap-2"><UserRound size={16} />个性设置</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <Card
-                  id="settings-templates"
-                  title={
-                    <span className="flex items-center gap-2">
-                      <LayoutTemplate size={16} />
-                      文档模板
-                    </span>
-                  }
-                  extra={
-                    <Button
-                      type="primary"
-                      size="small"
-                      icon={<PlusOutlined />}
-                      onClick={openAddTemplate}
-                    >
-                      新建模板
-                    </Button>
-                  }
+                <Radio.Group
+                  value={closeAction}
+                  onChange={(e) => handleCloseActionChange(e.target.value)}
+                  optionType="button"
+                  buttonStyle="solid"
                 >
-                  <Table
-                    columns={[
-                      { title: "模板名称", dataIndex: "name", key: "name" },
-                      {
-                        title: "描述",
-                        dataIndex: "description",
-                        key: "description",
-                        ellipsis: true,
-                        render: (text: string) => (
-                          <Text type="secondary" style={{ fontSize: 12 }}>
-                            {text || "—"}
-                          </Text>
-                        ),
-                      },
-                      {
-                        title: "操作",
-                        key: "action",
-                        width: 100,
-                        render: (_: unknown, record: NoteTemplate) => (
-                          <Space size="small">
-                            <Button type="text" size="small" icon={<Pencil size={14} />} onClick={() => openEditTemplate(record)} />
-                            <Popconfirm title="确认删除此模板？" onConfirm={() => handleDeleteTemplate(record.id)}>
-                              <Button type="text" size="small" danger icon={<Trash2 size={14} />} />
-                            </Popconfirm>
-                          </Space>
-                        ),
-                      },
-                    ]}
-                    dataSource={tplList}
-                    rowKey="id"
-                    loading={tplLoading}
-                    pagination={false}
-                    size="small"
-                  />
-                </Card>
-
-                <div id="settings-shortcuts">
-                  <ShortcutsSection />
-                </div>
+                  <Radio.Button value="ask">每次询问</Radio.Button>
+                  <Radio.Button value="minimize">最小化到托盘</Radio.Button>
+                  <Radio.Button value="exit">直接退出</Radio.Button>
+                </Radio.Group>
               </div>
-            ),
-          },
-          // ─── Tab 8: 社区&支持（原关于页内两个板块）──────────
-          {
-            key: TAB_KEYS.community,
-            label: <span className="flex items-center gap-2"><Heart size={16} />社区&支持</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <FeedbackSection />
-                <CommunitySection />
-                <SponsorSection />
-              </div>
-            ),
-          },
-          // ─── Tab 9: 更新启动 ──────────────────────────
-          {
-            key: TAB_KEYS.startup,
-            label: <span className="flex items-center gap-2"><Rocket size={16} />更新启动</span>,
-            children: (
-              <div className="settings-tabs-stack">
-                <Card id="settings-update" title="软件更新">
-                  <Space wrap>
-                    <Button
-                      icon={<SyncOutlined spin={checking} />}
-                      onClick={handleCheckUpdate}
-                      loading={checking}
-                    >
-                      检查更新
-                    </Button>
-                    <Text type="secondary">当前版本: {appVersion}</Text>
-                    <Button
-                      type="link"
-                      size="small"
-                      onClick={() => openUrl("https://me.bit.edu.cn/")}
-                    >
-                      官网 https://me.bit.edu.cn/
-                    </Button>
-                  </Space>
-                </Card>
+            </div>
+            </Card>
+            <AppLockSection />
+          </div>
 
-                <Card
-                  id="settings-startup"
-                  title={
-                    <span className="flex items-center gap-2">
-                      <Power size={16} />
-                      启动设置
-                    </span>
-                  }
-                >
-                  <div className="flex items-center justify-between py-1">
-                    <div>
-                      <div>开机自动启动</div>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        登录系统后自动打开 Pomegranate，用于定时提醒等后台任务
-                      </Text>
-                    </div>
-                    <Switch
-                      checked={autostartEnabled}
-                      loading={autostartLoading}
-                      onChange={handleAutostartToggle}
-                    />
-                  </div>
-                  <div
-                    className="flex items-center justify-between py-1 mt-2"
-                    style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
-                  >
-                    <div>
-                      <div>启动时最小化到托盘</div>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        仅在开机自动启动时生效；手动双击打开仍会正常显示窗口
-                      </Text>
-                    </div>
-                    <Switch
-                      checked={startMinimized}
-                      loading={startMinimizedLoading}
-                      disabled={!autostartEnabled}
-                      onChange={handleStartMinimizedToggle}
-                    />
-                  </div>
-                  <div
-                    className="flex items-center justify-between py-1 mt-2"
-                    style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
-                  >
-                    <div>
-                      <div>允许多开实例</div>
-                      <Text type="secondary" style={{ fontSize: 12 }}>
-                        关闭时再次启动会唤起已有窗口（默认）；开启后每次启动都开新窗口，
-                        注意多个实例同时写同一份数据库可能导致冲突。下次启动生效。
-                      </Text>
-                    </div>
-                    <Switch
-                      checked={multiInstanceEnabled}
-                      loading={multiInstanceLoading}
-                      onChange={handleMultiInstanceToggle}
-                    />
-                  </div>
-                  <div
-                    className="py-1 mt-2"
-                    style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div style={{ flex: 1 }}>
-                        <div>关闭窗口时</div>
-                        <Text type="secondary" style={{ fontSize: 12 }}>
-                          点击右上角关闭按钮的行为。选"每次询问"会弹出三选一对话框。
-                        </Text>
-                      </div>
-                      <Radio.Group
-                        value={closeAction}
-                        onChange={(e) => handleCloseActionChange(e.target.value)}
-                        optionType="button"
-                        buttonStyle="solid"
+          {/* ─── 扩展与组件（统一管理组件 / 扩展 / 模板库）────── */}
+          <div id="settings-extensions">
+            <Card
+              title={
+                <span className="flex items-center gap-2">
+                  <Puzzle size={16} />
+                  扩展与组件
+                </span>
+              }
+            >
+              <Tabs
+                items={[
+                  {
+                    key: "components",
+                    label: "组件",
+                    children: (
+                      <ComponentsSection
+                        compact
+                        hiddenIds={EXTENSION_MANAGED_COMPONENT_IDS}
+                      />
+                    ),
+                  },
+                  {
+                    key: "extensions",
+                    label: "扩展",
+                    children: (
+                      <Suspense
+                        fallback={
+                          <div className="flex justify-center py-12">
+                            <Spin />
+                          </div>
+                        }
                       >
-                        <Radio.Button value="ask">每次询问</Radio.Button>
-                        <Radio.Button value="minimize">最小化到托盘</Radio.Button>
-                        <Radio.Button value="exit">直接退出</Radio.Button>
-                      </Radio.Group>
-                    </div>
-                  </div>
-                </Card>
-              </div>
-            ),
-          },
-        ]}
-      />
+                        <ExtensionsView />
+                      </Suspense>
+                    ),
+                  },
+                  {
+                    key: "templates",
+                    label: "模板库",
+                    children: (
+                      <Suspense
+                        fallback={
+                          <div className="flex justify-center py-12">
+                            <Spin />
+                          </div>
+                        }
+                      >
+                        <TemplateLibrary />
+                      </Suspense>
+                    ),
+                  },
+                ]}
+              />
+            </Card>
+          </div>
+
+          {/* ─── 侧边栏（原「功能扩展」）────────────────── */}
+          <div id="settings-sidebar">
+            <FeatureModulesSection title="侧边栏" />
+          </div>
+
+          {/* ─── 数据目录 ──────────────────────────────── */}
+          <div id="settings-data-dir">
+            <DataDirSection />
+          </div>
+
+          {/* ─── 文档 ──────────────────────────────────── */}
+          <DocumentSettingsSection />
+
+          {/* ─── 同步备份 ──────────────────────────────── */}
+          <div id="settings-sync">
+            <SyncTabs />
+          </div>
+
+          {/* ─── 笔记列表 / 外观自定义 ───────────────────── */}
+          <NotesListSection />
+          <AppearanceSection />
+
+          {/* ─── 文档模板 ──────────────────────────────── */}
+          <Card
+            id="settings-templates"
+            title={
+              <span className="flex items-center gap-2">
+                <LayoutTemplate size={16} />
+                文档模板
+              </span>
+            }
+            extra={
+              <Button
+                type="primary"
+                size="small"
+                icon={<PlusOutlined />}
+                onClick={openAddTemplate}
+              >
+                新建模板
+              </Button>
+            }
+          >
+            <Table
+              columns={[
+                { title: "模板名称", dataIndex: "name", key: "name" },
+                {
+                  title: "描述",
+                  dataIndex: "description",
+                  key: "description",
+                  ellipsis: true,
+                  render: (text: string) => (
+                    <Text type="secondary" style={{ fontSize: 12 }}>
+                      {text || "—"}
+                    </Text>
+                  ),
+                },
+                {
+                  title: "操作",
+                  key: "action",
+                  width: 100,
+                  render: (_: unknown, record: NoteTemplate) => (
+                    <Space size="small">
+                      <Button type="text" size="small" icon={<Pencil size={14} />} onClick={() => openEditTemplate(record)} />
+                      <Popconfirm title="确认删除此模板？" onConfirm={() => handleDeleteTemplate(record.id)}>
+                        <Button type="text" size="small" danger icon={<Trash2 size={14} />} />
+                      </Popconfirm>
+                    </Space>
+                  ),
+                },
+              ]}
+              dataSource={tplList}
+              rowKey="id"
+              loading={tplLoading}
+              pagination={false}
+              size="small"
+            />
+          </Card>
+
+          {/* ─── 全局快捷键 ────────────────────────────── */}
+          <div id="settings-shortcuts">
+            <ShortcutsSection />
+          </div>
+
+          {/* ─── 社区&支持（HTTP 服务 / 问题反馈 / 社区 / 赞赏）── */}
+          <div id="settings-community">
+            <McpHttpSection />
+            <FeedbackSection />
+            <CommunitySection />
+            <SponsorSection />
+          </div>
+        </div>
+      </div>
 
       {/* 模板编辑弹窗 */}
       <Modal

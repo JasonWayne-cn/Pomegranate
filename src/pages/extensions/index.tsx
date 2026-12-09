@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Alert,
   Button,
   Card,
   Descriptions,
@@ -11,6 +10,7 @@ import {
   Table,
   Tabs,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from "antd";
@@ -81,7 +81,11 @@ function statusColor(status: string) {
   }
 }
 
-export default function ExtensionsPage() {
+/**
+ * 扩展与插件管理视图（不含页面标题 / Tabs）。
+ * 设置页「扩展与组件」卡片直接嵌入；/extensions 路由页在外层套标题与 Tabs。
+ */
+export function ExtensionsView() {
   const [extensions, setExtensions] = useState<ExtensionInfo[]>([]);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [loading, setLoading] = useState(false);
@@ -390,88 +394,61 @@ export default function ExtensionsPage() {
   ];
 
   return (
-    <div className="mx-auto max-w-5xl p-6">
-      <div className="mb-4">
-        <Title level={3} className="!mb-1">
-          扩展
-        </Title>
+    <>
+      <div className="mb-4 flex items-start justify-between gap-4">
         <Text type="secondary">
-          扩展按需安装，安装包会自动识别类型；用户模板可随时导入。
+          未安装时主程序不加载任何扩展；目前支持本地 zip 导入。
         </Text>
+        <Space>
+          <Button
+            icon={<RefreshCw size={16} />}
+            onClick={() => void load()}
+          >
+            刷新
+          </Button>
+          <Button
+            icon={<ArchiveRestore size={16} />}
+            onClick={() => setQuarantineOpen(true)}
+          >
+            卸载恢复
+          </Button>
+          <Tooltip
+            title="部分扩展会运行本地引擎或向界面注入功能。请只安装可信来源的 zip；安装前会展示权限声明与兼容性。"
+            overlayStyle={{ maxWidth: 320 }}
+          >
+            <span className="inline-flex">
+              <PackageInstallButton
+                label="安装"
+                icon={<PackagePlus size={16} />}
+                onInstalled={async () => {
+                  await load();
+                  notifyExtensionsChanged();
+                }}
+              />
+            </span>
+          </Tooltip>
+        </Space>
       </div>
 
-      <Tabs
-        items={[
-          {
-            key: "engine",
-            label: "扩展",
-            children: (
-              <div>
-                <div className="mb-4 flex items-start justify-between gap-4">
-                  <Text type="secondary">
-                    未安装时主程序不加载任何扩展；目前支持本地 zip 导入。
-                  </Text>
-                  <Space>
-                    <Button
-                      icon={<RefreshCw size={16} />}
-                      onClick={() => void load()}
-                    >
-                      刷新
-                    </Button>
-                    <Button
-                      icon={<ArchiveRestore size={16} />}
-                      onClick={() => setQuarantineOpen(true)}
-                    >
-                      卸载恢复
-                    </Button>
-                    <PackageInstallButton
-                      label="安装"
-                      icon={<PackagePlus size={16} />}
-                      onInstalled={async () => {
-                        await load();
-                        notifyExtensionsChanged();
-                      }}
-                    />
-                  </Space>
-                </div>
-
-                <Alert
-                  className="mb-4"
-                  type="warning"
-                  showIcon
-                  message="安全提示"
-                  description="部分扩展会运行本地引擎或向界面注入功能。请只安装可信来源的 zip；安装前会展示权限声明与兼容性。"
-                />
-
-                <Card>
-                  <Table
-                    rowKey="key"
-                    columns={columns}
-                    dataSource={items}
-                    loading={loading}
-                    pagination={false}
-                    locale={{
-                      emptyText: (
-                        <Empty
-                          description="尚未安装扩展"
-                          image={Empty.PRESENTED_IMAGE_SIMPLE}
-                        />
-                      ),
-                    }}
-                  />
-                </Card>
-
-                <PluginErrorLog />
-              </div>
+      <Card>
+        <Table
+          rowKey="key"
+          columns={columns}
+          dataSource={items}
+          loading={loading}
+          pagination={false}
+          locale={{
+            emptyText: (
+              <Empty
+                description="尚未安装扩展"
+                image={Empty.PRESENTED_IMAGE_SIMPLE}
+              />
             ),
-          },
-          {
-            key: "templates",
-            label: "模板库",
-            children: <TemplateLibrary />,
-          },
-        ]}
-      />
+          }}
+        />
+      </Card>
+
+      <PluginErrorLog />
 
       <PluginDetailModal
         plugin={selectedPlugin}
@@ -564,6 +541,37 @@ export default function ExtensionsPage() {
         onChanged={async () => {
           await load();
         }}
+      />
+    </>
+  );
+}
+
+/** /extensions 独立路由页：标题 + 扩展 / 模板库 两个 Tab。 */
+export default function ExtensionsPage() {
+  return (
+    <div className="mx-auto max-w-5xl p-6">
+      <div className="mb-4">
+        <Title level={3} className="!mb-1">
+          扩展
+        </Title>
+        <Text type="secondary">
+          扩展按需安装，安装包会自动识别类型；用户模板可随时导入。
+        </Text>
+      </div>
+
+      <Tabs
+        items={[
+          {
+            key: "engine",
+            label: "扩展",
+            children: <ExtensionsView />,
+          },
+          {
+            key: "templates",
+            label: "模板库",
+            children: <TemplateLibrary />,
+          },
+        ]}
       />
     </div>
   );

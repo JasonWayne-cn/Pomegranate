@@ -1991,41 +1991,257 @@ html[data-os="mac"] .app-focus-mode .editor-topbar {
   border-bottom-color: rgba(253, 230, 75, 0.7);
 }
 
-/* ─── 设置页竖直 Tabs ─────────────────────────────── */
-
-.settings-tabs-page {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  padding: 16px 24px;
-  overflow: hidden;
+/* ═══════════════════════════════════════════════════════════
+   设置页（参考知识库 v4 原型 .st-nav）：左导航贴边 + 右单列滚动；
+   卡片外框统一，内部控件不动
+   ═══════════════════════════════════════════════════════════ */
+.kb-settings {
+  flex-direction: row;
 }
-
-.settings-tabs-shell {
-  flex: 1;
-  min-height: 0;
-  max-width: 1100px;
-  margin: 0 auto;
-  width: 100%;
-}
-
-/* 左侧 Tab 栏宽度稳定 */
-.settings-tabs-shell > .ant-tabs-nav {
-  min-width: 100px;
-}
-
-/* 右侧内容区：垂直排列、Card 间距 16px、允许滚动 */
-.settings-tabs-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding-right: 4px;
-}
-
-/* Tab 内容面板允许内部滚动 */
-.settings-tabs-shell > .ant-tabs-content-holder {
+.kb-set-nav {
+  width: 220px;
+  flex: none;
   overflow-y: auto;
-  max-height: calc(100vh - 140px);
+  padding: 18px 10px;
+  border-right: 1px solid var(--kb-border);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--kb-bg-panel, var(--kb-bg-sidebar)) 60%, var(--kb-bg-raised, #fff)),
+    var(--kb-bg-panel, var(--kb-bg-sidebar))
+  );
+}
+.kb-set-nav h1 {
+  margin: 0;
+  padding: 0 10px;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--kb-text-primary);
+}
+.kb-set-nav-sub {
+  margin: 2px 0 0;
+  padding: 0 10px;
+  font-size: 12px;
+  color: var(--kb-text-secondary);
+}
+.kb-set-search {
+  margin: 12px 2px 10px;
+  width: calc(100% - 4px);
+}
+[data-theme] .kb-set-search.ant-input-affix-wrapper {
+  height: 32px;
+  border-color: transparent !important;
+  background: var(--kb-bg-raised, #fff) !important;
+  box-shadow: 0 0 0 0.5px var(--kb-border-strong);
+}
+[data-theme] .kb-set-search.ant-input-affix-wrapper-focused {
+  box-shadow:
+    0 0 0 1px var(--kb-primary),
+    0 0 0 3px color-mix(in srgb, var(--kb-primary) 16%, transparent) !important;
+}
+.kb-set-nav-i {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  /* 未选中二级字色（!important 压过 a 标签的链接色） */
+  color: var(--kb-ink2) !important;
+  cursor: pointer;
+  user-select: none;
+}
+.kb-set-nav-i svg {
+  flex: none;
+  color: var(--kb-text-tertiary);
+}
+.kb-set-nav-i:hover {
+  background: var(--kb-bg-hover);
+}
+.kb-set-nav-i.is-on {
+  font-weight: 600;
+  color: var(--kb-primary) !important;
+  background: var(--kb-bg-raised, #fff);
+  box-shadow: inset 0 0 0 1px var(--kb-border-strong);
+}
+.kb-set-nav-i.is-on svg {
+  color: var(--kb-primary);
+}
+.kb-set-nav-empty {
+  padding: 8px 10px;
+  font-size: 12px;
+  color: var(--kb-text-tertiary);
+}
+.kb-set-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px 30px 60px;
+  background: color-mix(
+    in srgb,
+    var(--kb-bg-panel, var(--kb-bg-sidebar)) 55%,
+    var(--kb-bg-raised, #fff)
+  );
+}
+.kb-set-inner {
+  /* 与 AI 页一致的 960 宽度：太宽时标题在左、开关在右，视线要横跨半屏 */
+  max-width: 960px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+/* 分区容器（含卡片）：间距统一交给 .kb-set-inner 的 gap，子组件里的 mb-4 / mt-4 归零。
+   分区内可能有多张卡片（关于 / 扩展 / 社区），分区自身也用同款纵向间距。 */
+.kb-set-inner > div[id] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.kb-set-inner > div[id],
+.kb-set-inner .ant-card {
+  margin: 0 !important;
+  scroll-margin-top: 16px;
+}
+.kb-set-inner .ant-card {
+  border: 0;
+  border-radius: 14px;
+  background: var(--kb-bg-raised, #fff);
+  box-shadow: inset 0 0 0 1px var(--kb-border);
+}
+/* 卡片头：46 高、0 10 0 18；标题 15 / 700 */
+.kb-set-inner .ant-card > .ant-card-head {
+  min-height: 46px;
+  padding: 0 10px 0 18px;
+  border-bottom: 0;
+}
+.kb-set-inner .ant-card > .ant-card-head .ant-card-head-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+/* 卡片体：0 18 8 */
+.kb-set-inner .ant-card > .ant-card-body {
+  padding: 0 18px 8px;
+}
+/* 卡片里嵌套的子卡片（同步页签等）保持轻量，不套大卡片的样式 */
+.kb-set-inner .ant-card .ant-card {
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--kb-border);
+}
+.kb-set-inner .ant-card .ant-card > .ant-card-head {
+  min-height: 0;
+  padding: 10px 14px 4px;
+}
+.kb-set-inner .ant-card .ant-card > .ant-card-body {
+  padding: 8px 14px 12px;
+}
+/* 行（原型 .sr）：上下各 12；行间细线统一成主题边框色 */
+.kb-set-inner .ant-card > .ant-card-body > .flex.items-center.justify-between,
+.kb-set-inner .ant-card > .ant-card-body > .py-1.mt-2 {
+  margin-top: 0 !important;
+  padding-top: 12px !important;
+  padding-bottom: 12px !important;
+  border-top-color: var(--kb-border) !important;
+}
+/* 行标题 13 / 600；行说明 12px 二级色、行高 18 */
+.kb-set-inner .ant-card > .ant-card-body > .flex.items-center.justify-between > div:first-child > div:first-child {
+  font-size: 13px;
+  font-weight: 600;
+}
+/* 带额外内容（下拉 / 说明块）的行多包了一层 .py-1.mt-2 > .flex，标题同样 13 / 600 */
+.kb-set-inner .ant-card > .ant-card-body > .py-1.mt-2 > .flex > div:first-child > div:first-child {
+  font-size: 13px;
+  font-weight: 600;
+}
+.kb-set-inner .ant-card > .ant-card-body .ant-typography-secondary {
+  color: var(--kb-text-secondary);
+  line-height: 18px;
+}
+/* 标题前的图标 → 彩色图标块（默认紫，按分区换色） */
+.kb-set-inner .ant-card > .ant-card-head .ant-card-head-title > span > svg:first-child {
+  box-sizing: content-box;
+  width: 15px;
+  height: 15px;
+  padding: 5.5px;
+  flex: none;
+  border-radius: 8px;
+  color: var(--kb-primary) !important;
+  background: var(--kb-primary-light);
+}
+#settings-startup .ant-card-head-title > span > svg:first-child,
+#settings-data-dir .ant-card-head-title > span > svg:first-child {
+  color: var(--ant-color-success) !important;
+  background: color-mix(in srgb, var(--ant-color-success) 12%, transparent);
+}
+#settings-sidebar .ant-card-head-title > span > svg:first-child,
+#settings-document .ant-card-head-title > span > svg:first-child,
+#settings-sync .ant-card-head-title > span > svg:first-child,
+#settings-notes-list .ant-card-head-title > span > svg:first-child,
+#settings-shortcuts .ant-card-head-title > span > svg:first-child,
+#settings-templates .ant-card-head-title > span > svg:first-child,
+#settings-community .ant-card-head-title > span > svg:first-child {
+  color: var(--ant-color-info) !important;
+  background: color-mix(in srgb, var(--ant-color-info) 12%, transparent);
+}
+#settings-app-lock .ant-card-head-title > span > svg:first-child {
+  color: var(--ant-color-warning) !important;
+  background: color-mix(in srgb, var(--ant-color-warning) 12%, transparent);
+}
+/* 按钮（原型 .btn-o / .btn-p）：30 高、圆角 6、12.5px */
+[data-theme] .kb-set-inner .ant-btn-default:not(.ant-btn-icon-only):not(.ant-btn-sm):not(.ant-btn-lg) {
+  height: 30px;
+  padding: 0 13px;
+  border-color: transparent !important;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px var(--kb-border-strong);
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--kb-ink2);
+}
+[data-theme] .kb-set-inner .ant-btn-default:not(.ant-btn-icon-only):not(.ant-btn-sm):not(.ant-btn-lg):hover {
+  color: var(--kb-primary) !important;
+}
+[data-theme] .kb-set-inner .ant-btn-default.ant-btn-dangerous:not(.ant-btn-icon-only) {
+  color: var(--ant-color-error);
+}
+[data-theme] .kb-set-inner .ant-btn-primary:not(.ant-btn-icon-only):not(.ant-btn-sm):not(.ant-btn-lg) {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+[data-theme] .kb-set-inner .ant-btn-sm:not(.ant-btn-icon-only):not(.ant-btn-link) {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+/* 多选一按钮组（原型 .seg）：30 高、内边距 2、圆角 8；选中白底 + 描边、主色 600 */
+.kb-set-inner .ant-radio-group.ant-radio-group-solid,
+.kb-set-inner .ant-radio-group.ant-radio-group-outline {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--kb-primary-light);
+}
+[data-theme] .kb-set-inner .ant-radio-group .ant-radio-button-wrapper {
+  height: 26px;
+  padding: 0 12px;
+  border: none !important;
+  border-radius: 6px !important;
+  background: transparent;
+  font-size: 12px;
+  line-height: 26px;
+  color: var(--kb-text-secondary);
+}
+[data-theme] .kb-set-inner .ant-radio-group .ant-radio-button-wrapper::before {
+  display: none !important;
+}
+[data-theme] .kb-set-inner .ant-radio-group .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+  background: var(--kb-bg-raised, #fff) !important;
+  box-shadow: inset 0 0 0 1px var(--kb-border-strong) !important;
+  color: var(--kb-primary) !important;
+  font-weight: 600;
 }
 
 /* ═══════════════════════════════════════════════════════════

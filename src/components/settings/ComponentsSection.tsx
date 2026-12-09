@@ -43,6 +43,11 @@ function StatusTag({ item }: { item: ComponentInfo }) {
 
 interface Props {
   compact?: boolean;
+  /**
+   * 由扩展 / 插件系统统一管理的组件 id：这些组件复用扩展安装服务，
+   * 在「扩展」列表中已有完整的管理入口，组件列表不再重复展示。
+   */
+  hiddenIds?: string[];
 }
 
 /**
@@ -51,7 +56,7 @@ interface Props {
  * 组件通过发布仓库的 components.json 获取（Gitee 主、GitHub 备），
  * 下载后校验 sha256 再安装；卸载后不会随下次启动自动装回。
  */
-export function ComponentsSection({ compact }: Props) {
+export function ComponentsSection({ compact, hiddenIds }: Props) {
   const [items, setItems] = useState<ComponentInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -144,7 +149,11 @@ export function ComponentsSection({ compact }: Props) {
         size="small"
         loading={loading}
         style={{ marginTop: 8 }}
-        dataSource={items}
+        dataSource={
+          hiddenIds?.length
+            ? items.filter((item) => !hiddenIds.includes(item.id))
+            : items
+        }
         renderItem={(item) => (
           <List.Item
             style={{ padding: "8px 0" }}

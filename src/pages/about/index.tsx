@@ -10,7 +10,7 @@ import { RecommendCards } from "@/components/ui/RecommendCards";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { FeedbackModal } from "@/components/feedback/FeedbackModal";
 
-const OFFICIAL_SITE = "https://me.bit.edu.cn/";
+const OFFICIAL_SITE = "https://gitee.com/kadywen/Pomegranate";
 const BILIBILI_URL = "https://space.bilibili.com/1439852793";
 const BILIBILI_TUTORIAL_URL = "https://www.bilibili.com/video/BV1xvosBREbr";
 const ZSXQ_NAME = "工程应用的青椒";
@@ -287,7 +287,7 @@ export function AboutDetails({
           </div>
         ) : info ? (
           <Descriptions
-            column={1}
+            column={2}
             bordered
             size="small"
             labelStyle={{ width: 110 }}
@@ -321,7 +321,7 @@ export function AboutDetails({
                 </Tooltip>
               </div>
             </Descriptions.Item>
-            <Descriptions.Item label="日志与诊断">
+            <Descriptions.Item label="日志与诊断" span={2}>
               <div className="flex items-center gap-2 flex-wrap">
                 <Button
                   size="small"
