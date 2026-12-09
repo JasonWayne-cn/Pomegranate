@@ -385,7 +385,25 @@ pub fn prune_after_plan_change(
         manifest.pages.retain(|entry| entry.page != old.page);
     }
 
-    clear_svg_dir(&project.join("svg_preview"))?;
+    // 模板预览与正式草稿是独立产物：预览页只在大纲内容真的变化/页被删除时失效，
+    // 与「正式 SVG 是否存在」无关。首次生成正式草稿时，全部预览页必须保留。
+    for slide in &new_plan.slides {
+        let outline_unchanged = old_plan
+            .slides
+            .iter()
+            .find(|old| old.page == slide.page)
+            .map(|old| outline_hash(old) == outline_hash(slide))
+            .unwrap_or(false);
+        if !outline_unchanged {
+            remove_preview_page(&project, slide.page);
+        }
+    }
+    for old in &old_plan.slides {
+        if new_plan.slides.iter().any(|slide| slide.page == old.page) {
+            continue;
+        }
+        remove_preview_page(&project, old.page);
+    }
 
     manifest.version = MANIFEST_VERSION;
     manifest.order = new_plan.slides.iter().map(|slide| slide.page).collect();
@@ -402,10 +420,14 @@ pub fn prune_after_plan_change(
     Ok(PruneOutcome { all_ready })
 }
 
+/// 只清理正式草稿相关资产（svg_output / svg_native / 候选 / 页选择）。
+/// 模板预览由 [`remove_preview_page`] 按大纲内容独立判断，避免互相牵连。
 fn remove_page_assets(project: &Path, page: u32) -> Result<(), AppError> {
-    let svg = project.join("svg_output").join(format!("P{page:02}.svg"));
-    if svg.is_file() {
-        let _ = fs::remove_file(&svg);
+    for dir in ["svg_output", "svg_native"] {
+        let svg = project.join(dir).join(format!("P{page:02}.svg"));
+        if svg.is_file() {
+            let _ = fs::remove_file(&svg);
+        }
     }
     let candidates = project.join("candidates");
     if candidates.is_dir() {
@@ -420,6 +442,16 @@ fn remove_page_assets(project: &Path, page: u32) -> Result<(), AppError> {
     }
     remove_selection_page(project, page)?;
     Ok(())
+}
+
+/// 只删除该页的模板预览产物（svg_preview / svg_native_preview）。
+fn remove_preview_page(project: &Path, page: u32) {
+    for dir in ["svg_preview", "svg_native_preview"] {
+        let svg = project.join(dir).join(format!("P{page:02}.svg"));
+        if svg.is_file() {
+            let _ = fs::remove_file(&svg);
+        }
+    }
 }
 
 fn remove_selection_page(project: &Path, page: u32) -> Result<(), AppError> {
@@ -437,25 +469,6 @@ fn remove_selection_page(project: &Path, page: u32) -> Result<(), AppError> {
     pages.retain(|item| item.get("page").and_then(Value::as_u64) != Some(page as u64));
     if pages.len() != before {
         fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&value)?))?;
-    }
-    Ok(())
-}
-
-fn clear_svg_dir(dir: &Path) -> Result<(), AppError> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| value.eq_ignore_ascii_case("svg"))
-            .unwrap_or(false)
-        {
-            let _ = fs::remove_file(path);
-        }
     }
     Ok(())
 }
@@ -659,6 +672,72 @@ mod tests {
 
         let status = compare(&job, &base, &spec);
         assert_eq!(status.status, "fresh");
+        let _ = fs::remove_dir_all(job);
+    }
+
+    /// 回归：保存大纲只应清理变化页的预览，未变化页的 svg_preview 必须保留。
+    #[test]
+    fn plan_change_keeps_unchanged_preview_pages() {
+        let job = temp_job();
+        fs::create_dir_all(job.join("project").join("svg_preview")).unwrap();
+        let base = plan(&["a", "b", "c"]);
+        for slide in &base.slides {
+            write_svg(&job, slide.page, &slide.title);
+            fs::write(
+                job.join("project")
+                    .join("svg_preview")
+                    .join(format!("P{:02}.svg", slide.page)),
+                "<svg/>",
+            )
+            .unwrap();
+        }
+        let spec = json!({ "options": { "generationMode": "oneShot" } });
+        rebuild(&job, &base, &spec).unwrap();
+
+        let mut changed = base.clone();
+        changed.slides[1].bullets = vec!["updated".into()];
+        prune_after_plan_change(&job, &base, &changed).unwrap();
+
+        let preview_exists = |page: u32| {
+            job.join("project")
+                .join("svg_preview")
+                .join(format!("P{page:02}.svg"))
+                .is_file()
+        };
+        assert!(preview_exists(1), "未变化页的预览不应被删除");
+        assert!(!preview_exists(2), "内容变化页的预览应删除");
+        assert!(preview_exists(3), "未变化页的预览不应被删除");
+        let _ = fs::remove_dir_all(job);
+    }
+
+    /// 回归：首次点“开始生成”时正式草稿尚不存在，保存大纲不得删除未变化页的模板预览。
+    #[test]
+    fn first_plan_save_keeps_preview_without_formal_svgs() {
+        let job = temp_job();
+        fs::create_dir_all(job.join("project").join("svg_preview")).unwrap();
+        let base = plan(&["a", "b", "c"]);
+        for slide in &base.slides {
+            fs::write(
+                job.join("project")
+                    .join("svg_preview")
+                    .join(format!("P{:02}.svg", slide.page)),
+                "<svg/>",
+            )
+            .unwrap();
+        }
+
+        // 旧计划与新计划内容一致，但 svg_output 一页都没有。
+        prune_after_plan_change(&job, &base, &base).unwrap();
+
+        for page in 1..=3 {
+            assert!(
+                job.join("project")
+                    .join("svg_preview")
+                    .join(format!("P{page:02}.svg"))
+                    .is_file(),
+                "首次保存大纲不应删除 P{page:02} 的预览"
+            );
+        }
         let _ = fs::remove_dir_all(job);
     }
 

@@ -586,5 +586,7 @@ export interface PptJobEvent {
   stage?: string;
   /** 本次渲染产物类别；导出等非草稿事件为空。 */
   kind?: PptDraftKind;
+  /** 失败/取消原因（并行预览任务的 done 事件直接携带） */
+  errorMessage?: string | null;
   job?: PptJob;
 }

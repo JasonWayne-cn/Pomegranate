@@ -778,16 +778,23 @@ pub fn ppt_extension_job_warnings(
     PptExtensionService::job_warnings(&state.db, &job_id).map_err(Into::into)
 }
 
-/// 清除全部草稿（预览 + 正式）并回到大纲已就绪状态。
+/// 清除草稿并回到大纲已就绪状态。`kind` 指定只清预览还是只清正式草稿（默认全部）。
 #[tauri::command]
 pub fn ppt_extension_clear_draft(
     state: State<'_, AppState>,
     job_id: String,
     clear_pptx: bool,
     clear_web: bool,
+    kind: Option<String>,
 ) -> Result<PptJob, String> {
-    PptExtensionService::clear_draft(&state.db, &job_id, clear_pptx, clear_web)
-        .map_err(Into::into)
+    PptExtensionService::clear_draft(
+        &state.db,
+        &job_id,
+        clear_pptx,
+        clear_web,
+        crate::services::ppt_extension::PptDraftKind::parse(kind.as_deref()),
+    )
+    .map_err(Into::into)
 }
 
 /// 读取逐页候选与评分。
@@ -818,6 +825,28 @@ pub fn ppt_extension_select_page_candidate(
     index: usize,
 ) -> Result<(), String> {
     PptExtensionService::select_page_candidate(&state.db, &job_id, page, index)
+        .map_err(Into::into)
+}
+
+/// 读取模板预览候选（多版式，来自 svg_preview 渲染）。
+#[tauri::command]
+pub fn ppt_extension_preview_candidates(
+    state: State<'_, AppState>,
+    job_id: String,
+    page: u32,
+) -> Result<Value, String> {
+    PptExtensionService::preview_candidates(&state.db, &job_id, page).map_err(Into::into)
+}
+
+/// 选择模板预览候选（写回 svg_preview，不影响正式草稿）。
+#[tauri::command]
+pub fn ppt_extension_select_preview_candidate(
+    state: State<'_, AppState>,
+    job_id: String,
+    page: u32,
+    index: usize,
+) -> Result<(), String> {
+    PptExtensionService::select_preview_candidate(&state.db, &job_id, page, index)
         .map_err(Into::into)
 }
 

@@ -123,15 +123,120 @@ def derive_page_type(file_name: str) -> str:
 def layout_pages(layout_id: str | None) -> dict[str, Path]:
     if not layout_id:
         return {}
-    base = pack_root() / "templates" / "layouts" / layout_id
-    if (base / "templates").is_dir():
-        base = base / "templates"
-    if not base.is_dir():
-        return {}
-    pages: dict[str, Path] = {}
-    for file in sorted(base.glob("*.svg")):
-        pages[derive_page_type(file.name)] = file
-    return pages
+    # 优先使用作业目录内的模板快照（用户导入模板由主程序物化到
+    # `templates/layout_<id>/`），其次才是扩展包内置版式。
+    # 只查扩展包会导致用户模板找不到 → 全部页面回退内置渲染器、风格单一。
+    candidates = [
+        JOB_DIR / "templates" / f"layout_{layout_id}",
+        pack_root() / "templates" / "layouts" / layout_id,
+    ]
+    for base in candidates:
+        if (base / "templates").is_dir():
+            base = base / "templates"
+        if not base.is_dir():
+            continue
+        pages: dict[str, Path] = {}
+        for file in sorted(base.glob("*.svg")):
+            pages[derive_page_type(file.name)] = file
+        if pages:
+            return pages
+    return {}
+
+
+PREVIEW_CANDIDATE_LIMIT = 3
+PREVIEW_CANDIDATE_DIR = "preview_candidates"
+# 预览候选允许的正文版式顺序（越靠前越优先）。
+PREVIEW_CANDIDATE_ALT_ORDER = [
+    "content",
+    "content_cards",
+    "content_table",
+    "content_text_image",
+    "core_insight",
+    "key_findings",
+    "process_steps",
+    "comparison",
+    "safety_notice",
+]
+
+
+def clear_preview_candidates(project: Path) -> None:
+    dest = project / PREVIEW_CANDIDATE_DIR
+    if dest.is_dir():
+        shutil.rmtree(dest, ignore_errors=True)
+
+
+def _fill_layout_page(
+    base: str,
+    slide: dict,
+    index: int,
+    plan: dict,
+    job: dict,
+    section_name: str,
+    chart: dict | None,
+    colors: list[str] | None,
+) -> str | None:
+    if "data-pptx-placeholder" in base:
+        return fill_structured_layout(
+            base, slide, index, plan, job, section_name, chart=chart, colors=colors
+        )
+    if "{{" in base:
+        return fill_layout_svg(
+            base, slide, index, plan, job, section_name, chart=chart, chart_colors=colors
+        )
+    return None
+
+
+def generate_preview_candidates(
+    project: Path,
+    pages: dict[str, Path],
+    slide: dict,
+    index: int,
+    plan: dict,
+    job: dict,
+    section_name: str,
+    chosen_type: str | None,
+    chart: dict | None,
+    colors: list[str] | None,
+) -> list[dict]:
+    """为模板预览页生成多版式候选（不参与正式草稿）。
+
+    只在模板确有多种可用正文版式时生成；成功返回候选列表（第 0 个为默认）。
+    """
+    if not pages or not chosen_type:
+        return []
+    order: list[str] = []
+    if chosen_type in pages:
+        order.append(chosen_type)
+    for name in PREVIEW_CANDIDATE_ALT_ORDER:
+        if name in pages and name not in order:
+            order.append(name)
+    order = order[:PREVIEW_CANDIDATE_LIMIT]
+    if len(order) < 2:
+        return []
+
+    dest = project / PREVIEW_CANDIDATE_DIR
+    dest.mkdir(parents=True, exist_ok=True)
+    page_no = int(slide.get("page") or index + 1)
+    candidates: list[dict] = []
+    for idx, page_type in enumerate(order):
+        try:
+            base = pages[page_type].read_text(encoding="utf-8")
+        except OSError:
+            continue
+        filled = _fill_layout_page(
+            base, slide, index, plan, job, section_name, chart, colors
+        )
+        if not filled:
+            continue
+        file = f"{PREVIEW_CANDIDATE_DIR}/P{page_no:02d}_{idx + 1}.svg"
+        try:
+            (project / file).write_text(
+                strip_pptx_structure_attrs(filled), encoding="utf-8"
+            )
+        except OSError:
+            continue
+        candidates.append({"file": file, "pageType": page_type})
+    return candidates
 
 
 def copy_layout_assets(pages: dict[str, Path], project: Path, layout_id: str) -> None:
@@ -2002,6 +2107,18 @@ def normalize_plan(plan: dict, source: str, job: dict) -> dict:
             "coreMessage": str(slide.get("coreMessage") or "").strip(),
             "bullets": [str(item).strip() for item in bullets if str(item).strip()][:6],
         }
+        # 保留规划的版式意图，供 choose_page_type 选择结构化版式；
+        # 丢弃后只能靠标题关键词兜底，容易整份 PPT 落到同一种版式。
+        for key, fallback in (
+            ("chartType", "chart_type"),
+            ("relation", None),
+            ("density", None),
+        ):
+            value = slide.get(key)
+            if (not isinstance(value, str) or not value.strip()) and fallback:
+                value = slide.get(fallback)
+            if isinstance(value, str) and value.strip():
+                entry[key] = value.strip().lower()
         chart = normalize_chart(slide.get("chart"))
         if chart:
             entry["chart"] = chart
@@ -3039,6 +3156,11 @@ def main() -> int:
     preferred_chart = preferred_chart_ids[0] if preferred_chart_ids else None
     section_name = plan["title"]
     previous_type = None
+    # 模板预览：每页生成多版式候选（写入 project/preview_candidates/）。
+    preview_selection: dict | None = None
+    if render_target == "preview":
+        clear_preview_candidates(project)
+        preview_selection = {"pages": []}
 
     for index, slide in enumerate(plan["slides"]):
         filename = f"P{slide['page']:02d}.svg"
@@ -3051,6 +3173,7 @@ def main() -> int:
             continue
         svg: str | None = None
         svg_native: str | None = None
+        chosen_type: str | None = None
         chart = chart_data_for_slide(slide, preferred_chart)
         chart_path = chart_template_path(chart, preferred_chart) if chart else None
         colors = chart_colors(chart_path) if chart else None
@@ -3104,6 +3227,8 @@ def main() -> int:
                         f"P{slide['page']:02d} 使用版式+图表片段: "
                         f"{layout}/{content_type}"
                     )
+                if svg is not None:
+                    chosen_type = content_type
 
         if svg is None:
             page_type = choose_page_type(slide, index, len(plan["slides"]), pages)
@@ -3126,6 +3251,8 @@ def main() -> int:
                     log(f"P{slide['page']:02d} 使用版式: {layout}/{page_type}")
                 if svg is not None and page_type == "chapter":
                     section_name = slide["title"]
+                if svg is not None:
+                    chosen_type = page_type
         if svg is None:
             svg = render_svg(slide, len(plan["slides"]), layout)
             log(f"P{slide['page']:02d} 使用内置渲染器")
@@ -3146,6 +3273,35 @@ def main() -> int:
             (native_dir / filename).write_text(
                 strip_pptx_structure_attrs(native_svg), encoding="utf-8"
             )
+        if preview_selection is not None:
+            cands = generate_preview_candidates(
+                project,
+                pages,
+                slide,
+                index,
+                plan,
+                job,
+                section_name,
+                chosen_type,
+                chart,
+                colors,
+            )
+            if cands:
+                page_no = int(slide.get("page") or index + 1)
+                preview_selection["pages"].append(
+                    {"page": page_no, "selected": 0, "candidates": cands}
+                )
+                log(
+                    f"P{page_no:02d} 预览候选 {len(cands)} 个："
+                    + "/".join(item["pageType"] for item in cands)
+                )
+    if preview_selection is not None:
+        selection_path = project / PREVIEW_CANDIDATE_DIR / "selection.json"
+        selection_path.parent.mkdir(parents=True, exist_ok=True)
+        selection_path.write_text(
+            json.dumps(preview_selection, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     log(f"已生成 {len(plan['slides'])} 页 SVG")
     # 模板实际字号可能超出预置角色；把实际使用到的字号补进 spec_lock，
     # 避免质量检查把模板固有字号判为未声明的重复字号。

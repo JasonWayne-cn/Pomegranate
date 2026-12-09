@@ -303,6 +303,19 @@ export const pptExtensionApi = {
       page,
       index,
     }),
+  /** 模板预览多版式候选（来自 svg_preview 渲染） */
+  getPreviewCandidates: (jobId: string, page: number) =>
+    invoke<PptPageCandidatesResponse>("ppt_extension_preview_candidates", {
+      jobId,
+      page,
+    }),
+  /** 选择模板预览候选：写回 svg_preview */
+  selectPreviewCandidate: (jobId: string, page: number, index: number) =>
+    invoke<void>("ppt_extension_select_preview_candidate", {
+      jobId,
+      page,
+      index,
+    }),
   rerenderDraft: (
     jobId: string,
     options: {
@@ -327,15 +340,16 @@ export const pptExtensionApi = {
     kind: PptDraftKind = "formal",
   ) =>
     invoke<void>("ppt_extension_export_draft", { jobId, exportDir, kind }),
-  /** 清除全部草稿（预览 + 正式），可选是否同时清除导出 PPT / 网页演示。 */
+  /** 清除指定类别草稿（preview=模板预览 / formal=正式草稿），可选是否同时清除导出 PPT / 网页演示。 */
   clearDraft: (
     jobId: string,
-    options: { clearPptx?: boolean; clearWeb?: boolean } = {},
+    options: { clearPptx?: boolean; clearWeb?: boolean; kind?: PptDraftKind } = {},
   ) =>
     invoke<PptJob>("ppt_extension_clear_draft", {
       jobId,
       clearPptx: options.clearPptx ?? true,
       clearWeb: options.clearWeb ?? true,
+      kind: options.kind ?? "formal",
     }),
   listDraftPages: (jobId: string, kind: PptDraftKind = "formal") =>
     invoke<PptDraftPage[]>("ppt_extension_list_draft_pages", { jobId, kind }),

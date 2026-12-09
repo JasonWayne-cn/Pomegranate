@@ -345,6 +345,28 @@ function StepTitle({
 /** 当前作业持久化键：离开页面后重新进入可继续上次流程 */
 const PPT_ACTIVE_JOB_KEY = "ppt.activeJobId";
 
+/** 模板页型 → 展示名（预览候选卡片用） */
+const PPT_PAGE_TYPE_LABELS: Record<string, string> = {
+  cover: "封面",
+  toc: "目录",
+  chapter: "章节",
+  content: "正文",
+  content_cards: "卡片",
+  content_table: "表格",
+  content_text_image: "图文",
+  core_insight: "核心观点",
+  key_findings: "关键发现",
+  process_steps: "流程步骤",
+  comparison: "对比",
+  safety_notice: "安全提示",
+  ending: "结束页",
+};
+
+function pageTypeLabel(raw: string | null | undefined): string {
+  if (!raw) return "版式";
+  return PPT_PAGE_TYPE_LABELS[raw] ?? raw;
+}
+
 /** 从草稿文件名解析页码，草稿未生成时也能定位对应文案页。 */
 function pageFromDraftFile(file: string | null): number | null {
   if (!file) return null;
@@ -902,9 +924,14 @@ export default function PptPage() {
   const [previewSelectedFile, setPreviewSelectedFile] = useState<string | null>(null);
   const [previewStale, setPreviewStale] = useState(false);
   const [pageSelection, setPageSelection] = useState<PptPageSelection | null>(null);
+  /** 模板预览的多版式候选（svg_preview） */
   const [pageCandidates, setPageCandidates] =
     useState<PptPageCandidatesResponse | null>(null);
   const [candidateLoading, setCandidateLoading] = useState(false);
+  /** 正式草稿的 AI 多候选（svg_output） */
+  const [formalCandidates, setFormalCandidates] =
+    useState<PptPageCandidatesResponse | null>(null);
+  const [formalCandidateLoading, setFormalCandidateLoading] = useState(false);
   const [regenPage, setRegenPage] = useState<number | null>(null);
   const [regenPromptPage, setRegenPromptPage] = useState<number | null>(null);
   const [regenInstruction, setRegenInstruction] = useState("");
@@ -945,6 +972,8 @@ export default function PptPage() {
   /** 最近一次保存/加载的每页大纲签名，用于内容级脏检测。 */
   const planBaselineRef = useRef<Map<number, string> | null>(null);
   const draftDonePages = useRef<Set<number>>(new Set());
+  /** 用户是否手动点选过页面；未手动点选时，逐页生成会自动跟随最新完成页。 */
+  const manualDraftPickRef = useRef(false);
   /** 只在首次挂载时恢复上次作业，避免重复触发 */
   const restoredActiveJob = useRef(false);
   /** 当前作业 id（事件监听闭包用 ref，避免滞后）。 */
@@ -1236,18 +1265,26 @@ export default function PptPage() {
     }
   }, [refreshDraftStatus]);
 
-  /** 加载步骤三的模板预览页（svg_preview）。 */
-  const loadPreview = useCallback(async (jobId: string) => {
-    setPreviewLoading(true);
+  /** 加载步骤三的模板预览页（svg_preview）。`silent=true` 用于运行中轮询，
+   *  不切换预览 loading 状态，避免打断进度条。 */
+  const loadPreview = useCallback(async (jobId: string, silent = false) => {
+    if (!silent) setPreviewLoading(true);
     try {
       const pages = await pptExtensionApi.listDraftPages(jobId, "preview");
+      // 单页读取失败不能拖垮整批：能读到的先展示，坏页保持占位。
       const entries = await Promise.all(
-        pages.map(
-          async (page) =>
-            [page.file, await pptExtensionApi.readDraftPage(jobId, page.file, "preview")] as const,
-        ),
+        pages.map(async (page) => {
+          try {
+            const svg = await pptExtensionApi.readDraftPage(jobId, page.file, "preview");
+            return [page.file, svg] as const;
+          } catch {
+            return [page.file, ""] as const;
+          }
+        }),
       );
-      const map = Object.fromEntries(entries);
+      const map = Object.fromEntries(
+        entries.filter(([, svg]) => svg && svg.length > 0),
+      );
       setPreviewPages(pages);
       setPreviewSvgs(map);
       setPreviewSelectedFile((current) =>
@@ -1255,9 +1292,9 @@ export default function PptPage() {
       );
       setPreviewStale(false);
     } catch (e) {
-      message.error(`加载模板预览失败：${String(e)}`);
+      if (!silent) message.error(`加载模板预览失败：${String(e)}`);
     } finally {
-      setPreviewLoading(false);
+      if (!silent) setPreviewLoading(false);
     }
   }, []);
 
@@ -1444,6 +1481,25 @@ export default function PptPage() {
       );
       const onJobEvent = (event: { payload: PptJobEvent }) => {
         const payload = event.payload;
+        // 并行模板预览：只更新预览步骤状态，绝不改写作业/正式渲染的运行态。
+        if (payload.kind === "preview") {
+          if (payload.status === "running") {
+            setPreviewLoading(true);
+            return;
+          }
+          setPreviewLoading(false);
+          if (activeRunKindRef.current === "preview") {
+            activeRunKindRef.current = null;
+          }
+          if (payload.status === "succeeded") {
+            setEngineProgress(100);
+            message.success("模板预览已生成");
+            if (payload.jobId) void loadPreview(payload.jobId);
+          } else if (payload.status !== "cancelled") {
+            message.error(payload.errorMessage ?? "模板预览生成失败");
+          }
+          return;
+        }
         if (payload.job) {
           setJob(payload.job);
         } else {
@@ -1535,7 +1591,10 @@ export default function PptPage() {
               try {
                 const svg = await pptExtensionApi.readDraftPage(payload.jobId, file);
                 setDraftSvgs((prev) => ({ ...prev, [file]: svg }));
-                setSelectedDraftFile((current) => current ?? file);
+                // 生成一页就自动展示该页（用户手动点过其他页则不打扰）。
+                setSelectedDraftFile((current) =>
+                  manualDraftPickRef.current ? current : file,
+                );
               } catch {
                 // 页面文件可能尚未落盘，完成事件会统一刷新
               }
@@ -1579,7 +1638,7 @@ export default function PptPage() {
       disposed = true;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [loadDraft]);
+  }, [loadDraft, loadPreview]);
 
   const selectedCount = selectedNotes.length + localSources.length;
   const selectedChars = selectedNotes.reduce(
@@ -2203,6 +2262,8 @@ export default function PptPage() {
   function startDraftRender(jobId: string, mode: PptDraftGenerationMode) {
     renderPurposeRef.current = "formal";
     renderKindRef.current = "formal";
+    // 新一轮生成重新启用"随生成自动翻页"。
+    manualDraftPickRef.current = false;
     setRunning(true);
     setPaused(false);
     // 新一轮生成/续跑开始后，在完成前不再视为可导出的正式草稿。
@@ -2236,8 +2297,8 @@ export default function PptPage() {
   /** 启动步骤三的模板预览（引擎确定性填充，写入 svg_preview）。 */
   function startTemplatePreview(jobId: string) {
     renderKindRef.current = "preview";
+    // 预览是独立并行任务：只占用预览状态，不锁正式渲染（running 保持原值）。
     setPreviewLoading(true);
-    setRunning(true);
     setPreviewLogs([]);
     activeRunKindRef.current = "preview";
     activePageRef.current = null;
@@ -2249,7 +2310,6 @@ export default function PptPage() {
       .renderDraft(jobId, { kind: "preview" })
       .catch((error) => {
         activeRunKindRef.current = null;
-        setRunning(false);
         setPreviewLoading(false);
         message.error(`模板预览生成失败：${String(error)}`);
       });
@@ -2383,35 +2443,44 @@ export default function PptPage() {
     const layoutChanged = effectiveLayoutId !== layoutId;
     if (planDirty) {
       const saved = await saveCurrentPlan();
-      if (!saved) return;
-      // 大纲变化后后端会清空正式草稿，同步重置前端正式状态。
-      setFormalized(false);
-      setDraftSvgs({});
-      setSelectedDraftFile(null);
-      setPageSelection(null);
-    }
-    if (layoutChanged) {
-      setLayoutId(effectiveLayoutId);
-      setPreviewStale(true);
-    }
-    if (styleDirty || layoutChanged) {
-      try {
-        const updated = await pptExtensionApi.updateJobOptions(job.id, {
-          // 空字符串表示显式清空模板，null 会被后端视为“保持原值”
-          layoutId: effectiveLayoutId ?? "",
-          chartIds,
-          nativeCharts,
-          animationMode,
-        });
-        setJob(updated);
-        setStyleDirty(false);
+      if (!saved) {
+        // AI 渲染进行中无法保存大纲：本次预览按已保存大纲执行，不阻断。
+        if (!running) return;
+      } else {
+        // 大纲变化后后端会清空正式草稿，同步重置前端正式状态。
         setFormalized(false);
         setDraftSvgs({});
         setSelectedDraftFile(null);
         setPageSelection(null);
-      } catch (e) {
-        message.error(`保存模板设置失败：${String(e)}`);
-        return;
+      }
+    }
+    if (styleDirty || layoutChanged) {
+      if (running) {
+        // 正式渲染进行中，后端不允许改渲染设置；预览使用当前已应用模板。
+        message.info("AI 渲染进行中：模板修改将在完成后生效，本次预览使用当前已应用设置");
+      } else {
+        if (layoutChanged) {
+          setLayoutId(effectiveLayoutId);
+          setPreviewStale(true);
+        }
+        try {
+          const updated = await pptExtensionApi.updateJobOptions(job.id, {
+            // 空字符串表示显式清空模板，null 会被后端视为“保持原值”
+            layoutId: effectiveLayoutId ?? "",
+            chartIds,
+            nativeCharts,
+            animationMode,
+          });
+          setJob(updated);
+          setStyleDirty(false);
+          setFormalized(false);
+          setDraftSvgs({});
+          setSelectedDraftFile(null);
+          setPageSelection(null);
+        } catch (e) {
+          message.error(`保存模板设置失败：${String(e)}`);
+          return;
+        }
       }
     }
     startTemplatePreview(job.id);
@@ -2450,14 +2519,15 @@ export default function PptPage() {
     }
   }
 
-  /** 清除预览与正式草稿，让作业回到「开始生成」前的状态。 */
-  async function handleClearDraft() {
+  /** 清除指定类别草稿（默认正式草稿），另一类产物保持不动。 */
+  async function handleClearDraft(kind: PptDraftKind = "formal") {
     if (!job) return;
     setClearingDraft(true);
     try {
       const updated = await pptExtensionApi.clearDraft(job.id, {
         clearPptx: clearExportedPpt,
         clearWeb: clearWebOutput,
+        kind,
       });
       setJob(updated);
       renderPurposeRef.current = null;
@@ -2465,22 +2535,31 @@ export default function PptPage() {
       activePageRef.current = null;
       setRunning(false);
       setPaused(false);
-      setFormalized(false);
-      setDraftSvgs({});
-      setDraftDoneCount(0);
-      setSelectedDraftFile(null);
-      setPageCandidates(null);
-      setPageSelection(null);
-      setDraftProgress(null);
-      setDraftStatus(null);
-      setPreviewPages([]);
-      setPreviewSvgs({});
-      setPreviewSelectedFile(null);
-      setPreviewStale(true);
+      if (kind === "formal") {
+        // 只清正式草稿：模板预览页与选中项保持不动。
+        setFormalized(false);
+        setDraftSvgs({});
+        setDraftDoneCount(0);
+        setSelectedDraftFile(null);
+        setPageCandidates(null);
+        setPageSelection(null);
+        setDraftProgress(null);
+        setDraftStatus(null);
+      } else {
+        // 只清模板预览：正式草稿页与选择保持不动。
+        setPreviewPages([]);
+        setPreviewSvgs({});
+        setPreviewSelectedFile(null);
+        setPreviewStale(true);
+      }
       setWebDeck(null);
       setWebAudio(null);
       setWebVideo(null);
-      message.success("已清除全部草稿，可重新开始生成");
+      message.success(
+        kind === "formal"
+          ? "已清除正式草稿，模板预览保持不变"
+          : "已清除模板预览，正式草稿保持不变",
+      );
     } catch (error) {
       message.error(`清除草稿失败：${String(error)}`);
     } finally {
@@ -2601,27 +2680,40 @@ export default function PptPage() {
     if (ok) message.success(`P${slide.page} 已按预览文案更新正式稿`);
   }
 
-  async function handleSelectCandidate(index: number) {
+  /** 选择模板预览候选：写回 svg_preview，不影响正式草稿。 */
+  async function handleSelectPreviewCandidate(index: number) {
     if (!job || !selectedDraftSlide) return;
+    const page = selectedDraftSlide.page;
+    const file = `P${String(page).padStart(2, "0")}.svg`;
     try {
-      await pptExtensionApi.selectPageCandidate(
-        job.id,
-        selectedDraftSlide.page,
-        index,
-      );
-      const file = `P${String(selectedDraftSlide.page).padStart(2, "0")}.svg`;
+      await pptExtensionApi.selectPreviewCandidate(job.id, page, index);
+      const svg = await pptExtensionApi.readDraftPage(job.id, file, "preview");
+      setPreviewSvgs((prev) => ({ ...prev, [file]: svg }));
+      setPreviewSelectedFile(file);
+      setPageCandidates((prev) => (prev ? { ...prev, selected: index } : prev));
+      message.success("已切换预览版式");
+    } catch (e) {
+      message.error(`切换候选失败：${String(e)}`);
+    }
+  }
+
+  /** 选择正式草稿候选：写回 svg_output，并刷新指纹/页选择。 */
+  async function handleSelectFormalCandidate(index: number) {
+    if (!job || !selectedDraftSlide) return;
+    const page = selectedDraftSlide.page;
+    const file = `P${String(page).padStart(2, "0")}.svg`;
+    try {
+      await pptExtensionApi.selectPageCandidate(job.id, page, index);
       const svg = await pptExtensionApi.readDraftPage(job.id, file);
       setDraftSvgs((prev) => ({ ...prev, [file]: svg }));
-      setPageCandidates((prev) =>
-        prev ? { ...prev, selected: index } : prev,
-      );
+      setFormalCandidates((prev) => (prev ? { ...prev, selected: index } : prev));
       try {
         setPageSelection(await pptExtensionApi.getPageSelection(job.id));
       } catch {
         // 评分刷新失败不影响页面切换
       }
       void refreshDraftStatus(job.id);
-      message.success("已切换结构候选");
+      message.success("已切换正式草稿候选");
     } catch (e) {
       message.error(`切换候选失败：${String(e)}`);
     }
@@ -3509,15 +3601,15 @@ export default function PptPage() {
     viewStep === 2 ? previewCandidatePage : selectedDraftSlide?.page;
 
   useEffect(() => {
-    // 页面候选属于效果与模板页：步骤三按当前模板预览页取候选。
-    if (!job?.id || viewStep !== 2 || !candidatePage) {
-      setPageCandidates(null);
+    // 页面候选属于效果与模板页：按当前模板预览页读取「预览多版式候选」。
+    if (!job?.id || viewStep !== 2 || !candidatePage || previewLoading) {
+      if (!candidatePage || viewStep !== 2) setPageCandidates(null);
       return;
     }
     let cancelled = false;
     setCandidateLoading(true);
     void pptExtensionApi
-      .getPageCandidates(job.id, candidatePage)
+      .getPreviewCandidates(job.id, candidatePage)
       .then((data) => {
         if (!cancelled) setPageCandidates(data);
       })
@@ -3530,7 +3622,40 @@ export default function PptPage() {
     return () => {
       cancelled = true;
     };
-  }, [job?.id, viewStep, candidatePage, draftSvgs, previewSelectedFile]);
+  }, [
+    job?.id,
+    viewStep,
+    candidatePage,
+    previewSelectedFile,
+    previewLoading,
+    previewPages.length,
+  ]);
+
+  // 正式草稿步骤：读取当前页的 AI 多候选。生成过程中每完成一页
+  // （draftSvgs 更新）就刷新当前页候选，实现"生成一页即可选"。
+  useEffect(() => {
+    const pageNo = selectedDraftSlide?.page;
+    if (!job?.id || viewStep !== 3 || !pageNo) {
+      if (viewStep !== 3) setFormalCandidates(null);
+      return;
+    }
+    let cancelled = false;
+    setFormalCandidateLoading(true);
+    void pptExtensionApi
+      .getPageCandidates(job.id, pageNo)
+      .then((data) => {
+        if (!cancelled) setFormalCandidates(data);
+      })
+      .catch(() => {
+        if (!cancelled) setFormalCandidates(null);
+      })
+      .finally(() => {
+        if (!cancelled) setFormalCandidateLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [job?.id, viewStep, selectedDraftSlide?.page, draftSvgs]);
   const busy = running || creating || regenerating;
   const previewingFuture = viewStep > step;
   // 预览后续步骤时，隐藏会触发生成/导出的操作，避免误触
@@ -3568,13 +3693,28 @@ export default function PptPage() {
     recomputePlanDirty(plan);
   }, [plan]);
 
-  // 进入「效果与模板」时按需读取模板预览；每个作业只自动加载一次，避免闪烁。
+  // 进入「效果与模板」时按需读取模板预览（以磁盘 svg_preview 为准）。
+  // 离开该步骤时清空标记：下次进入若状态为空会重新加载，避免 HMR/重挂载后
+  // 预览状态丢失却因为“已加载过”而一直显示空白。
   useEffect(() => {
-    if (!job?.id || viewStep !== 2) return;
+    if (!job?.id || viewStep !== 2) {
+      previewAutoLoadedJob.current = null;
+      return;
+    }
+    if (previewLoading || previewPages.length > 0) return;
     if (previewAutoLoadedJob.current === job.id) return;
     previewAutoLoadedJob.current = job.id;
     void loadPreview(job.id);
-  }, [job?.id, viewStep, loadPreview]);
+  }, [job?.id, viewStep, previewLoading, previewPages.length, loadPreview]);
+
+  // 模板预览运行中：每 2 秒静默刷新磁盘页面，做到"生成一页展示一页"。
+  useEffect(() => {
+    if (!previewLoading || !job?.id || viewStep !== 2) return;
+    const timer = window.setInterval(() => {
+      void loadPreview(job.id, true);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [previewLoading, job?.id, viewStep, loadPreview]);
 
   const chartOptions = useMemo(() => {
     // charts_index.json 的结构是 { meta, aliases, charts: { area_chart: {...}, ... } }
@@ -3647,23 +3787,43 @@ export default function PptPage() {
     // 只有当前页文案改动/新增页时才隐藏该页预览；其他页继续显示。
     const activeDirty = activeSlide ? isSlideDirty(activeSlide) : planDirty;
     const svgMap = source === "preview" ? previewSvgs : draftSvgs;
+    // 模板预览与正式草稿是两条独立链路：预览工作区只认预览引擎的加载/进度状态，
+    // 不能显示正式 AI 渲染的 draftProgress / 页级候选 / 暂停按钮。
+    const isFormal = mode === "formal";
+    const workspaceRunning = isFormal ? running : previewLoading;
     const activeSvg =
       activeFile && !activeDirty ? svgMap[activeFile] : undefined;
     const activeRendering =
-      !!activeSlide && running && draftProgress?.page === activeSlide.page;
+      (isFormal &&
+        !!activeSlide &&
+        running &&
+        draftProgress?.page === activeSlide.page) ||
+      // 单页重新生成同样视为本页正在渲染
+      (!!activeSlide && regenPage === activeSlide.page);
+    // 候选条：只展示"其他"版式（当前选中版式已经在预览区展示）。
+    const activeCandidates =
+      source === "preview" ? pageCandidates : formalCandidates;
+    const candidateBusy =
+      source === "preview" ? candidateLoading : formalCandidateLoading;
+    const otherCandidates =
+      activeCandidates?.candidates.filter(
+        (candidate) => candidate.index !== activeCandidates.selected,
+      ) ?? [];
     return (
       <div className="space-y-3">
-        {running && (
+        {workspaceRunning && (
           <>
             <Progress
               percent={
-                draftProgress && draftProgress.total > 0
+                isFormal && draftProgress && draftProgress.total > 0
                   ? Math.round((draftDoneCount / draftProgress.total) * 100)
-                  : progressPercent
+                  : isFormal
+                    ? progressPercent
+                    : engineProgress
               }
               status="active"
             />
-            {draftProgress && (
+            {isFormal && draftProgress && (
               <Text type="secondary">
                 {`${stateVerb}中：${draftDoneCount}/${draftProgress.total} · 当前 P${draftProgress.page} · 候选 ${draftProgress.candidateCount || "…"} · ${draftProgress.status}`}
               </Text>
@@ -3686,7 +3846,7 @@ export default function PptPage() {
             )}
           </>
         )}
-        {!running && job && ["failed", "cancelled"].includes(job.status) && (
+        {!workspaceRunning && job && ["failed", "cancelled"].includes(job.status) && (
           <Alert
             type="error"
             showIcon
@@ -3696,8 +3856,10 @@ export default function PptPage() {
             description={job.errorMessage ?? job.errorCode ?? "未知错误"}
           />
         )}
-        {!running && draftLoading ? (
-          <Text type="secondary">正在加载草稿页面…</Text>
+        {!workspaceRunning && (isFormal ? draftLoading : false) ? (
+          <Text type="secondary">
+            {isFormal ? "正在加载草稿页面…" : "正在加载模板预览…"}
+          </Text>
         ) : slides.length === 0 ? (
           <Empty description="暂无文案大纲" />
         ) : (
@@ -3723,32 +3885,43 @@ export default function PptPage() {
                     : undefined;
                   const score = selectionEntry?.score;
                   const scoreIssues = selectionEntry?.issues ?? [];
+                  // 单页重新生成时同样显示忙碌（regenerating 优先于已渲染状态）。
+                  const regenerating = regenPage === slide.page;
                   const rendering =
-                    !rendered && running && draftProgress?.page === slide.page;
-                  const statusLabel = rendered
-                    ? "已完成"
-                    : rendering
-                      ? "渲染中"
+                    regenerating ||
+                    (!rendered &&
+                      isFormal &&
+                      running &&
+                      draftProgress?.page === slide.page);
+                  const statusLabel = rendering
+                    ? regenerating
+                      ? "重新生成中"
+                      : "渲染中"
+                    : rendered
+                      ? "已完成"
                       : "未开始";
                   return (
                     <List.Item
                       className={`cursor-pointer !px-3 ${
                         selectedDraftFile === file ? "bg-blue-50" : ""
                       }`}
-                      onClick={() => setSelectedDraftFile(file)}
+                      onClick={() => {
+                        manualDraftPickRef.current = true;
+                        setSelectedDraftFile(file);
+                      }}
                     >
                       <div className="flex w-full items-center gap-2">
                         {showPreview && (
                           <Tooltip title={statusLabel}>
-                            {rendered ? (
-                              <CheckCircle2
-                                size={15}
-                                className="shrink-0 text-emerald-500"
-                              />
-                            ) : rendering ? (
+                            {rendering ? (
                               <Loader2
                                 size={15}
                                 className="shrink-0 animate-spin text-blue-500"
+                              />
+                            ) : rendered ? (
+                              <CheckCircle2
+                                size={15}
+                                className="shrink-0 text-emerald-500"
                               />
                             ) : (
                               <Circle
@@ -3860,13 +4033,46 @@ export default function PptPage() {
                         description={
                           activeRendering
                             ? "正在渲染本页…"
-                            : running
-                              ? "等待渲染…"
+                            : workspaceRunning
+                              ? isFormal
+                                ? "等待渲染…"
+                                : "正在生成模板预览…"
                               : activeDirty
                                 ? "本页文案已修改，点击「重新生成此页」后更新"
                                 : "页面预览尚未生成"
                         }
                       />
+                    </div>
+                  )}
+                  {showPreview && otherCandidates.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-xs text-slate-500">
+                        其他版式候选（点击切换）
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {otherCandidates.map((candidate) => (
+                          <button
+                            key={candidate.index}
+                            type="button"
+                            disabled={previewingFuture || candidateBusy}
+                            onClick={() =>
+                              source === "preview"
+                                ? void handleSelectPreviewCandidate(candidate.index)
+                                : void handleSelectFormalCandidate(candidate.index)
+                            }
+                            className="rounded border border-slate-200 p-1 text-left transition-colors hover:border-blue-400 disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <img
+                              src={svgDataUrl(candidate.svg)}
+                              alt={pageTypeLabel(candidate.label || candidate.motif)}
+                              className="w-full rounded"
+                            />
+                            <div className="mt-1 truncate text-xs text-slate-600">
+                              {pageTypeLabel(candidate.label || candidate.motif)}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
                   {mode === "formal" && !running && (
@@ -3893,9 +4099,17 @@ export default function PptPage() {
                   )}
                 </>
               ) : showPreview ? (
-                <Empty description={running ? "正在渲染预览…" : emptyHint} />
+                <Empty
+                  description={
+                    workspaceRunning
+                      ? isFormal
+                        ? "正在渲染正式草稿…"
+                        : "正在生成模板预览…"
+                      : emptyHint
+                  }
+                />
               ) : null}
-              {selectedDraftSlide && !running && (
+              {selectedDraftSlide && !workspaceRunning && (
                 <Card
                   size="small"
                   title={`编辑 P${selectedDraftSlide.page}`}
@@ -4213,7 +4427,6 @@ export default function PptPage() {
   const totalDraftPages = plan?.slides.length ?? 0;
   const hasAnyFormalDraft = draftDoneCount > 0;
   // 清除草稿同时覆盖模板预览与正式草稿，因此预览页也算“有草稿”。
-  const hasAnyDraft = hasAnyFormalDraft || previewPages.length > 0;
   const allDraftsDone =
     totalDraftPages > 0 && draftDoneCount >= totalDraftPages;
   const draftPrimaryLabel = running
@@ -5322,13 +5535,22 @@ export default function PptPage() {
                 type="primary"
                 size="large"
                 icon={<Sparkles size={16} />}
-                loading={previewLoading && running}
-                disabled={running || previewingFuture || !job}
+                loading={previewLoading}
+                disabled={previewingFuture || previewLoading || !job}
                 onClick={() => void handleTemplatePreview()}
               >
                 模板生成预览
               </Button>
             </div>
+
+            {running && previewLoading && (
+              <Alert
+                type="info"
+                showIcon
+                message="模板预览与 AI 渲染正在并行执行"
+                description="两者产物互不影响：预览写入 svg_preview，正式草稿写入 svg_output。"
+              />
+            )}
 
             {styleDirty && job && !running && (
               <Alert
@@ -5347,41 +5569,6 @@ export default function PptPage() {
               emptyHint: "选择模板后点击「模板生成预览」查看效果",
             })}
 
-            {pageCandidates && pageCandidates.candidates.length > 1 && (
-              <Card size="small" loading={candidateLoading} title="页面候选">
-                <div className="grid grid-cols-3 gap-2">
-                  {pageCandidates.candidates.map((candidate) => (
-                    <button
-                      key={candidate.index}
-                      type="button"
-                      disabled={previewingFuture || running}
-                      onClick={() => void handleSelectCandidate(candidate.index)}
-                      className={`rounded border p-1 text-left disabled:cursor-not-allowed disabled:opacity-70 ${
-                        candidate.index === pageCandidates.selected
-                          ? "border-blue-500 ring-2 ring-blue-200"
-                          : "border-slate-200"
-                      }`}
-                    >
-                      <img
-                        src={svgDataUrl(candidate.svg)}
-                        alt={candidate.motif}
-                        className="w-full"
-                      />
-                      <div className="mt-1 flex items-center justify-between text-xs">
-                        <Tooltip title={candidate.note || undefined}>
-                          <span className="truncate">
-                            {candidate.label || candidate.motif}
-                          </span>
-                        </Tooltip>
-                        <Tag color={candidate.score >= 70 ? "green" : "gold"}>
-                          {candidate.score}
-                        </Tag>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              </Card>
-            )}
           </div>
           <StepLogPanel
             title="模板预览日志"
@@ -5451,11 +5638,12 @@ export default function PptPage() {
                 {draftPrimaryLabel}
               </Button>
               <Popconfirm
-                title="清除全部草稿？"
+                title="清除正式草稿？"
                 description={
                   <div className="w-64 space-y-2">
                     <div>
-                      将删除预览与正式草稿、候选与草稿指纹；素材、大纲与素材理解会保留。
+                      只删除正式草稿（AI 渲染页）、候选与草稿指纹；
+                      模板预览、素材、大纲与素材理解都会保留。
                     </div>
                     <Checkbox
                       checked={clearExportedPpt}
@@ -5478,17 +5666,17 @@ export default function PptPage() {
                 okText="清除"
                 cancelText="取消"
                 okButtonProps={{ danger: true }}
-                disabled={!hasAnyDraft || running || previewingFuture}
-                onConfirm={() => void handleClearDraft()}
+                disabled={!hasAnyFormalDraft || running || previewingFuture}
+                onConfirm={() => void handleClearDraft("formal")}
               >
                 <Button
                   danger
                   size="large"
                   icon={<Trash2 size={16} />}
                   loading={clearingDraft}
-                  disabled={!hasAnyDraft || running || previewingFuture}
+                  disabled={!hasAnyFormalDraft || running || previewingFuture}
                 >
-                  清除草稿
+                  清除正式草稿
                 </Button>
               </Popconfirm>
             </div>

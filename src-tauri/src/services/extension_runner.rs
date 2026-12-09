@@ -60,6 +60,37 @@ pub fn run(
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> Result<RunOutcome, AppError> {
+    run_with_job_file(
+        app,
+        job_id,
+        run_id,
+        run_kind,
+        page,
+        extension,
+        job_dir,
+        timeout,
+        cancel,
+        None,
+    )
+}
+
+/// 同 [`run`]，但可指定引擎读取的 job 配置文件。
+///
+/// 并行场景（AI 渲染同时生成模板预览）下，预览任务使用独立的
+/// `job.preview.json` 快照，避免与正式任务的 `job.json` 写入互相覆盖。
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_job_file(
+    app: AppHandle,
+    job_id: &str,
+    run_id: &str,
+    run_kind: &str,
+    page: Option<u32>,
+    extension: &ExtensionInfo,
+    job_dir: &Path,
+    timeout: Duration,
+    cancel: Arc<AtomicBool>,
+    job_file_override: Option<&Path>,
+) -> Result<RunOutcome, AppError> {
     let ext_root = std::fs::canonicalize(&extension.path)?;
     let entry = ext_root.join(&extension.manifest.runtime.entry);
     let entry = std::fs::canonicalize(&entry).map_err(|_| {
@@ -69,7 +100,9 @@ pub fn run(
         return Err(AppError::InvalidInput("扩展入口路径越界".into()));
     }
 
-    let job_file = job_dir.join("job.json");
+    let job_file = job_file_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| job_dir.join("job.json"));
     if !job_file.is_file() {
         return Err(AppError::NotFound(format!(
             "job.json 不存在: {}",

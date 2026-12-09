@@ -1202,6 +1202,11 @@ impl PptExtensionService {
         update_job_json_stage(&job_dir, stage.as_str())?;
         // 导出阶段同样写入来源，供引擎选择 svg_output / svg_preview。
         set_render_target(&job_dir, draft_kind)?;
+        // 模板预览必须全量渲染：AI 兜底遗留的 fallbackPages 只属于正式草稿，
+        // 不能污染预览，否则预览只会重渲染失败页、其余页被跳过。
+        if stage == PptRunStage::Render && draft_kind == PptDraftKind::Preview {
+            clear_fallback_pages(&job_dir);
+        }
 
         let previous_stage = job.stage.clone();
         job.status = "running".into();
@@ -1298,6 +1303,8 @@ impl PptExtensionService {
                                             &load_job_spec(&job_dir),
                                         );
                                     }
+                                    // 兜底已完成，清掉标记，避免后续渲染只处理失败页。
+                                    clear_fallback_pages(&job_dir);
                                     job.stage = STAGE_DRAFT_READY.into();
                                     job.status = "succeeded".into();
                                     job.pptx_path = None;
@@ -1413,6 +1420,125 @@ impl PptExtensionService {
         Ok(())
     }
 
+    /// 并行生成模板预览：不占用正式作业的 `status/stage`，不读写共享 `job.json`。
+    ///
+    /// - 与 AI 正式渲染可同时运行（产物目录、配置文件、取消键均独立）
+    /// - 同一作业同时只允许一个预览任务
+    /// - 完成/失败通过 `ppt-extension://done`（`kind=preview`）通知前端
+    pub fn render_template_preview_concurrent(
+        app: AppHandle,
+        db: Arc<Database>,
+        cancels: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+        job_id: String,
+    ) -> Result<(), AppError> {
+        let job = db
+            .get_ppt_job(&job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        let key = preview_run_key(&job_id);
+        {
+            let map = cancels
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            if map.contains_key(&key) {
+                return Err(AppError::InvalidInput("模板预览正在生成中".into()));
+            }
+        }
+        let extension = ExtensionService::get(&db, &job.extension_id)?;
+        if !extension.enabled {
+            return Err(AppError::InvalidInput("PPT 扩展包已禁用".into()));
+        }
+        let job_dir = PathBuf::from(&job.workspace_path);
+        if !job_dir.join("plan.json").is_file() {
+            return Err(AppError::NotFound(
+                "作业缺少 plan.json，请先生成大纲".into(),
+            ));
+        }
+
+        // 物化模板快照：引擎会优先读取 `job/templates/layout_<id>/`，
+        // 用户导入模板（PPTX 转模板）只有在这里物化后才能被预览引擎使用；
+        // 否则引擎找不到版式，全部页面回退内置渲染器，风格单一。
+        let layout_id = job.template_id.clone().unwrap_or_default();
+        if !layout_id.trim().is_empty() {
+            let _ = resolve_job_template_dir(&db, &extension, &job_dir, &layout_id);
+        }
+
+        // 独立配置快照：不触碰正式任务的 job.json。
+        let snapshot = write_preview_job_snapshot(&job_dir)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = cancels.lock() {
+            map.insert(key.clone(), cancel.clone());
+        }
+
+        let run_id = new_run_id("preview");
+        let timeout_secs = job_timeout_secs(&job_dir);
+        let _ = app.emit(
+            "ppt-extension://job",
+            json!({
+                "jobId": job.id,
+                "status": "running",
+                "stage": "rendering_preview",
+                "kind": "preview",
+            }),
+        );
+
+        let app_clone = app.clone();
+        let cancels_clone = cancels.clone();
+        let job_id_owned = job.id.clone();
+        let key_clone = key.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let job_dir = PathBuf::from(&job.workspace_path);
+            let outcome = extension_runner::run_with_job_file(
+                app_clone.clone(),
+                &job_id_owned,
+                &run_id,
+                "preview",
+                None,
+                &extension,
+                &job_dir,
+                Duration::from_secs(timeout_secs),
+                cancel,
+                Some(&snapshot),
+            );
+            if let Ok(mut map) = cancels_clone.lock() {
+                map.remove(&key_clone);
+            }
+            let (status, message) = match outcome {
+                Ok(run) if run.cancelled => {
+                    ("cancelled".to_string(), Some("模板预览已取消".to_string()))
+                }
+                Ok(run) if run.timed_out => {
+                    ("failed".to_string(), Some("模板预览超时".to_string()))
+                }
+                Ok(run) if run.exit_code.unwrap_or(1) != 0 => (
+                    "failed".to_string(),
+                    Some(format!(
+                        "扩展进程退出码: {}",
+                        run.exit_code
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    )),
+                ),
+                Ok(_) => match count_draft_pages(&job_dir, PptDraftKind::Preview) {
+                    Ok(n) if n > 0 => ("succeeded".to_string(), None),
+                    Ok(_) => ("failed".to_string(), Some("引擎未生成预览页面".to_string())),
+                    Err(e) => ("failed".to_string(), Some(e.to_string())),
+                },
+                Err(e) => ("failed".to_string(), Some(e.to_string())),
+            };
+            let _ = app_clone.emit(
+                "ppt-extension://done",
+                json!({
+                    "jobId": job_id_owned,
+                    "status": status,
+                    "stage": "preview_ready",
+                    "kind": "preview",
+                    "errorMessage": message,
+                }),
+            );
+        });
+        Ok(())
+    }
+
     /// 生成草稿：可同时写入最新大纲与版式/图表选项。
     #[allow(clippy::too_many_arguments)]
     pub fn render_draft(
@@ -1431,6 +1557,10 @@ impl PptExtensionService {
         }
         if layout_id.is_some() || chart_ids.is_some() || native_charts.is_some() {
             Self::apply_render_options(&db, &job_id, layout_id, chart_ids, native_charts)?;
+        }
+        if kind == PptDraftKind::Preview {
+            // 预览走并行通道：不占用作业运行态，可与 AI 正式渲染同时进行。
+            return Self::render_template_preview_concurrent(app, db, cancels, job_id);
         }
         Self::start_job_stage(
             app,
@@ -3179,10 +3309,15 @@ impl PptExtensionService {
         }
         // 只有视觉选项真的变了才清掉已渲染页；否则续跑/重新生成时保留已完成页，
         // 由 render_ai_draft 按页复用，从未渲染的页接着生成。
+        // null / 缺省 / 空字符串统一视为「中性模板」，避免 `null != ""` 误判模板变化。
         let prev_layout = spec
             .pointer("/templates/layoutId")
             .and_then(Value::as_str)
-            .map(|value| value.to_string());
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let next_layout = layout_id.clone().unwrap_or_default();
+        let next_layout = next_layout.trim().to_string();
         let mut prev_charts: Vec<String> = spec
             .pointer("/templates/chartIds")
             .and_then(Value::as_array)
@@ -3197,12 +3332,13 @@ impl PptExtensionService {
         prev_charts.sort();
         let prev_native = spec
             .pointer("/options/nativeCharts")
-            .and_then(Value::as_bool);
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut next_charts = chart_ids.clone();
         next_charts.sort();
-        let style_changed = prev_layout != layout_id
+        let style_changed = prev_layout != next_layout
             || prev_charts != next_charts
-            || prev_native != Some(native_charts);
+            || prev_native != native_charts;
 
         spec["templates"] = json!({
             "layoutId": layout_id,
@@ -3256,6 +3392,7 @@ impl PptExtensionService {
         job_id: &str,
         clear_pptx: bool,
         clear_web: bool,
+        kind: PptDraftKind,
     ) -> Result<PptJob, AppError> {
         let mut job = db
             .get_ppt_job(job_id)?
@@ -3266,11 +3403,22 @@ impl PptExtensionService {
         let job_dir = PathBuf::from(&job.workspace_path);
         let project = job_dir.join("project");
 
-        clear_all_draft_pages(&job_dir)?;
-        let _ = fs::remove_file(project.join("page_selection.json"));
-        let _ = fs::remove_dir_all(project.join("candidates"));
-        let _ = fs::remove_dir_all(project.join("page_runs"));
-        let _ = fs::remove_file(ppt_draft_manifest::manifest_path(&job_dir));
+        // 模板预览与正式草稿是独立产物：只清调用方指定的那一类。
+        match kind {
+            PptDraftKind::Preview => {
+                clear_draft_pages(&job_dir, PptDraftKind::Preview)?;
+                clear_svg_files(&project.join("svg_native_preview"));
+                let _ = fs::remove_dir_all(project.join("preview_candidates"));
+            }
+            PptDraftKind::Formal => {
+                clear_draft_pages(&job_dir, PptDraftKind::Formal)?;
+                clear_svg_files(&project.join("svg_native"));
+                let _ = fs::remove_file(project.join("page_selection.json"));
+                let _ = fs::remove_dir_all(project.join("candidates"));
+                let _ = fs::remove_dir_all(project.join("page_runs"));
+                let _ = fs::remove_file(ppt_draft_manifest::manifest_path(&job_dir));
+            }
+        }
         if clear_pptx {
             clear_output_pptx(&job_dir)?;
         }
@@ -3477,12 +3625,20 @@ impl PptExtensionService {
         job_id: &str,
     ) -> Result<(), AppError> {
         // 1) 进程还在跑：置取消标志，由 extension_runner 轮询后终止子进程。
+        //    预览并行任务的键是 `job_id:preview`，这里按前缀一并取消。
         {
             let map = cancels
                 .lock()
                 .map_err(|e| AppError::Custom(e.to_string()))?;
-            if let Some(flag) = map.get(job_id) {
-                flag.store(true, Ordering::SeqCst);
+            let prefix = format!("{job_id}:");
+            let mut cancelled = false;
+            for (key, flag) in map.iter() {
+                if key == job_id || key.starts_with(&prefix) {
+                    flag.store(true, Ordering::SeqCst);
+                    cancelled = true;
+                }
+            }
+            if cancelled {
                 return Ok(());
             }
         }
@@ -3754,6 +3910,17 @@ fn split_source_chunks(source: &str, limit: usize, max_chunks: usize) -> Vec<Str
     chunks
 }
 
+/// 真正未参与理解的内容量（按非空白字符计）。
+///
+/// 分块时会 `trim()` 段落并用 `\n\n` 重新拼接，空白差异（多余空行、行首尾空格）
+/// 不应视为"内容丢失"；只有非空白字符减少才是分块上限或截断造成的真实损失。
+fn understanding_content_loss(source: &str, chunks: &[String]) -> usize {
+    let count_non_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    let source_chars = count_non_ws(source);
+    let covered: usize = chunks.iter().map(|c| count_non_ws(c)).sum();
+    source_chars.saturating_sub(covered)
+}
+
 const REASONING_MODEL_HINTS: &[&str] = &[
     "reasoner",
     "thinking",
@@ -3914,13 +4081,14 @@ async fn build_understanding_with_ai(
         chunks_total,
         ..Default::default()
     };
-    if chunks_total > 0 && covered_chars < source_chars {
+    // 只有非空白内容真的丢失才告警：分块会合并空行/去行首尾空格，
+    // 单纯 covered < source 并不能说明触发了分块上限（否则 1.9 万字会误报）。
+    let lost_content_chars = understanding_content_loss(source, &chunks);
+    if lost_content_chars > 0 {
         meta.truncated = true;
         meta.warnings.push(format!(
-            "素材共 {source_chars} 字符，超过理解分块上限（{} 块 × {} 字符），约 {} 字符未参与理解；建议精简或拆分素材",
-            UNDERSTANDING_MAX_CHUNKS,
-            chunk_chars,
-            source_chars - covered_chars
+            "素材共 {source_chars} 字符，理解阶段实际覆盖 {covered_chars} 字符，约 {lost_content_chars} 字符未参与理解（分块上限 {} 块）；建议精简或拆分素材",
+            UNDERSTANDING_MAX_CHUNKS
         ));
     }
     if chunks.is_empty() {
@@ -5578,6 +5746,59 @@ fn set_render_target(job_dir: &Path, kind: PptDraftKind) -> Result<(), AppError>
     write_json_atomic(&path, &spec)
 }
 
+/// 预览并行任务的取消键（与正式任务以 `job_id` 为键区分开）。
+pub(crate) fn preview_run_key(job_id: &str) -> String {
+    format!("{job_id}:preview")
+}
+
+/// 生成预览任务专用的 job 配置快照 `job.preview.json`。
+///
+/// 正式任务会在运行中改写 `job.json`（generationMode / fallbackPages 等）；
+/// 预览引擎读取独立快照，避免双向覆盖，同时不改动正式任务的配置。
+fn write_preview_job_snapshot(job_dir: &Path) -> Result<PathBuf, AppError> {
+    let path = job_dir.join("job.json");
+    let mut spec: Value = if path.is_file() {
+        serde_json::from_str(&fs::read_to_string(&path)?)?
+    } else {
+        json!({})
+    };
+    if !spec.is_object() {
+        spec = json!({});
+    }
+    if !spec.get("options").map(Value::is_object).unwrap_or(false) {
+        spec["options"] = json!({});
+    }
+    spec["options"]["renderTarget"] = json!("preview");
+    spec["options"]["stage"] = json!("render");
+    if let Some(options) = spec.get_mut("options").and_then(Value::as_object_mut) {
+        // 兜底页标记只属于正式渲染。
+        options.remove("fallbackPages");
+    }
+    let snapshot = job_dir.join("job.preview.json");
+    write_json_atomic(&snapshot, &spec)?;
+    Ok(snapshot)
+}
+
+/// 清除 AI 兜底遗留的 `options.fallbackPages`。
+///
+/// 该标记只对「一次正式兜底渲染」有效：留在 job.json 会让后续渲染（包括模板预览）
+/// 只重渲染失败页、跳过其余页，破坏预览与正式草稿的独立性。
+fn clear_fallback_pages(job_dir: &Path) {
+    let path = job_dir.join("job.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut spec) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let Some(options) = spec.get_mut("options").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if options.remove("fallbackPages").is_some() {
+        let _ = write_json_atomic(&path, &spec);
+    }
+}
+
 fn count_draft_pages(job_dir: &Path, kind: PptDraftKind) -> Result<usize, AppError> {
     let svg_dir = job_dir.join("project").join(kind.dir_name());
     if !svg_dir.is_dir() {
@@ -5620,6 +5841,25 @@ fn clear_draft_pages(job_dir: &Path, kind: PptDraftKind) -> Result<(), AppError>
         }
     }
     Ok(())
+}
+
+/// 清空目录下的 SVG 文件（不递归、不删目录本身）。
+fn clear_svg_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| value.eq_ignore_ascii_case("svg"))
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// 大纲变化时预览与正式草稿都失效。
@@ -7320,8 +7560,13 @@ async fn generate_ai_page_candidates(
         .first()
         .map(|candidate| candidate.hard_fail)
         .unwrap_or(false);
-    let (need_second, need_third) =
-        adaptive_candidate_plan(first_score, first_hard_fail, effective_candidates);
+    // 用户显式选择"三候选"时强制生成满 3 个，让每页都有可切换的备选；
+    // 单候选模式（effective_candidates < 3）仍按质量自适应，避免无谓开销。
+    let (need_second, need_third) = if effective_candidates >= 3 {
+        (true, true)
+    } else {
+        adaptive_candidate_plan(first_score, first_hard_fail, effective_candidates)
+    };
     if need_second {
         if need_third {
             let (second, third) = tokio::join!(
@@ -8345,6 +8590,8 @@ impl PptExtensionService {
 
         if failures.is_empty() {
             // AI 逐页生成完成：按当前 plan + spec 写入页级指纹。
+            // 同时清掉上一轮遗留的兜底标记，避免后续预览/渲染只处理旧失败页。
+            clear_fallback_pages(&job_dir);
             let _ = ppt_draft_manifest::rebuild(&job_dir, &plan, &spec);
             job.status = "succeeded".into();
             job.stage = STAGE_DRAFT_READY.into();
@@ -8895,6 +9142,125 @@ impl PptExtensionService {
         }))
     }
 
+    /// 读取模板预览候选（`project/preview_candidates/selection.json`）。
+    ///
+    /// 候选由扩展引擎在预览渲染时按"不同正文版式"生成，默认第 0 个即
+    /// 引擎选定并写入 `svg_preview` 的版本。
+    pub fn preview_candidates(
+        db: &Database,
+        job_id: &str,
+        page: u32,
+    ) -> Result<Value, AppError> {
+        let job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
+        let selection = fs::read_to_string(project.join("preview_candidates").join("selection.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| json!({ "pages": [] }));
+        let entry = selection
+            .get("pages")
+            .and_then(Value::as_array)
+            .and_then(|pages| {
+                pages
+                    .iter()
+                    .find(|item| item.get("page").and_then(Value::as_u64) == Some(page as u64))
+            });
+        let selected = entry
+            .and_then(|item| item.get("selected"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let mut candidates = Vec::new();
+        if let Some(items) = entry
+            .and_then(|item| item.get("candidates"))
+            .and_then(Value::as_array)
+        {
+            for (index, item) in items.iter().enumerate() {
+                let Some(file) = item.get("file").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(path) = safe_preview_candidate_path(&project, file) else {
+                    continue;
+                };
+                let Ok(svg) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                if svg.len() > 1_000_000 {
+                    continue;
+                }
+                let svg = PptImagesService::inline_for_preview(&job_dir, &svg);
+                let page_type = item
+                    .get("pageType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("content");
+                candidates.push(json!({
+                    "index": index,
+                    "motif": page_type,
+                    "label": page_type,
+                    "note": "",
+                    "score": if index == selected { 100 } else { 90 },
+                    "issues": [],
+                    "svg": svg,
+                }));
+            }
+        }
+        Ok(json!({
+            "page": page,
+            "selected": selected,
+            "candidates": candidates,
+        }))
+    }
+
+    /// 选择模板预览候选：写回 `svg_preview/Pxx.svg`，不影响正式草稿。
+    pub fn select_preview_candidate(
+        db: &Database,
+        job_id: &str,
+        page: u32,
+        index: usize,
+    ) -> Result<(), AppError> {
+        let job = db
+            .get_ppt_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("作业 {job_id} 不存在")))?;
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
+        let selection_path = project.join("preview_candidates").join("selection.json");
+        let mut selection = fs::read_to_string(&selection_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| json!({ "pages": [] }));
+        let Some(entry) = selection
+            .get_mut("pages")
+            .and_then(Value::as_array_mut)
+            .and_then(|pages| {
+                pages
+                    .iter_mut()
+                    .find(|item| item.get("page").and_then(Value::as_u64) == Some(page as u64))
+            })
+        else {
+            return Err(AppError::NotFound(format!("第 {page} 页没有预览候选")));
+        };
+        let file = entry
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|items| items.get(index))
+            .and_then(|item| item.get("file"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| AppError::InvalidInput("候选序号越界".into()))?
+            .to_string();
+        let path = safe_preview_candidate_path(&project, &file)
+            .ok_or_else(|| AppError::NotFound("候选文件不存在或路径无效".into()))?;
+        let svg = fs::read_to_string(path)?;
+        fs::write(
+            project.join("svg_preview").join(format!("P{page:02}.svg")),
+            svg,
+        )?;
+        entry["selected"] = json!(index);
+        write_json_file(&selection_path, &selection)?;
+        Ok(())
+    }
+
     /// 手动选择一个结构候选，写回 svg_output 并更新 selection。
     pub fn select_page_candidate(
         db: &Database,
@@ -8961,6 +9327,15 @@ impl PptExtensionService {
 fn safe_candidate_path(project: &Path, file: &str) -> Option<PathBuf> {
     let normalized = file.replace('\\', "/");
     if !normalized.starts_with("candidates/") || normalized.contains("..") {
+        return None;
+    }
+    let path = project.join(&normalized);
+    path.is_file().then_some(path)
+}
+
+fn safe_preview_candidate_path(project: &Path, file: &str) -> Option<PathBuf> {
+    let normalized = file.replace('\\', "/");
+    if !normalized.starts_with("preview_candidates/") || normalized.contains("..") {
         return None;
     }
     let path = project.join(&normalized);
@@ -9091,6 +9466,24 @@ mod tests {
         assert!(chunks
             .iter()
             .all(|chunk| chunk.chars().count() <= 1_000));
+    }
+
+    /// 回归：空白归一化不应被误判成“超出分块上限”。
+    /// 19038 字符在 16×8000 的容量下只产生 3 块，差异仅来自空行/行首尾空格。
+    #[test]
+    fn whitespace_only_difference_is_not_content_loss() {
+        let source = "## 第一节\n\n\n\n内容甲。   \n\n\n## 第二节\n\n内容乙。\n\n\n";
+        let chunks = split_source_chunks(source, 8_000, 16);
+        assert_eq!(understanding_content_loss(&source, &chunks), 0);
+    }
+
+    /// 真正的分块上限截断：非空白内容确实丢失时才应告警。
+    #[test]
+    fn real_truncation_is_counted_as_content_loss() {
+        let source = "字".repeat(5_000);
+        // 限制成 2 块 × 1000 字符 → 剩余 3000 字未参与
+        let chunks = split_source_chunks(&source, 1_000, 2);
+        assert_eq!(understanding_content_loss(&source, &chunks), 3_000);
     }
 
     #[test]
@@ -9424,12 +9817,23 @@ mod tests {
         job.pptx_path = Some("output.pptx".into());
         db.update_ppt_job(&job).unwrap();
 
-        let cleared = PptExtensionService::clear_draft(&db, &job.id, true, true).unwrap();
+        // 清理「正式草稿」：只删 svg_output 及其派生资产，模板预览（svg_preview）必须保留。
+        let cleared = PptExtensionService::clear_draft(
+            &db,
+            &job.id,
+            true,
+            true,
+            PptDraftKind::Formal,
+        )
+        .unwrap();
         assert_eq!(cleared.stage, STAGE_OUTLINE_READY);
         assert_eq!(cleared.status, "ready");
         assert!(cleared.pptx_path.is_none());
         assert!(!project.join("svg_output").join("P01.svg").exists());
-        assert!(!project.join("svg_preview").join("P01.svg").exists());
+        assert!(
+            project.join("svg_preview").join("P01.svg").exists(),
+            "清除正式草稿不应删除模板预览页"
+        );
         assert!(!project.join("candidates").exists());
         assert!(!project.join("page_runs").exists());
         assert!(!project.join("page_selection.json").exists());
@@ -9442,9 +9846,20 @@ mod tests {
         fs::write(job_dir.join("output").join("keep.pptx"), "pptx").unwrap();
         fs::create_dir_all(project.join("web")).unwrap();
         fs::write(project.join("web").join("preview.html"), "html").unwrap();
-        PptExtensionService::clear_draft(&db, &job.id, false, false).unwrap();
+        // 清理「模板预览」：只删 svg_preview，正式草稿文件保留。
+        fs::write(project.join("svg_output").join("P09.svg"), "<svg/>").unwrap();
+        PptExtensionService::clear_draft(
+            &db,
+            &job.id,
+            false,
+            false,
+            PptDraftKind::Preview,
+        )
+        .unwrap();
         assert!(job_dir.join("output").join("keep.pptx").exists());
         assert!(project.join("web").join("preview.html").exists());
+        assert!(!project.join("svg_preview").join("P01.svg").exists());
+        assert!(project.join("svg_output").join("P09.svg").exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -9474,6 +9889,137 @@ mod tests {
         assert_eq!(options["generationMode"], "bestOf");
         assert_eq!(options["nativeCharts"], true);
         assert_eq!(options["slideCount"], 8);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 回归：job.json 里 layoutId=null / 缺省 nativeCharts 时，
+    /// “开始生成”保存同一套设置不应被误判为模板变化而清空预览。
+    #[test]
+    fn update_options_treats_null_layout_as_neutral_without_clearing() {
+        let (db, root, job) = setup_ppt_job("ppt-options-neutral");
+        let job_dir = PathBuf::from(&job.workspace_path);
+        let project = job_dir.join("project");
+        fs::create_dir_all(project.join("svg_preview")).unwrap();
+        fs::write(project.join("svg_preview").join("P01.svg"), "<svg/>").unwrap();
+        fs::write(
+            job_dir.join("job.json"),
+            serde_json::to_vec_pretty(&json!({
+                "templates": { "layoutId": null, "chartIds": [] },
+                "options": {}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        PptExtensionService::update_job_options(
+            &db,
+            &job.id,
+            None,
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            project.join("svg_preview").join("P01.svg").exists(),
+            "null 与空模板等价，不应清空预览"
+        );
+
+        // 真正切换模板时才按设计失效预览。
+        PptExtensionService::update_job_options(
+            &db,
+            &job.id,
+            Some("layout-x".into()),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!project.join("svg_preview").join("P01.svg").exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 并行预览使用独立快照：不修改正式 job.json，且不携带兜底页标记。
+    #[test]
+    fn preview_snapshot_is_independent_of_formal_job_json() {
+        let (db, root, job) = setup_ppt_job("ppt-preview-snapshot");
+        let dir = PathBuf::from(&job.workspace_path);
+        fs::write(
+            dir.join("job.json"),
+            serde_json::to_vec(&json!({
+                "options": {
+                    "renderTarget": "formal",
+                    "generationMode": "oneShot",
+                    "fallbackPages": [2]
+                },
+                "templates": { "layoutId": "x", "chartIds": [] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let snapshot = write_preview_job_snapshot(&dir).unwrap();
+        let spec: Value =
+            serde_json::from_str(&fs::read_to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(spec["options"]["renderTarget"], "preview");
+        assert_eq!(spec["options"]["stage"], "render");
+        assert!(spec["options"].get("fallbackPages").is_none());
+        assert_eq!(spec["templates"]["layoutId"], "x");
+
+        // 正式 job.json 必须保持原样。
+        let original: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("job.json")).unwrap()).unwrap();
+        assert_eq!(original["options"]["renderTarget"], "formal");
+        assert_eq!(original["options"]["fallbackPages"][0], 2);
+        let _ = db;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 预览候选：读取多版式候选并选择后写回 svg_preview（不碰正式草稿）。
+    #[test]
+    fn preview_candidates_list_and_select_write_preview_only() {
+        let (db, root, job) = setup_ppt_job("ppt-preview-candidates");
+        let project = PathBuf::from(&job.workspace_path).join("project");
+        let cand_dir = project.join("preview_candidates");
+        fs::create_dir_all(cand_dir.join("images")).unwrap();
+        fs::create_dir_all(project.join("svg_output")).unwrap();
+        fs::create_dir_all(project.join("svg_preview")).unwrap();
+        fs::write(cand_dir.join("P01_1.svg"), "<svg>one</svg>").unwrap();
+        fs::write(cand_dir.join("P01_2.svg"), "<svg>two</svg>").unwrap();
+        fs::write(
+            cand_dir.join("selection.json"),
+            serde_json::to_vec(&json!({
+                "pages": [{
+                    "page": 1,
+                    "selected": 0,
+                    "candidates": [
+                        { "file": "preview_candidates/P01_1.svg", "pageType": "content" },
+                        { "file": "preview_candidates/P01_2.svg", "pageType": "content_cards" }
+                    ]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listing =
+            PptExtensionService::preview_candidates(&db, &job.id, 1).unwrap();
+        assert_eq!(listing["candidates"].as_array().unwrap().len(), 2);
+        assert_eq!(listing["selected"], 0);
+
+        PptExtensionService::select_preview_candidate(&db, &job.id, 1, 1).unwrap();
+        let written =
+            fs::read_to_string(project.join("svg_preview").join("P01.svg")).unwrap();
+        assert!(written.contains("two"), "选择候选应写回 svg_preview：{written}");
+        assert!(!project.join("svg_output").join("P01.svg").exists());
+
+        let listing =
+            PptExtensionService::preview_candidates(&db, &job.id, 1).unwrap();
+        assert_eq!(listing["selected"], 1);
         let _ = fs::remove_dir_all(root);
     }
 

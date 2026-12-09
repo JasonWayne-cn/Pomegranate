@@ -4,7 +4,7 @@
   "protocolVersion": 1,
   "id": "ppt-master",
   "name": "PPT Master 生成引擎",
-  "version": "1.3.0",
+  "version": "1.3.3",
   "kind": "ppt-engine",
   "minAppVersion": "2.1.0",
   "platforms": [
