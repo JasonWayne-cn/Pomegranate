@@ -1390,6 +1390,30 @@ export interface AiMetricsSnapshot {
   last_error: string | null;
 }
 
+/** 计划模式中的一条待办 */
+export interface AgentPlanItem {
+  content: string;
+  status: "pending" | "in_progress" | "done";
+}
+
+/** AI 写工具审批请求（事件 ai:approval_request 的 payload） */
+export interface AiApprovalRequest {
+  id: string;
+  conversationId: number;
+  toolCallId: string;
+  toolName: string;
+  argsJson: string;
+  kind: "write_tool";
+  expiresInSecs: number;
+}
+
+/** 计划状态更新事件（ai:plan_updated） */
+export interface AiPlanUpdated {
+  conversationId: number;
+  active: boolean;
+  items: AgentPlanItem[];
+}
+
 /** AI 对话 */
 export interface AiConversation {
   id: number;
@@ -1409,6 +1433,12 @@ export interface AiConversation {
   agent_tool_timeout: number;
   /** 是否启用外部 MCP 工具 */
   agent_mcp_enabled: boolean;
+  /** 写工具审批策略：ask / auto / never */
+  agent_approval_mode: "ask" | "auto" | "never";
+  /** 是否处于计划模式 */
+  agent_plan_mode: boolean;
+  /** 会话级计划/待办清单 */
+  agent_plan: AgentPlanItem[];
   /** 是否置顶（置顶会话排在最前） */
   is_pinned: boolean;
   created_at: string;
@@ -1433,7 +1463,7 @@ export interface AiMessage {
 
 /** 一轮回复的收尾信息（与 Rust `models::TurnMeta` 对齐）*/
 export interface TurnMeta {
-  endReason: "done" | "stopped" | "error";
+  endReason: "done" | "stopped" | "error" | "max_rounds";
   /** endReason = "error" 时的错误原文 */
   error?: string;
   /** 从收到提问到这一轮结束的耗时 */

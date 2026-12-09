@@ -18,6 +18,26 @@ const PSEUDO_TOOL_PATTERNS: RegExp[] = [
   /^[ \t]*(?:functions\.|tool:\s*|tool_call:\s*)[a-z_][a-z0-9_]*\s*\([^\n]*\)[ \t]*$/gim,
 ];
 
+/**
+ * DSML 标记前缀（不含开头 `<`）：`<｜｜DSML｜｜`。
+ * DeepSeek 系模型在 tools 被禁用时会把工具调用写成这种文本标记；
+ * 竖线兼容全角 `｜`(U+FF5C) 与半角 `|`。
+ */
+const DSML_MARK = String.raw`[|｜]\s*[|｜]\s*DSML\s*[|｜]\s*[|｜]\s*`;
+
+/** DeepSeek DSML 伪工具调用（与 Rust 侧规则对齐） */
+const DSML_PATTERNS: RegExp[] = [
+  // 整块：<｜｜DSML｜｜tool_calls> ... </｜｜DSML｜｜tool_calls>（含内部 invoke/parameter）
+  new RegExp(
+    String.raw`\n*<${DSML_MARK}(?:tool_calls?|calls)\b[^>]*>[\s\S]*?</${DSML_MARK}(?:tool_calls?|calls)\s*>\n*`,
+    "gi",
+  ),
+  // 游离 DSML 标签：<｜｜DSML｜｜invoke ...> / </｜｜DSML｜｜parameter>
+  new RegExp(String.raw`</?${DSML_MARK}[A-Za-z_][^>]*>`, "gi"),
+  // 兜底：整行仍含 DSML 标记（应对被截断的残缺标记）
+  new RegExp(String.raw`^.*[|｜]\s*[|｜]\s*DSML.*$`, "gim"),
+];
+
 /** 多个连续空行合并为单空行，避免剥完留大段空白 */
 const COLLAPSE_BLANK_LINES = /\n{3,}/g;
 
@@ -40,6 +60,10 @@ const CITATION_MARKER = /\n*<!--\s*refs\b\s*:?[^>]*?(?:-->|$)/gi;
  */
 export function stripPseudoToolCalls(text: string): string {
   let out = text;
+  // DSML 先剥（块级规则），再走通用伪工具调用规则
+  for (const re of DSML_PATTERNS) {
+    out = out.replace(re, "");
+  }
   for (const re of PSEUDO_TOOL_PATTERNS) {
     out = out.replace(re, "");
   }

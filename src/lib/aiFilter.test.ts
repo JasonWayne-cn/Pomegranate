@@ -37,3 +37,30 @@ describe("stripPseudoToolCalls — 引用标记", () => {
     expect(stripPseudoToolCalls("普通回答")).toBe("普通回答");
   });
 });
+
+describe("stripPseudoToolCalls — DeepSeek DSML", () => {
+  it("剥掉完整的 DSML tool_calls 块", () => {
+    const text =
+      "说明\n<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name=\"get_note\">\n<｜｜DSML｜｜parameter name=\"id\" string=\"false\">1000</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>";
+    expect(stripPseudoToolCalls(text)).toBe("说明");
+  });
+
+  it("兼容半角竖线写法", () => {
+    expect(
+      stripPseudoToolCalls(
+        "<| |DSML| |tool_calls><| |DSML| |invoke name=\"x\"></| |DSML| |invoke></| |DSML| |tool_calls>",
+      ),
+    ).toBe("");
+  });
+
+  it("游离的 DSML 标签也剥掉", () => {
+    expect(
+      stripPseudoToolCalls("正文<｜｜DSML｜｜parameter name=\"id\">1</｜｜DSML｜｜parameter>"),
+    ).toBe("正文1");
+  });
+
+  it("不误删正常文本", () => {
+    const text = "正常回答，没有工具标记。";
+    expect(stripPseudoToolCalls(text)).toBe(text);
+  });
+});

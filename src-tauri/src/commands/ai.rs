@@ -158,7 +158,10 @@ pub fn delete_ai_conversation(state: State<'_, AppState>, id: i64) -> Result<(),
     state
         .db
         .delete_ai_conversation(id)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // 顺带清理该会话的工具结果溢写文件（失败只记日志）
+    crate::services::ai_spill::cleanup_conversation(&state.data_dir, id);
+    Ok(())
 }
 
 /// 批量清理对话：older_than_days = None 清空全部；= Some(N) 清理 N 天前。返回删除条数。
@@ -167,10 +170,16 @@ pub fn delete_ai_conversations_before(
     state: State<'_, AppState>,
     older_than_days: Option<i64>,
 ) -> Result<usize, String> {
-    state
+    let deleted = state
         .db
         .delete_ai_conversations_before(older_than_days)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // 清理已不存在会话的溢写目录（失败只记日志）
+    if let Ok(remaining) = state.db.list_ai_conversations() {
+        let ids: Vec<i64> = remaining.into_iter().map(|c| c.id).collect();
+        crate::services::ai_spill::cleanup_orphans(&state.data_dir, &ids);
+    }
+    Ok(deleted)
 }
 
 /// 重命名对话
@@ -237,7 +246,7 @@ pub fn update_ai_conversation_model(
         .map_err(|e| e.to_string())
 }
 
-/// 更新会话级 Agent 配置（工具轮数 / 工具超时 / 外部 MCP 开关）
+/// 更新会话级 Agent 配置（工具轮数 / 工具超时 / 外部 MCP 开关 / 写审批策略）
 #[tauri::command]
 pub fn update_ai_conversation_agent_settings(
     state: State<'_, AppState>,
@@ -245,10 +254,53 @@ pub fn update_ai_conversation_agent_settings(
     max_rounds: i64,
     tool_timeout: i64,
     mcp_enabled: bool,
+    approval_mode: Option<String>,
 ) -> Result<(), String> {
     state
         .db
-        .update_ai_conversation_agent_settings(id, max_rounds, tool_timeout, mcp_enabled)
+        .update_ai_conversation_agent_settings(
+            id,
+            max_rounds,
+            tool_timeout,
+            mcp_enabled,
+            approval_mode.as_deref(),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// 切换会话的计划模式；前端据此显示/隐藏计划面板
+#[tauri::command]
+pub fn set_ai_conversation_plan_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    active: bool,
+) -> Result<(), String> {
+    state
+        .db
+        .set_ai_conversation_plan_mode(id, active)
+        .map_err(|e| e.to_string())?;
+    if let Ok(conv) = state.db.get_ai_conversation(id) {
+        let _ = app.emit(
+            "ai:plan_updated",
+            serde_json::json!({
+                "conversationId": id,
+                "active": conv.agent_plan_mode,
+                "items": conv.agent_plan,
+            }),
+        );
+    }
+    Ok(())
+}
+
+/// 应答一次写工具审批。decision: allow_once / allow_session / reject
+#[tauri::command]
+pub fn respond_ai_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: String,
+) -> Result<(), String> {
+    crate::services::ai_approval::respond(&state, &approval_id, &decision)
         .map_err(|e| e.to_string())
 }
 
@@ -303,6 +355,11 @@ pub async fn send_ai_message(
     let use_skills = use_skills.unwrap_or(false);
     let use_rag = use_rag.unwrap_or(true);
 
+    // 新请求开始：清掉上一次取消标记
+    if let Ok(mut cancelled) = state.ai_cancelled.lock() {
+        cancelled.remove(&conversation_id);
+    }
+
     // 拼附件区到 user message 前；无附件时等价原 message
     let final_message = crate::services::ai::build_message_with_attachments(
         &message,
@@ -339,10 +396,17 @@ pub fn cancel_ai_generation(
     state: State<'_, AppState>,
     conversation_id: i64,
 ) -> Result<(), String> {
-    let cancel_map = state.ai_cancel.lock().map_err(|e| e.to_string())?;
-    if let Some(tx) = cancel_map.get(&conversation_id) {
-        let _ = tx.send(true);
+    {
+        let cancel_map = state.ai_cancel.lock().map_err(|e| e.to_string())?;
+        if let Some(tx) = cancel_map.get(&conversation_id) {
+            let _ = tx.send(true);
+        }
     }
+    if let Ok(mut cancelled) = state.ai_cancelled.lock() {
+        cancelled.insert(conversation_id);
+    }
+    // 取消生成时，待审批的写操作一律按拒绝处理，避免工具循环挂到超时
+    crate::services::ai_approval::cancel_conversation(&state, conversation_id);
     Ok(())
 }
 

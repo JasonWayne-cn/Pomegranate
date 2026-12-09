@@ -29,7 +29,7 @@ const TARGET_TRIPLE: &str = env!("TAURI_ENV_TARGET_TRIPLE");
 /// 兼容老版本——升级前 in-memory MCP 永远 writable，不能升级后突然把用户的 AI 锁死。
 const AI_WRITABLE_KEY: &str = "ai_writable";
 
-/// kb-core 14 个写工具的精确名单。命中即在 in-memory MCP 入口处拦截。
+/// kb-core 15 个写工具的精确名单。命中即在 in-memory MCP 入口处拦截。
 /// 不用前缀匹配是怕将来加只读但前缀冲突的工具（如 add_search_filter）误伤。
 /// 🔴 kb-core 新增写工具时必须同步加到这里，否则关掉「AI 写权限」也拦不住它。
 const KB_WRITE_TOOLS: &[&str] = &[
@@ -41,6 +41,7 @@ const KB_WRITE_TOOLS: &[&str] = &[
     "reorder_folders",
     "create_task",
     "update_note",
+    "patch_note",
     "update_task",
     "delete_note",
     "restore_note_from_trash",

@@ -43,6 +43,11 @@ fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversatio
     let scope_json: String = row.get(12)?;
     let scope_folder_ids: Vec<i64> =
         serde_json::from_str(&scope_json).unwrap_or_default();
+    let plan_json: Option<String> = row.get(15)?;
+    let agent_plan: Vec<crate::models::AgentPlanItem> = plan_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
     Ok(AiConversation {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -57,10 +62,15 @@ fn row_to_ai_conversation(row: &rusqlite::Row) -> rusqlite::Result<AiConversatio
         scope_folder_id: row.get(10)?,
         preset_id: row.get(11)?,
         scope_folder_ids,
+        agent_approval_mode: row
+            .get::<_, String>(13)
+            .unwrap_or_else(|_| "ask".to_string()),
+        agent_plan_mode: row.get::<_, i32>(14).unwrap_or(0) != 0,
+        agent_plan,
     })
 }
 
-const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned, scope_folder_id, preset_id, scope_folder_ids";
+const AI_CONV_COLS: &str = "id, title, model_id, attached_note_ids, created_at, updated_at, agent_max_rounds, agent_tool_timeout, agent_mcp_enabled, is_pinned, scope_folder_id, preset_id, scope_folder_ids, agent_approval_mode, agent_plan_mode, agent_plan_json";
 
 #[cfg(test)]
 mod tests {
@@ -231,6 +241,53 @@ mod tests {
         let foreign = db.add_ai_message(b.id, "user", "x", None).unwrap();
 
         assert!(db.fork_ai_conversation(a.id, Some(foreign.id)).is_err());
+    }
+
+    #[test]
+    fn approval_and_plan_fields_roundtrip() {
+        let db = temp_db();
+        let m = db.create_ai_model(&input("m")).unwrap();
+        let conv = db.create_ai_conversation("c", m.id, None).unwrap();
+        assert_eq!(conv.agent_approval_mode, "ask");
+        assert!(!conv.agent_plan_mode);
+        assert!(conv.agent_plan.is_empty());
+
+        db.update_ai_conversation_agent_settings(conv.id, 20, 30, true, Some("auto"))
+            .unwrap();
+        db.set_ai_conversation_plan_mode(conv.id, true).unwrap();
+        db.set_ai_conversation_plan(
+            conv.id,
+            r#"[{"content":"查资料","status":"in_progress"}]"#,
+            None,
+        )
+        .unwrap();
+        db.record_ai_approval(conv.id, "call-1", "update_note", "{}", "allowed_once")
+            .unwrap();
+
+        let c = db.get_ai_conversation(conv.id).unwrap();
+        assert_eq!(c.agent_approval_mode, "auto");
+        assert!(c.agent_plan_mode);
+        assert_eq!(c.agent_plan.len(), 1);
+        assert_eq!(c.agent_plan[0].content, "查资料");
+        assert_eq!(c.agent_plan[0].status, "in_progress");
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM ai_approval_audit WHERE conversation_id = ?1",
+                    [conv.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        // 退出计划模式但保留清单
+        db.set_ai_conversation_plan_mode(conv.id, false).unwrap();
+        let c = db.get_ai_conversation(conv.id).unwrap();
+        assert!(!c.agent_plan_mode);
+        assert_eq!(c.agent_plan.len(), 1);
     }
 }
 
@@ -692,10 +749,10 @@ impl Database {
             "INSERT INTO ai_conversations
                  (title, model_id, attached_note_ids, agent_max_rounds,
                   agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
-                  scope_folder_ids)
+                  scope_folder_ids, agent_approval_mode, agent_plan_mode, agent_plan_json)
              SELECT title, model_id, attached_note_ids, agent_max_rounds,
                     agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
-                    scope_folder_ids
+                    scope_folder_ids, agent_approval_mode, agent_plan_mode, agent_plan_json
              FROM ai_conversations WHERE id = ?1",
             [id],
         )?;
@@ -757,10 +814,10 @@ impl Database {
             "INSERT INTO ai_conversations
                  (title, model_id, attached_note_ids, agent_max_rounds,
                   agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
-                  scope_folder_ids)
+                  scope_folder_ids, agent_approval_mode, agent_plan_mode, agent_plan_json)
              SELECT title, model_id, attached_note_ids, agent_max_rounds,
                     agent_tool_timeout, agent_mcp_enabled, scope_folder_id, preset_id,
-                    scope_folder_ids
+                    scope_folder_ids, agent_approval_mode, agent_plan_mode, agent_plan_json
              FROM ai_conversations WHERE id = ?1",
             [id],
         )?;
@@ -889,7 +946,11 @@ impl Database {
         max_rounds: i64,
         tool_timeout: i64,
         mcp_enabled: bool,
+        approval_mode: Option<&str>,
     ) -> Result<(), AppError> {
+        let approval_mode = approval_mode
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| matches!(m.as_str(), "ask" | "auto" | "never"));
         let conn = self
             .conn
             .lock()
@@ -899,18 +960,109 @@ impl Database {
                 SET agent_max_rounds = ?1,
                     agent_tool_timeout = ?2,
                     agent_mcp_enabled = ?3,
+                    agent_approval_mode = COALESCE(?5, agent_approval_mode),
                     updated_at = datetime('now', 'localtime')
               WHERE id = ?4",
             rusqlite::params![
                 max_rounds.clamp(1, 30),
                 tool_timeout.clamp(5, 300),
                 mcp_enabled as i64,
-                id
+                id,
+                approval_mode
             ],
         )?;
         if affected == 0 {
             return Err(AppError::NotFound(format!("对话 {} 不存在", id)));
         }
+        Ok(())
+    }
+
+    /// 仅更新写工具审批策略（用于「本会话自动允许」）
+    pub fn set_ai_conversation_approval_mode(&self, id: i64, mode: &str) -> Result<(), AppError> {
+        let mode = mode.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "ask" | "auto" | "never") {
+            return Err(AppError::InvalidInput(format!("未知审批模式: {mode}")));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations
+                SET agent_approval_mode = ?1,
+                    updated_at = datetime('now', 'localtime')
+              WHERE id = ?2",
+            rusqlite::params![mode, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("对话 {} 不存在", id)));
+        }
+        Ok(())
+    }
+
+    /// 切换会话的计划模式
+    pub fn set_ai_conversation_plan_mode(&self, id: i64, active: bool) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations
+                SET agent_plan_mode = ?1,
+                    updated_at = datetime('now', 'localtime')
+              WHERE id = ?2",
+            rusqlite::params![active as i64, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("对话 {} 不存在", id)));
+        }
+        Ok(())
+    }
+
+    /// 覆盖会话的计划/待办清单（同时可用于退出计划模式）
+    pub fn set_ai_conversation_plan(
+        &self,
+        id: i64,
+        items_json: &str,
+        plan_mode: Option<bool>,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE ai_conversations
+                SET agent_plan_json = ?1,
+                    agent_plan_mode = COALESCE(?3, agent_plan_mode),
+                    updated_at = datetime('now', 'localtime')
+              WHERE id = ?2",
+            rusqlite::params![items_json, id, plan_mode.map(|b| b as i64)],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("对话 {} 不存在", id)));
+        }
+        Ok(())
+    }
+
+    /// 记录一次写工具审批结果
+    pub fn record_ai_approval(
+        &self,
+        conversation_id: i64,
+        tool_call_id: &str,
+        tool_name: &str,
+        args_json: &str,
+        decision: &str,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO ai_approval_audit
+                (conversation_id, tool_call_id, tool_name, args_json, decision)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![conversation_id, tool_call_id, tool_name, args_json, decision],
+        )?;
         Ok(())
     }
 

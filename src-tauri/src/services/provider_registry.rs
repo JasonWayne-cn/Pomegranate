@@ -298,6 +298,20 @@ const DEFAULT_CAPABILITIES: AiCapabilities = AiCapabilities {
     max_output_tokens: None,
 };
 
+/// 未显式配置 `max_output_tokens` 时的流式输出上限（按 provider）。
+///
+/// DeepSeek 非思考模式服务端默认仅 8K token；整篇写回长文档时，
+/// 工具调用参数会在 8K 处被截断成非法 JSON。DeepSeek API 允许 1~384K，
+/// 这里显式抬到 16K（约 2.5 万汉字），覆盖“整篇覆盖”场景。
+/// 其他 provider 保持不传，交给服务端默认，避免超出各家限制。
+fn default_stream_max_tokens(provider_type: &str) -> Option<i64> {
+    if provider_type.eq_ignore_ascii_case("deepseek") {
+        Some(16_384)
+    } else {
+        None
+    }
+}
+
 /// OpenAI 兼容 Provider — 通用 HTTP 流式客户端
 ///
 /// 通过调整 base_url + model 可兼容 DeepSeek / OpenAI / OpenRouter 等
@@ -339,15 +353,20 @@ impl AiProvider for OpenAiCompatibleProvider {
         tools: Vec<Value>,
     ) -> Result<ProviderStream, AppError> {
         // 提取配置值后立即 drop 锁守卫（RwLockReadGuard 不是 Send，不能跨 await）
-        let (api_url, model_id, api_key) = {
+        let (api_url, model_id, api_key, max_tokens) = {
             let config = self
                 .config
                 .read()
                 .map_err(|e| AppError::Custom(format!("Config lock error: {}", e)))?;
+            let max_tokens = config
+                .max_output_tokens
+                .filter(|n| *n > 0)
+                .or_else(|| default_stream_max_tokens(&config.provider_type));
             (
                 config.api_url.clone(),
                 config.model_id.clone(),
                 config.api_key.clone(),
+                max_tokens,
             )
         };
 
@@ -357,6 +376,11 @@ impl AiProvider for OpenAiCompatibleProvider {
             "messages": messages,
             "stream": true,
         });
+        // 显式声明输出上限：未设置时 DeepSeek 非思考模式服务端默认仅 8K token，
+        // 长文档整篇写回（如 update_note 的 arguments）会在中途被截断成非法 JSON。
+        if let Some(max_tokens) = max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
         if !tools.is_empty() {
             body["tools"] = json!(tools);
             body["tool_choice"] = json!("auto");
@@ -1880,5 +1904,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(mapped["source"]["type"], "base64");
         assert_eq!(mapped["source"]["media_type"], "image/jpeg");
         assert_eq!(mapped["source"]["data"], "QUJD");
+    }
+
+    #[test]
+    fn deepseek_gets_explicit_long_output_budget() {
+        // 未配置 max_output_tokens 时，DeepSeek 需要显式抬到 16K，
+        // 否则服务端默认 8K 会把整篇长文档的工具参数截断
+        assert_eq!(default_stream_max_tokens("deepseek"), Some(16_384));
+        assert_eq!(default_stream_max_tokens("DeepSeek"), Some(16_384));
+        // 其他 provider 不硬塞，避免超出各家限制
+        assert_eq!(default_stream_max_tokens("openai_compatible"), None);
+        assert_eq!(default_stream_max_tokens("anthropic"), None);
     }
 }

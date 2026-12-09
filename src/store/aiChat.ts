@@ -29,6 +29,7 @@ interface AiChatStore {
     maxRounds: number,
     toolTimeout: number,
     mcpEnabled: boolean,
+    approvalMode?: "ask" | "auto" | "never",
   ) => Promise<void>;
 }
 
@@ -102,8 +103,14 @@ export const useAiChatStore = create<AiChatStore>((set, get) => ({
     }));
   },
 
-  updateAgentSettings: async (id, maxRounds, toolTimeout, mcpEnabled) => {
-    await aiChatApi.updateAgentSettings(id, maxRounds, toolTimeout, mcpEnabled);
+  updateAgentSettings: async (id, maxRounds, toolTimeout, mcpEnabled, approvalMode) => {
+    await aiChatApi.updateAgentSettings(
+      id,
+      maxRounds,
+      toolTimeout,
+      mcpEnabled,
+      approvalMode,
+    );
     set((s) => ({
       conversations: s.conversations.map((c) =>
         c.id === id
@@ -112,6 +119,7 @@ export const useAiChatStore = create<AiChatStore>((set, get) => ({
               agent_max_rounds: maxRounds,
               agent_tool_timeout: toolTimeout,
               agent_mcp_enabled: mcpEnabled,
+              agent_approval_mode: approvalMode ?? c.agent_approval_mode,
             }
           : c,
       ),

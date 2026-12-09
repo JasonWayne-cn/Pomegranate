@@ -46,8 +46,11 @@ import {
 } from "@/lib/api";
 import { useAppStore } from "@/store";
 import type {
+  AgentPlanItem,
+  AiApprovalRequest,
   AiMessage,
   AiModel,
+  AiPlanUpdated,
   AttachmentPreview,
   DailyEntry,
   Folder,
@@ -70,6 +73,7 @@ import {
   newLiveTurn,
   turnFromLive,
   turnFromMessage,
+  describeTool,
   type LiveTurn,
 } from "@/components/ai/turnModel";
 
@@ -145,6 +149,13 @@ function showAiError(err: unknown) {
   }
 }
 
+/**
+ * 工具轮次用尽后的续跑指令。
+ * 作为一条普通用户消息发送，模型凭完整历史（含此前全部工具结果）从中断处继续。
+ */
+const CONTINUE_PROMPT =
+  "请从中断处继续完成刚才的任务，不要重复已完成的部分；需要时继续调用工具。";
+
 function DesktopAiChatPage() {
   const { token } = antdTheme.useToken();
   const navigate = useNavigate();
@@ -192,11 +203,39 @@ function DesktopAiChatPage() {
   // 会话级 Agent 设置（工具轮数 / 超时 / 外部 MCP 开关）
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentSaving, setAgentSaving] = useState(false);
-  const [agentDraft, setAgentDraft] = useState({
-    rounds: 10,
+  const [agentDraft, setAgentDraft] = useState<{
+    rounds: number;
+    timeout: number;
+    mcp: boolean;
+    approval: "ask" | "auto" | "never";
+    plan: boolean;
+  }>({
+    rounds: 20,
     timeout: 30,
     mcp: true,
+    approval: "ask",
+    plan: false,
   });
+
+  // 写工具审批：后端 emit ai:approval_request，前端弹窗应答
+  const [approvalRequest, setApprovalRequest] = useState<AiApprovalRequest | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState(false);
+  // 计划/待办：会话级状态，后端 emit ai:plan_updated 时同步
+  const [plan, setPlan] = useState<{ active: boolean; items: AgentPlanItem[] }>({
+    active: false,
+    items: [],
+  });
+  // 模型请求瞬时失败自动重试的提示
+  const [retrying, setRetrying] = useState<{ attempt: number; max: number } | null>(null);
+  // 审批参数美化（解析不了就原样展示）
+  const approvalArgs = useMemo(() => {
+    if (!approvalRequest) return "";
+    try {
+      return JSON.stringify(JSON.parse(approvalRequest.argsJson), null, 2);
+    } catch {
+      return approvalRequest.argsJson;
+    }
+  }, [approvalRequest]);
 
   // 角色预设（复用提示词库）：选中后由后端把正文追加到 system prompt 末尾
   const [presets, setPresets] = useState<PromptTemplate[]>([]);
@@ -226,6 +265,15 @@ function DesktopAiChatPage() {
     return map;
   }, [folders]);
 
+
+  // 会话切换 / 列表刷新时，同步计划面板（后端会话字段是真相源）
+  useEffect(() => {
+    const conv = conversations.find((c) => c.id === activeConvId);
+    setPlan({
+      active: conv?.agent_plan_mode ?? false,
+      items: conv?.agent_plan ?? [],
+    });
+  }, [activeConvId, conversations]);
 
   // 「全部收起」按钮每点一次 +1，TurnCard 据此收起执行过程
   const [collapseSignal, setCollapseSignal] = useState(0);
@@ -400,6 +448,7 @@ function DesktopAiChatPage() {
       };
 
       const tokenUnlisten = await listen<string>("ai:token", (event) => {
+        setRetrying(null);
         withLive((t) => liveAppendToken(t, event.payload));
       });
       // 推理模型的思考过程：单独通道，展示在「思考过程」折叠块里
@@ -428,6 +477,8 @@ function DesktopAiChatPage() {
         setStreaming(false);
         setContinuing(false);
         setLiveTurn(null);
+        setRetrying(null);
+        setApprovalRequest(null);
         const conv = activeConvIdRef.current;
         if (conv) {
           await loadMessages(conv);
@@ -440,12 +491,54 @@ function DesktopAiChatPage() {
         setStreaming(false);
         setContinuing(false);
         setLiveTurn(null);
+        setRetrying(null);
+        setApprovalRequest(null);
         message.error(`AI 错误: ${event.payload}`);
       });
       // 设置页/其它窗口新增、编辑、删除模型后刷新下拉列表
       const modelsChangedUnlisten = await listen("ai:models-changed", () => {
         void loadModels();
       });
+      // 写工具审批：弹窗让用户允许一次 / 本会话自动允许 / 拒绝
+      const approvalUnlisten = await listen<AiApprovalRequest>(
+        "ai:approval_request",
+        (event) => {
+          if (event.payload.conversationId !== activeConvIdRef.current) return;
+          setApprovalBusy(false);
+          setApprovalRequest(event.payload);
+        },
+      );
+      // 计划/待办更新：同步侧栏状态并刷新会话列表（保存 active/items）
+      const planUnlisten = await listen<AiPlanUpdated>(
+        "ai:plan_updated",
+        (event) => {
+          if (event.payload.conversationId !== activeConvIdRef.current) return;
+          setPlan({
+            active: event.payload.active,
+            items: event.payload.items ?? [],
+          });
+          loadConversations().catch((e) =>
+            console.error("刷新会话计划失败:", e),
+          );
+        },
+      );
+      // 模型请求瞬时失败后的自动重试提示
+      const retryUnlisten = await listen<{
+        conversationId: number;
+        attempt: number;
+        max: number;
+      }>("ai:retrying", (event) => {
+        if (event.payload.conversationId !== activeConvIdRef.current) return;
+        setRetrying({ attempt: event.payload.attempt, max: event.payload.max });
+      });
+      // 连续重复工具调用提醒（后端已插入提示，这里只做用户可见的轻提示）
+      const repeatUnlisten = await listen<{ conversationId: number }>(
+        "ai:repeat_warning",
+        (event) => {
+          if (event.payload.conversationId !== activeConvIdRef.current) return;
+          message.warning("检测到重复的工具调用，已提醒模型调整策略");
+        },
+      );
 
       if (cancelled) {
         // 注册期间已 unmount，立即解绑
@@ -457,6 +550,10 @@ function DesktopAiChatPage() {
         doneUnlisten();
         errorUnlisten();
         modelsChangedUnlisten();
+        approvalUnlisten();
+        planUnlisten();
+        retryUnlisten();
+        repeatUnlisten();
       } else {
         unlistens = [
           tokenUnlisten,
@@ -467,6 +564,10 @@ function DesktopAiChatPage() {
           doneUnlisten,
           errorUnlisten,
           modelsChangedUnlisten,
+          approvalUnlisten,
+          planUnlisten,
+          retryUnlisten,
+          repeatUnlisten,
         ];
       }
     })();
@@ -716,9 +817,11 @@ function DesktopAiChatPage() {
   function handleOpenAgentSettings() {
     if (!activeConv) return;
     setAgentDraft({
-      rounds: activeConv.agent_max_rounds ?? 10,
+      rounds: activeConv.agent_max_rounds ?? 20,
       timeout: activeConv.agent_tool_timeout ?? 30,
       mcp: activeConv.agent_mcp_enabled ?? true,
+      approval: activeConv.agent_approval_mode ?? "ask",
+      plan: activeConv.agent_plan_mode ?? false,
     });
     setAgentOpen(true);
   }
@@ -732,7 +835,12 @@ function DesktopAiChatPage() {
         agentDraft.rounds,
         agentDraft.timeout,
         agentDraft.mcp,
+        agentDraft.approval,
       );
+      if (agentDraft.plan !== (activeConv?.agent_plan_mode ?? false)) {
+        await aiChatApi.setPlanMode(activeConvId, agentDraft.plan);
+      }
+      await loadConversations().catch(() => undefined);
       message.success("Agent 设置已保存");
       setAgentOpen(false);
     } catch (e) {
@@ -765,6 +873,8 @@ function DesktopAiChatPage() {
     setStreaming(true);
     setContinuing(false);
     setLiveTurn(newLiveTurn(convId));
+    setRetrying(null);
+    setApprovalRequest(null);
 
     if (resendFrom) {
       try {
@@ -953,12 +1063,34 @@ function DesktopAiChatPage() {
   }
 
   async function handleCancel() {
+    setRetrying(null);
+    setApprovalRequest(null);
     if (activeConvId) {
       try {
         await aiChatApi.cancelGeneration(activeConvId);
       } catch (e) {
         console.error("取消生成失败:", e);
       }
+    }
+  }
+
+  /** 应答写工具审批 */
+  async function handleRespondApproval(
+    decision: "allow_once" | "allow_session" | "reject",
+  ) {
+    if (!approvalRequest) return;
+    setApprovalBusy(true);
+    try {
+      await aiChatApi.respondApproval(approvalRequest.id, decision);
+      setApprovalRequest(null);
+      if (decision === "allow_session" && activeConvId) {
+        // 后端已把该会话切到 auto，刷新列表让设置面板同步
+        await loadConversations().catch(() => undefined);
+      }
+    } catch (e) {
+      message.error(`审批应答失败: ${e}`);
+    } finally {
+      setApprovalBusy(false);
     }
   }
 
@@ -1248,7 +1380,7 @@ function DesktopAiChatPage() {
                           onChange={(v) =>
                             setAgentDraft((d) => ({
                               ...d,
-                              rounds: Number(v ?? 10),
+                              rounds: Number(v ?? 20),
                             }))
                           }
                         />
@@ -1275,6 +1407,39 @@ function DesktopAiChatPage() {
                           checked={agentDraft.mcp}
                           onChange={(v) =>
                             setAgentDraft((d) => ({ ...d, mcp: v }))
+                          }
+                        />
+                      </div>
+                      <div className="flex items-center justify-between py-1">
+                        <span className="text-xs" title="写文档/任务的工具如何确认">
+                          写操作审批
+                        </span>
+                        <Select
+                          size="small"
+                          value={agentDraft.approval}
+                          style={{ width: 96 }}
+                          onChange={(v) =>
+                            setAgentDraft((d) => ({
+                              ...d,
+                              approval: v as "ask" | "auto" | "never",
+                            }))
+                          }
+                          options={[
+                            { value: "ask", label: "逐次确认" },
+                            { value: "auto", label: "自动允许" },
+                            { value: "never", label: "禁止写入" },
+                          ]}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between py-1">
+                        <span className="text-xs" title="先列计划再执行，适合多步任务">
+                          计划模式
+                        </span>
+                        <Switch
+                          size="small"
+                          checked={agentDraft.plan}
+                          onChange={(v) =>
+                            setAgentDraft((d) => ({ ...d, plan: v }))
                           }
                         />
                       </div>
@@ -1347,6 +1512,79 @@ function DesktopAiChatPage() {
                 </div>
               )}
 
+              {/* 计划模式 / 会话待办：由 update_plan 工具写入，ai:plan_updated 事件刷新 */}
+              {(plan.active || plan.items.length > 0) && (
+                <div
+                  className="mb-3 rounded-lg px-3 py-2"
+                  style={{
+                    background: token.colorFillQuaternary,
+                    boxShadow: `inset 0 0 0 1px ${token.colorBorderSecondary}`,
+                  }}
+                >
+                  <div className="mb-1 flex items-center gap-2 text-xs">
+                    <span style={{ color: token.colorTextSecondary, fontWeight: 600 }}>
+                      任务计划
+                    </span>
+                    {plan.active && (
+                      <span
+                        className="rounded px-1.5"
+                        style={{
+                          background: token.colorPrimaryBg,
+                          color: token.colorPrimary,
+                          lineHeight: "18px",
+                        }}
+                      >
+                        计划模式
+                      </span>
+                    )}
+                    <span style={{ color: token.colorTextTertiary }}>
+                      {plan.items.filter((i) => i.status === "done").length}/
+                      {plan.items.length} 完成
+                    </span>
+                  </div>
+                  {plan.items.length === 0 ? (
+                    <div className="text-xs" style={{ color: token.colorTextTertiary }}>
+                      等待 AI 列出计划…
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-0.5">
+                      {plan.items.map((item, i) => {
+                        const mark =
+                          item.status === "done"
+                            ? "✓"
+                            : item.status === "in_progress"
+                              ? "▸"
+                              : "○";
+                        const color =
+                          item.status === "done"
+                            ? token.colorSuccess
+                            : item.status === "in_progress"
+                              ? token.colorPrimary
+                              : token.colorTextTertiary;
+                        return (
+                          <div
+                            key={`${i}-${item.content}`}
+                            className="flex items-start gap-1.5 text-xs"
+                            style={{ color: token.colorTextSecondary }}
+                          >
+                            <span style={{ color, flexShrink: 0 }}>{mark}</span>
+                            <span
+                              style={{
+                                textDecoration:
+                                  item.status === "done" ? "line-through" : undefined,
+                                opacity: item.status === "done" ? 0.65 : 1,
+                              }}
+                            >
+                              {item.content}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {messages.map((msg, idx) =>
                 msg.role === "user" ? (
                   <MessageBubble
@@ -1368,6 +1606,7 @@ function DesktopAiChatPage() {
                       busy={streaming}
                       collapseSignal={collapseSignal}
                       onRegenerate={() => handleRegenerate(idx)}
+                      onContinue={() => void handleSend(CONTINUE_PROMPT)}
                       onContextMenu={(e, m) => msgCtx.open(e.nativeEvent, m)}
                       contextActive={msgCtx.state.payload?.id === msg.id}
                     />
@@ -1394,6 +1633,15 @@ function DesktopAiChatPage() {
                   style={{ color: token.colorTextSecondary }}
                 >
                   继续生成…
+                </div>
+              )}
+
+              {streaming && retrying && (
+                <div
+                  className="mb-3 text-xs"
+                  style={{ color: token.colorTextSecondary }}
+                >
+                  模型请求暂时失败，正在重试（{retrying.attempt}/{retrying.max}）…
                 </div>
               )}
 
@@ -1728,6 +1976,73 @@ function DesktopAiChatPage() {
             maxLength={120}
           />
         </div>
+      </Modal>
+
+      {/* 写工具审批：逐次确认，失败即拒绝 */}
+      <Modal
+        title="AI 请求修改知识库"
+        open={!!approvalRequest}
+        closable={false}
+        maskClosable={false}
+        keyboard={false}
+        footer={[
+          <Button
+            key="reject"
+            danger
+            loading={approvalBusy}
+            onClick={() => void handleRespondApproval("reject")}
+          >
+            拒绝
+          </Button>,
+          <Button
+            key="session"
+            loading={approvalBusy}
+            onClick={() => void handleRespondApproval("allow_session")}
+          >
+            本会话自动允许
+          </Button>,
+          <Button
+            key="once"
+            type="primary"
+            loading={approvalBusy}
+            onClick={() => void handleRespondApproval("allow_once")}
+          >
+            仅本次允许
+          </Button>,
+        ]}
+      >
+        {approvalRequest && (
+          <div className="flex flex-col gap-2">
+            <div className="text-sm" style={{ color: token.colorTextSecondary }}>
+              AI 想调用
+              <strong style={{ color: token.colorText }}>
+                {" "}
+                {describeTool(approvalRequest.toolName).label}{" "}
+              </strong>
+              <code className="text-xs">({approvalRequest.toolName})</code>
+              写入你的知识库。请确认参数无误；本次决定会写入审计记录。
+            </div>
+            <pre
+              className="text-xs"
+              style={{
+                margin: 0,
+                maxHeight: 260,
+                overflow: "auto",
+                padding: 10,
+                borderRadius: 8,
+                background: token.colorFillQuaternary,
+                boxShadow: `inset 0 0 0 1px ${token.colorBorderSecondary}`,
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-word",
+              }}
+            >
+              {approvalArgs || "（无参数）"}
+            </pre>
+            <div className="text-xs" style={{ color: token.colorTextTertiary }}>
+              「本会话自动允许」只对当前会话生效；可在 Agent 设置中随时改回逐次确认。
+            </div>
+          </div>
+        )}
       </Modal>
 
       <ContextMenuOverlay

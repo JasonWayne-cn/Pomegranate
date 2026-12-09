@@ -13,8 +13,16 @@ import type { AiMessage, SkillCall, TurnMeta } from "@/types";
 import { splitThinking } from "@/lib/stripThinking";
 import { stripPseudoToolCalls } from "@/lib/aiFilter";
 
-/** 卡片状态：前三个只在流式中出现，后三个是落库后的结局 */
-export type TurnStatus = "thinking" | "tools" | "answering" | "done" | "stopped" | "error";
+/** 卡片状态：前三个只在流式中出现，后四个是落库后的结局 */
+export type TurnStatus =
+  | "thinking"
+  | "tools"
+  | "answering"
+  | "done"
+  | "stopped"
+  | "error"
+  /** 工具轮次用尽而收尾，任务可能未完成，可「继续执行」 */
+  | "max_rounds";
 
 /** 调过工具的一轮 */
 export interface TurnRound {
@@ -141,7 +149,8 @@ export function turnFromMessage(msg: AiMessage): TurnView {
       calls: cs,
     }));
 
-  const split = splitThinking(msg.content);
+  // 旧版本落库的回复可能残留 DSML 等伪工具调用文本，渲染前统一剥一道
+  const split = splitThinking(stripPseudoToolCalls(msg.content));
   return {
     status: meta?.endReason ?? "done",
     rounds,
@@ -198,6 +207,9 @@ const TOOL_LABELS: Record<string, string> = {
   list_daily_notes: "列出日记",
   list_tasks: "列出任务",
   list_subtasks: "列出子任务",
+  read_spill: "读取溢写结果",
+  update_plan: "更新任务计划",
+  exit_plan_mode: "退出计划模式",
   get_prompt: "读取提示词",
   list_prompts: "列出提示词",
   list_templates: "列出文档模板",
@@ -219,6 +231,7 @@ const TOOL_LABELS: Record<string, string> = {
   update_task: "更新任务",
   create_note: "新建文档",
   update_note: "修改文档",
+  patch_note: "局部修改文档",
   ping: "连通性检查",
 };
 
@@ -283,7 +296,13 @@ export function compactTurnText(msg: AiMessage): string {
   if (view.status === "stopped") {
     return view.answer ? `${view.answer}\n\n（已手动停止）` : "（已手动停止，还没来得及生成回答）";
   }
-  return msg.content;
+  if (view.status === "max_rounds") {
+    return view.answer
+      ? `${view.answer}\n\n（已达到工具轮次上限，可在对话中继续执行）`
+      : "（已达到工具轮次上限，任务未完成，请回复「继续」）";
+  }
+  // 用清理后的回答（剥过思考块和伪工具调用残文），避免旧数据把 DSML 原样展示
+  return view.answer || msg.content;
 }
 
 /** 复制「含工具过程」：Markdown 里先列执行过程，再接回答 */

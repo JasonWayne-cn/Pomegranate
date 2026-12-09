@@ -586,6 +586,20 @@ pub struct ReindexResult {
     pub failed: usize,
 }
 
+/// 计划模式中的一条待办
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPlanItem {
+    pub content: String,
+    /// pending / in_progress / done
+    #[serde(default = "default_plan_status")]
+    pub status: String,
+}
+
+fn default_plan_status() -> String {
+    "pending".to_string()
+}
+
 /// AI 对话
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiConversation {
@@ -601,6 +615,12 @@ pub struct AiConversation {
     pub agent_tool_timeout: i64,
     /// 是否启用外部 MCP 工具
     pub agent_mcp_enabled: bool,
+    /// 写工具审批策略：ask / auto / never
+    pub agent_approval_mode: String,
+    /// 是否处于计划模式（软性指引：先规划、后执行）
+    pub agent_plan_mode: bool,
+    /// 会话级计划/待办清单
+    pub agent_plan: Vec<AgentPlanItem>,
     /// 兼容字段：RAG 范围的首个文件夹（旧单选取值）；None = 全库。
     /// 新逻辑以 `scope_folder_ids` 为准，这里保留给旧前端/旧数据读取。
     pub scope_folder_id: Option<i64>,
@@ -642,7 +662,7 @@ pub struct AiMessage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnMeta {
-    /// "done" / "stopped" / "error"
+    /// "done" / "stopped" / "error" / "max_rounds"（工具轮次用尽，可继续执行）
     pub end_reason: String,
     /// end_reason = "error" 时的错误原文
     #[serde(skip_serializing_if = "Option::is_none")]

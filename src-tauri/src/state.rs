@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::{watch, Notify};
 
 use crate::database::Database;
+use crate::services::ai_approval::PendingAiApproval;
 use crate::services::claude_agent::AgentProcessHandle;
 use crate::services::plugin_rate_limit::PluginRateLimiter;
 use crate::services::plugin_token::PluginTokenRegistry;
@@ -28,6 +29,12 @@ pub struct AppState {
     pub instance_id: Option<u32>,
     /// AI 生成取消信号 (conversation_id -> sender)
     pub ai_cancel: Mutex<std::collections::HashMap<i64, watch::Sender<bool>>>,
+    /// 待用户应答的 AI 写工具审批 (approval_id -> pending)
+    pub ai_approvals: Mutex<std::collections::HashMap<String, PendingAiApproval>>,
+    /// 审批串行闸门：同一轮多个写工具时逐个弹窗，避免前端同时收到多个请求
+    pub ai_approval_gate: tokio::sync::Mutex<()>,
+    /// 已取消生成的会话（用于拦住排队中的审批请求，发送前清除）
+    pub ai_cancelled: Mutex<std::collections::HashSet<i64>>,
     /// 插件 AI 生成取消信号 (runtime token -> sender)
     pub plugin_ai_cancel: Mutex<std::collections::HashMap<String, watch::Sender<bool>>>,
     /// 自动同步调度器唤醒信号：配置变更时 notify_one 重载
@@ -158,6 +165,9 @@ impl AppState {
             data_dir,
             instance_id,
             ai_cancel: Mutex::new(std::collections::HashMap::new()),
+            ai_approvals: Mutex::new(std::collections::HashMap::new()),
+            ai_approval_gate: tokio::sync::Mutex::new(()),
+            ai_cancelled: Mutex::new(std::collections::HashSet::new()),
             plugin_ai_cancel: Mutex::new(std::collections::HashMap::new()),
             sync_scheduler_notify: Arc::new(Notify::new()),
             reminder_notify: Arc::new(Notify::new()),

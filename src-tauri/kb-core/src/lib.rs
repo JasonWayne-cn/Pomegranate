@@ -7,7 +7,7 @@
 //!
 //! 核心导出：
 //! - [`KbDb`] — 包装 rusqlite Connection（只读 / 读写两种模式）
-//! - [`KbServer`] — rmcp ServerHandler，挂载 27 个工具
+//! - [`KbServer`] — rmcp ServerHandler，挂载 28 个工具
 //!
 //! ## 简单用法
 //! ```ignore
@@ -237,6 +237,22 @@ struct UpdateNoteArgs {
     /// 限制：暂不支持把文档"移回未分类"，需要的话请在主应用 UI 操作
     #[serde(default, deserialize_with = "lenient_int::de_opt_i64")]
     folder_id: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct PatchNoteArgs {
+    /// 文档 id
+    #[serde(deserialize_with = "lenient_int::de_i64")]
+    id: i64,
+    /// 要被替换的原文片段。必须与文档内容逐字一致（含空格、换行），
+    /// 建议包含足够的上下文，确保在全文唯一。
+    old_text: String,
+    /// 替换后的新内容；传空字符串表示删除该片段。
+    new_text: String,
+    /// old_text 出现多次时是否全部替换。
+    /// 默认 false：出现多次会报错，提示换用更长、唯一的 old_text。
+    #[serde(default)]
+    replace_all: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -536,7 +552,7 @@ struct PromptDetail {
 
 // ─── MCP Server 实现 ─────────────────────────────────────────────
 
-/// MCP Server，挂载 27 个工具。`Clone` 因为 rmcp router 内部要 clone。
+/// MCP Server，挂载 28 个工具。`Clone` 因为 rmcp router 内部要 clone。
 fn open_connection(path: &Path, writable: bool) -> Result<Connection> {
     let mode = if writable {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -567,7 +583,7 @@ pub struct KbServer {
 
 #[tool_router]
 impl KbServer {
-    /// 构造（保留全部 27 工具）。`writable=false` 时所有写工具调用都会被 ensure_writable 拒掉。
+    /// 构造（保留全部 28 工具）。`writable=false` 时所有写工具调用都会被 ensure_writable 拒掉。
     pub fn new(db: KbDb, writable: bool) -> Self {
         Self::new_filtered(db, writable, None)
     }
@@ -614,7 +630,7 @@ impl KbServer {
     }
 
     /// 全量工具目录（name, description），不依赖 db、不受白名单影响。
-    /// 供主应用设置页展示「27 个工具」清单做勾选裁剪——必须拿全集，
+    /// 供主应用设置页展示「28 个工具」清单做勾选裁剪——必须拿全集，
     /// 不能用已被裁剪的 in-memory server 的 tools/list（那只剩保留项，无法再勾回）。
     pub fn all_tools_catalog() -> Vec<(String, String)> {
         Self::tool_router()
@@ -1414,6 +1430,58 @@ impl KbServer {
         ))]))
     }
 
+    // ─── ✏️ 写工具：patch_note ─────────────────────────────────
+    #[tool(description = "按片段局部修改文档：把 old_text 精确替换为 new_text。\
+                          修改长文档时优先用它，只提交变化的片段，不要用 update_note 整篇重写——\
+                          整篇正文过长时容易被模型输出上限截断。\
+                          old_text 必须与原文逐字一致；出现多次且未设置 replace_all=true 会报错。\
+                          会拒绝修改已删除/加密文档。仅 --writable 模式可用。")]
+    fn patch_note(
+        &self,
+        Parameters(args): Parameters<PatchNoteArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        self.ensure_writable()?;
+        let conn = self
+            .db
+            .conn
+            .lock()
+            .map_err(|e| McpError::internal_error(format!("db lock: {e}"), None))?;
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT content FROM notes WHERE id = ? AND is_deleted = 0 AND is_encrypted = 0",
+                params![args.id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| McpError::internal_error(format!("patch_note: {e}"), None))?;
+        let current = current.ok_or_else(|| {
+            McpError::invalid_params(
+                format!("文档 {} 不存在或是加密文档/已删除", args.id),
+                None,
+            )
+        })?;
+
+        let (updated, replacements) = apply_patch(
+            &current,
+            &args.old_text,
+            &args.new_text,
+            args.replace_all.unwrap_or(false),
+        )
+        .map_err(|msg| McpError::invalid_params(msg, None))?;
+        let affected = update_note(&conn, args.id, None, Some(&updated), None)
+            .map_err(|e| McpError::internal_error(format!("patch_note: {e}"), None))?;
+        if affected == 0 {
+            return Err(McpError::invalid_params(
+                format!("文档 {} 不存在或是加密文档/已删除", args.id),
+                None,
+            ));
+        }
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "{{\"id\":{},\"updated\":true,\"replacements\":{replacements}}}",
+            args.id
+        ))]))
+    }
+
     // ─── ✏️ 写工具：add_tag_to_note ─────────────────────────────
     #[tool(
         description = "给文档加标签（标签不存在自动创建）。仅 --writable 模式可用。\
@@ -1505,7 +1573,7 @@ impl ServerHandler for KbServer {
                  get_backlinks / list_daily_notes / list_tasks / list_subtasks / \
                  get_prompt / list_prompts / list_folders / list_notes_by_folder / \
                  list_templates / list_trash。\
-                 写工具：create_note / update_note / delete_note / move_notes_batch / \
+                 写工具：create_note / update_note / patch_note / delete_note / move_notes_batch / \
                  add_tag_to_note / remove_tag_from_note / create_task / update_task / \
                  create_folder / rename_folder / move_folder / reorder_folders / \
                  create_note_from_template / restore_note_from_trash（{}）。\
@@ -2145,6 +2213,43 @@ fn create_note(
 /// 更新文档。任意字段为 None 表示不变。
 /// 拒绝改加密文档 / 已删除文档（WHERE 条件自动过滤）。
 /// 返回受影响行数。
+/// 按片段精确替换正文，返回 (新内容, 实际替换处数)。
+///
+/// 校验规则：
+/// - `old_text` 不能为空（整篇清空请走 update_note）
+/// - 未找到 → 报错，提示 old_text 必须与原文逐字一致
+/// - 出现多次且未开 `replace_all` → 报错，避免误替换
+fn apply_patch(
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<(String, usize), String> {
+    if old_text.is_empty() {
+        return Err("old_text 不能为空；要整篇清空请用 update_note".to_string());
+    }
+    let occurrences = content.matches(old_text).count();
+    if occurrences == 0 {
+        return Err(
+            "未找到要替换的原文：old_text 必须与文档内容逐字一致（包括空格与换行）。\
+             建议先用 get_note 读取原文再复制片段。"
+                .to_string(),
+        );
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(format!(
+            "old_text 在文档中出现 {occurrences} 次，无法确定替换哪一处。\
+             请提供更长、唯一的上下文，或设置 replace_all=true 全部替换。"
+        ));
+    }
+    let updated = if replace_all {
+        content.replace(old_text, new_text)
+    } else {
+        content.replacen(old_text, new_text, 1)
+    };
+    Ok((updated, if replace_all { occurrences } else { 1 }))
+}
+
 fn update_note(
     conn: &Connection,
     id: i64,
@@ -2636,6 +2741,40 @@ mod tests {
         assert_eq!(c.id, 42);
         // 非法字符串应失败
         assert!(serde_json::from_str::<GetNoteArgs>(r#"{"id":"abc"}"#).is_err());
+    }
+
+    #[test]
+    fn patch_note_replaces_single_unique_fragment() {
+        let content = "# 标题\n\n旧段落内容。\n\n尾部。";
+        let (updated, n) = apply_patch(content, "旧段落内容。", "新段落内容。", false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(updated, "# 标题\n\n新段落内容。\n\n尾部。");
+    }
+
+    #[test]
+    fn patch_note_rejects_missing_or_ambiguous_text() {
+        let content = "A same B same C";
+        // 未命中
+        assert!(apply_patch(content, "不存在", "x", false).is_err());
+        // 多次命中且未允许全部替换
+        let err = apply_patch(content, "same", "x", false).unwrap_err();
+        assert!(err.contains("出现 2 次"), "{err}");
+        // 空 old_text
+        assert!(apply_patch(content, "", "x", false).is_err());
+    }
+
+    #[test]
+    fn patch_note_replace_all_counts_every_occurrence() {
+        let (updated, n) = apply_patch("a x a x a", "x", "y", true).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(updated, "a y a y a");
+    }
+
+    #[test]
+    fn patch_note_can_delete_fragment_with_empty_new_text() {
+        let (updated, n) = apply_patch("保留|删除|保留", "|删除|", "", false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(updated, "保留保留");
     }
 
     #[test]

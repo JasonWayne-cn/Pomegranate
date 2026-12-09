@@ -1,5 +1,9 @@
 pub mod ai;
+pub mod ai_approval;
+pub mod ai_compaction;
 pub mod ai_metrics;
+pub mod ai_spill;
+pub mod ai_tool_pipeline;
 pub mod app_lock;
 pub mod asr;
 pub mod asset_path;

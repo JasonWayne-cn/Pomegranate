@@ -1119,13 +1119,21 @@ export const aiChatApi = {
     maxRounds: number,
     toolTimeout: number,
     mcpEnabled: boolean,
+    approvalMode?: "ask" | "auto" | "never",
   ) =>
     invoke<void>("update_ai_conversation_agent_settings", {
       id,
       maxRounds,
       toolTimeout,
       mcpEnabled,
+      approvalMode,
     }),
+  /** 切换会话的计划模式 */
+  setPlanMode: (id: number, active: boolean) =>
+    invoke<void>("set_ai_conversation_plan_mode", { id, active }),
+  /** 应答一次写工具审批：allow_once / allow_session / reject */
+  respondApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject") =>
+    invoke<void>("respond_ai_approval", { approvalId, decision }),
   listMessages: (conversationId: number) =>
     invoke<AiMessage[]>("list_ai_messages", { conversationId }),
   /**

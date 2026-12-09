@@ -23,7 +23,7 @@ use crate::models::TaskQuery;
 use crate::services::{web_clip, web_search};
 use crate::state::AppState;
 use rmcp::model::CallToolRequestParams;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// 工具结果的**兜底**字符上限（模型窗口未知时用）。
 ///
@@ -80,6 +80,25 @@ pub fn tool_schemas() -> Vec<Value> {
                         "max_chars": { "type": "integer", "description": "本次最多返回字符数，默认 8000，最大 30000" }
                     },
                     "required": ["id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_notes",
+                "description": "按多个 ID 一次读取多篇文档（每篇默认只返回开头部分）。需要浏览多篇文档时优先用它，不要连续多次单独调用 get_note —— 可显著减少轮次消耗。被截断的文档可用 get_note 配合 next_offset 继续读全文。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ids": {
+                            "type": "array",
+                            "items": { "type": "integer" },
+                            "description": "文档 ID 列表，最多 10 个"
+                        },
+                        "max_chars": { "type": "integer", "description": "每篇最多返回字符数，默认 4000，最大 8000" }
+                    },
+                    "required": ["ids"]
                 }
             }
         }),
@@ -203,6 +222,65 @@ pub fn tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_spill",
+                "description": "读取之前因过长而被溢写到本地文件的工具结果。工具结果里出现 spill_id 且需要后续内容时使用；按 offset 分段读取。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "spill_id": { "type": "string", "description": "工具结果中给出的 spill_id" },
+                        "offset": { "type": "integer", "description": "起始字符偏移，默认 0" },
+                        "max_chars": { "type": "integer", "description": "本次最多读取字符数，默认 8000，最大 30000" }
+                    },
+                    "required": ["spill_id"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_plan",
+                "description": "更新本次任务的计划/待办清单。多步任务开始前先列出步骤；每完成一步就更新状态。状态只能是 pending / in_progress / done。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "content": { "type": "string", "description": "一步要做什么" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "done"],
+                                        "description": "该步骤状态"
+                                    }
+                                },
+                                "required": ["content", "status"]
+                            },
+                            "description": "完整的最新计划列表（覆盖旧计划）"
+                        }
+                    },
+                    "required": ["items"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "exit_plan_mode",
+                "description": "退出计划模式并开始执行。仅在计划模式开启时可用；调用前应已用 update_plan 列出完整计划。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": { "type": "string", "description": "给用户看的计划摘要（可选）" }
+                    }
+                }
+            }
+        }),
     ]
 }
 
@@ -211,6 +289,7 @@ pub fn known_skill_names() -> &'static [&'static str] {
     &[
         "search_notes",
         "get_note",
+        "get_notes",
         "list_tags",
         "find_related",
         "get_today_tasks",
@@ -218,6 +297,9 @@ pub fn known_skill_names() -> &'static [&'static str] {
         "query_dataset",
         "web_search",
         "web_fetch",
+        "read_spill",
+        "update_plan",
+        "exit_plan_mode",
     ]
 }
 
@@ -240,6 +322,7 @@ pub fn dispatch(
     let result = match name {
         "search_notes" => run_search_notes(db, args_json, scope_ids)?,
         "get_note" => run_get_note(db, args_json, scope_ids)?,
+        "get_notes" => run_get_notes(db, args_json, scope_ids)?,
         "list_tags" => run_list_tags(db)?,
         "find_related" => run_find_related(db, args_json, scope_ids)?,
         "get_today_tasks" => run_get_today_tasks(db)?,
@@ -482,7 +565,88 @@ pub async fn dispatch_with_mcp(
     args_json: &str,
     scope_ids: Option<&[i64]>,
     result_limit: usize,
+    conversation_id: i64,
 ) -> Result<String, AppError> {
+    // 溢写读取：不属于知识库工具，直接读会话私有 spill 文件
+    if name == "read_spill" {
+        let args: ReadSpillArgs = serde_json::from_str(args_json)
+            .map_err(|e| AppError::Custom(format!("read_spill 参数非法: {e}")))?;
+        let state = app
+            .try_state::<AppState>()
+            .ok_or_else(|| AppError::Custom("AppState 未就绪".into()))?;
+        return crate::services::ai_spill::read_spill(
+            &state.data_dir,
+            conversation_id,
+            &args.spill_id,
+            args.offset.unwrap_or(0),
+            args.max_chars.unwrap_or(8000),
+        )
+        .map(|s| truncate(&s, result_limit));
+    }
+
+    // 计划/待办：会话级状态，供计划模式与多步任务展示
+    if name == "update_plan" {
+        let args: UpdatePlanArgs = serde_json::from_str(args_json)
+            .map_err(|e| AppError::Custom(format!("update_plan 参数非法: {e}")))?;
+        let items: Vec<crate::models::AgentPlanItem> = args
+            .items
+            .into_iter()
+            .take(50)
+            .map(|mut item| {
+                if !matches!(item.status.as_str(), "pending" | "in_progress" | "done") {
+                    item.status = "pending".to_string();
+                }
+                item
+            })
+            .collect();
+        let json = serde_json::to_string(&items)?;
+        db.set_ai_conversation_plan(conversation_id, &json, None)?;
+        let _ = app.emit(
+            "ai:plan_updated",
+            serde_json::json!({
+                "conversationId": conversation_id,
+                "active": db.get_ai_conversation(conversation_id).map(|c| c.agent_plan_mode).unwrap_or(false),
+                "items": items,
+            }),
+        );
+        return Ok(format!(
+            "计划已更新，共 {} 步：\n{}",
+            items.len(),
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| format!("{}. [{}] {}", i + 1, it.status, it.content))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+
+    if name == "exit_plan_mode" {
+        let args: ExitPlanArgs = serde_json::from_str(args_json)
+            .map_err(|e| AppError::Custom(format!("exit_plan_mode 参数非法: {e}")))?;
+        let conv = db.get_ai_conversation(conversation_id)?;
+        if !conv.agent_plan_mode {
+            return Err(AppError::Custom(
+                "当前不在计划模式，无法退出。可直接继续回答或执行任务。".into(),
+            ));
+        }
+        db.set_ai_conversation_plan_mode(conversation_id, false)?;
+        let _ = app.emit(
+            "ai:plan_updated",
+            serde_json::json!({
+                "conversationId": conversation_id,
+                "active": false,
+                "items": conv.agent_plan,
+            }),
+        );
+        let summary = args.summary.unwrap_or_default();
+        return Ok(if summary.trim().is_empty() {
+            "已退出计划模式，可以开始执行计划。".to_string()
+        } else {
+            format!("已退出计划模式，开始执行。计划摘要：{}", summary.trim())
+        });
+    }
+
     // kb__ 前缀（内置 kb-core 工具）—— 写权限在 dispatch_kb_internal 里拦截；
     // 文件夹范围会话下，kb-core 返回的文档类结果在 dispatch_kb_internal 里按 scope 硬过滤
     if let Some(suffix) = name.strip_prefix(KB_TOOL_PREFIX) {
@@ -522,6 +686,26 @@ pub async fn dispatch_with_mcp(
 
     // 内置高层 skills（无前缀；网络工具已在上方异步分支处理）
     dispatch(db, name, args_json, scope_ids, result_limit)
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadSpillArgs {
+    spill_id: String,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    max_chars: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdatePlanArgs {
+    items: Vec<crate::models::AgentPlanItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExitPlanArgs {
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -936,6 +1120,75 @@ fn run_get_note(
     .unwrap_or_else(|_| "{}".to_string()))
 }
 
+#[derive(Debug, Deserialize)]
+struct GetNotesArgs {
+    ids: Vec<i64>,
+    #[serde(default)]
+    max_chars: usize,
+}
+
+/// 批量读取多篇文档：一次调用替代多次 `get_note`，显著减少工具轮次。
+///
+/// 每篇只返回开头 `max_chars` 字（默认 4000，上限 8000），被截断的给出
+/// `next_offset`，模型可再用 `get_note` 深入阅读。单篇失败不影响其他篇。
+fn run_get_notes(
+    db: &Database,
+    args: &str,
+    scope_ids: Option<&[i64]>,
+) -> Result<String, AppError> {
+    let a: GetNotesArgs = serde_json::from_str(args)
+        .map_err(|e| AppError::Custom(format!("get_notes 参数非法: {}", e)))?;
+    if a.ids.is_empty() {
+        return Err(AppError::Custom("get_notes 的 ids 不能为空".into()));
+    }
+    let max_chars = if a.max_chars == 0 {
+        4000
+    } else {
+        a.max_chars.clamp(500, 8000)
+    };
+
+    let mut notes_out: Vec<Value> = Vec::new();
+    for id in a.ids.iter().take(10) {
+        match db.get_note(*id) {
+            Ok(Some(note)) => {
+                // 文件夹范围会话：范围外文档直接拒绝，单篇报错不拖垮整批
+                if let Some(scope) = scope_ids {
+                    let in_scope = note.folder_id.is_some_and(|f| scope.contains(&f));
+                    if !in_scope {
+                        notes_out.push(json!({
+                            "id": id,
+                            "error": "不在当前对话限定的文件夹范围内，无法读取",
+                        }));
+                        continue;
+                    }
+                }
+                let total_chars = note.content.chars().count();
+                let content: String = note.content.chars().take(max_chars).collect();
+                let truncated = total_chars > max_chars;
+                notes_out.push(json!({
+                    "id": note.id,
+                    "title": note.title,
+                    "content": content,
+                    "truncated": truncated,
+                    "total_chars": total_chars,
+                    "next_offset": if truncated { Some(max_chars) } else { None::<usize> },
+                    "folder_id": note.folder_id,
+                }));
+            }
+            Ok(None) => notes_out.push(json!({
+                "id": id,
+                "error": "文档不存在",
+            })),
+            Err(e) => notes_out.push(json!({
+                "id": id,
+                "error": format!("读取失败: {}", e),
+            })),
+        }
+    }
+
+    Ok(serde_json::to_string(&json!({ "notes": notes_out })).unwrap_or_else(|_| "{}".to_string()))
+}
+
 /// 目录卡：告诉模型"有哪些表、每张表有哪些列"。
 ///
 /// **只给卡片不给行**。一张几千行的表整个塞进上下文既撑爆窗口，
@@ -1166,6 +1419,49 @@ mod tests {
             .to_string();
         assert!(err.contains("不是合法 JSON"), "{err}");
         assert!(parse_tool_args("[1,2]").is_err());
+    }
+
+    #[test]
+    fn get_notes_batches_and_truncates() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb_skills_get_notes_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::init(dir.join("t.db").to_str().unwrap()).unwrap();
+        let short = db
+            .create_note(&crate::models::NoteInput {
+                title: "短文".into(),
+                content: "hello".into(),
+                folder_id: None,
+            })
+            .unwrap();
+        let long = db
+            .create_note(&crate::models::NoteInput {
+                title: "长文".into(),
+                content: "x".repeat(1200),
+                folder_id: None,
+            })
+            .unwrap();
+
+        let args = format!(r#"{{"ids":[{},{}],"max_chars":500}}"#, short.id, long.id);
+        let out = run_get_notes(&db, &args, None).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let notes = v["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0]["truncated"], false);
+        assert_eq!(notes[1]["truncated"], true);
+        assert_eq!(notes[1]["next_offset"], 500);
+        assert_eq!(
+            notes[1]["content"].as_str().unwrap().chars().count(),
+            500
+        );
+
+        // 缺失 id 只影响单篇，不拖垮整批
+        let out = run_get_notes(&db, r#"{"ids":[999999]}"#, None).unwrap();
+        assert!(out.contains("文档不存在"), "{out}");
+        // 空 ids 属于参数错误
+        assert!(run_get_notes(&db, r#"{"ids":[]}"#, None).is_err());
     }
 
     #[cfg(desktop)]

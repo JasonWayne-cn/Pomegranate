@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 99;
+pub const SCHEMA_VERSION: i32 = 100;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -136,6 +136,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             96 => migrate_v96_to_v97(conn)?,
             97 => migrate_v97_to_v98(conn)?,
             98 => migrate_v98_to_v99(conn)?,
+            99 => migrate_v99_to_v100(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -2916,7 +2917,7 @@ fn migrate_v79_to_v80(conn: &Connection) -> Result<(), AppError> {
 
     conn.execute_batch(
         "
-        ALTER TABLE ai_conversations ADD COLUMN agent_max_rounds INTEGER NOT NULL DEFAULT 10;
+        ALTER TABLE ai_conversations ADD COLUMN agent_max_rounds INTEGER NOT NULL DEFAULT 20;
         ALTER TABLE ai_conversations ADD COLUMN agent_tool_timeout INTEGER NOT NULL DEFAULT 30;
         ALTER TABLE ai_conversations ADD COLUMN agent_mcp_enabled INTEGER NOT NULL DEFAULT 1;
         ",
@@ -3639,6 +3640,47 @@ fn migrate_v98_to_v99(conn: &Connection) -> Result<(), AppError> {
     )?;
 
     set_version(conn, 99)?;
+    Ok(())
+}
+
+/// v99 -> v100：Harness 借鉴——逐次写审批、审计、计划模式。
+///
+/// - `agent_approval_mode`：ask / auto / never，控制写工具是否逐次征求用户同意
+/// - `agent_plan_mode` + `agent_plan_json`：会话级计划模式与待办清单
+/// - `ai_approval_audit`：每次写工具审批的决策留痕（ask/auto/never 均记录）
+fn migrate_v99_to_v100(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v99 -> v100 (AI 写审批 / 审计 / 计划模式)");
+
+    let cols = list_columns(conn, "ai_conversations")?;
+    if !cols.iter().any(|c| c == "agent_approval_mode") {
+        conn.execute_batch(
+            "ALTER TABLE ai_conversations ADD COLUMN agent_approval_mode TEXT NOT NULL DEFAULT 'ask';",
+        )?;
+    }
+    if !cols.iter().any(|c| c == "agent_plan_mode") {
+        conn.execute_batch(
+            "ALTER TABLE ai_conversations ADD COLUMN agent_plan_mode INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !cols.iter().any(|c| c == "agent_plan_json") {
+        conn.execute_batch("ALTER TABLE ai_conversations ADD COLUMN agent_plan_json TEXT;")?;
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_approval_audit (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            tool_call_id    TEXT NOT NULL,
+            tool_name       TEXT NOT NULL,
+            args_json       TEXT NOT NULL DEFAULT '',
+            decision        TEXT NOT NULL,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_approval_conv
+            ON ai_approval_audit(conversation_id, created_at DESC);",
+    )?;
+
+    set_version(conn, 100)?;
     Ok(())
 }
 

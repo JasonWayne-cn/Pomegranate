@@ -38,6 +38,8 @@ interface Props {
   collapseSignal: number;
   onStop?: () => void;
   onRegenerate?: () => void;
+  /** 工具轮次用尽后，从中断处继续同一任务 */
+  onContinue?: () => void;
   onContextMenu?: (e: React.MouseEvent, m: AiMessage) => void;
   contextActive?: boolean;
 }
@@ -60,6 +62,7 @@ export function TurnCard({
   collapseSignal,
   onStop,
   onRegenerate,
+  onContinue,
   onContextMenu,
   contextActive,
 }: Props) {
@@ -155,6 +158,8 @@ export function TurnCard({
         view={view}
         canRetry={isLast && !busy && !!onRegenerate}
         onRetry={onRegenerate}
+        canContinue={isLast && !busy && !!onContinue}
+        onContinue={onContinue}
         onOpenModelSettings={() => navigate("/ai?config=models")}
       />
 
@@ -214,6 +219,7 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
   done: "已完成",
   stopped: "已停止",
   error: "失败",
+  max_rounds: "已达轮次上限",
 };
 
 function CardHeader({ view, toolCount, onStop }: { view: TurnView; toolCount: number; onStop?: () => void }) {
@@ -234,6 +240,7 @@ function CardHeader({ view, toolCount, onStop }: { view: TurnView; toolCount: nu
     done: token.colorSuccess,
     stopped: token.colorTextSecondary,
     error: token.colorError,
+    max_rounds: token.colorWarning,
   };
   const doneCalls = view.rounds.flatMap((r) => r.calls).filter((c) => c.status !== "running").length;
   const label =
@@ -286,11 +293,15 @@ function OutcomeNotice({
   view,
   canRetry,
   onRetry,
+  canContinue,
+  onContinue,
   onOpenModelSettings,
 }: {
   view: TurnView;
   canRetry: boolean;
   onRetry?: () => void;
+  canContinue: boolean;
+  onContinue?: () => void;
   onOpenModelSettings: () => void;
 }) {
   const { token } = antdTheme.useToken();
@@ -334,6 +345,29 @@ function OutcomeNotice({
         {canRetry && (
           <Button size="small" type="link" className="!px-0" onClick={onRetry}>
             重新生成
+          </Button>
+        )}
+      </div>
+    );
+  }
+  if (view.status === "max_rounds") {
+    return (
+      <div
+        className="mx-4 mb-3 px-3 py-2 rounded text-xs flex items-center gap-2 flex-wrap"
+        style={{
+          background: token.colorWarningBg,
+          border: `1px solid ${token.colorWarningBorder}`,
+          color: token.colorWarningText,
+        }}
+      >
+        <AlertTriangle size={12} className="shrink-0" />
+        <span>
+          已达到工具轮次上限（{view.rounds.length} 轮），任务可能尚未完成。
+        </span>
+        <span className="flex-1" />
+        {canContinue && onContinue && (
+          <Button size="small" type="primary" onClick={onContinue}>
+            继续执行
           </Button>
         )}
       </div>
