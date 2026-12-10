@@ -1623,6 +1623,7 @@ mod tests {
             sort_order: 0,
             color: None,
             tombstone: false,
+            is_encrypted: false,
         };
         super::super::folder_sync::apply_pulled_folders(&db, &[f], &mut result);
         assert!(result.errors.is_empty(), "{:?}", result.errors);

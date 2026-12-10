@@ -31,6 +31,7 @@ pub fn folder_content_hash(f: &FolderManifestEntry) -> String {
         &f.sort_order.to_string(),
         f.color.as_deref().unwrap_or(""),
         if f.tombstone { "1" } else { "0" },
+        if f.is_encrypted { "1" } else { "0" },
     ] {
         h.update(part.as_bytes());
         h.update(b"\n");
@@ -56,6 +57,7 @@ pub fn build_folder_entries(db: &Database) -> Result<Vec<FolderManifestEntry>, A
             sort_order: 0,
             color: None,
             tombstone: true,
+            is_encrypted: false,
         });
     }
     for f in &mut out {
@@ -313,6 +315,7 @@ mod tests {
             sort_order: 0,
             color: None,
             tombstone: false,
+            is_encrypted: false,
         };
         f.content_hash = folder_content_hash(&f);
         f

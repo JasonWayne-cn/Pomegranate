@@ -72,6 +72,47 @@ impl NoteService {
         Ok(note)
     }
 
+    /// 传入的正文是否只是加密占位符（各版本 / 同步写入的占位都以「🔒 已加密」开头）
+    pub fn is_encrypted_placeholder(content: &str) -> bool {
+        content.trim_start().starts_with("🔒 已加密")
+    }
+
+    /// 保存文档（编辑器等 IPC 入口走这里）：加密文档自动重新加密，普通文档同 [`Self::update`]。
+    ///
+    /// 加密文档三种情况：
+    /// - 传来的正文是占位符（只改了标题 / 文件夹，或者没解锁的入口原样传回）→ 只更新标题，密文不动
+    /// - 保险库已解锁 → 把新正文加密写进 blob，content 继续是占位符
+    /// - 保险库锁着 → 拒绝保存，绝不把明文写进 content
+    pub fn update_with_vault(
+        db: &Database,
+        vault: &std::sync::RwLock<crate::services::vault::VaultState>,
+        id: i64,
+        input: &NoteInput,
+    ) -> Result<Note, AppError> {
+        let encrypted = db.get_note_is_encrypted(id)?;
+        if !encrypted {
+            return Self::update(db, id, input);
+        }
+        if input.title.trim().is_empty() {
+            return Err(AppError::InvalidInput("文档标题不能为空".into()));
+        }
+        if Self::is_encrypted_placeholder(&input.content) {
+            let note = db.update_encrypted_note(id, &input.title, input.folder_id, None)?;
+            crate::services::index_queue::enqueue_note(id);
+            return Ok(note);
+        }
+        let blob = crate::services::vault::VaultService::encrypt_plaintext(
+            vault,
+            input.content.as_bytes(),
+        )
+        .map_err(|_| {
+            AppError::Custom("保险库已锁定，请先解锁再保存这篇加密文档".to_string())
+        })?;
+        let note = db.update_encrypted_note(id, &input.title, input.folder_id, Some(&blob))?;
+        crate::services::index_queue::enqueue_note(id);
+        Ok(note)
+    }
+
     /// 批量移动文档到指定文件夹；返回实际移动的条数
     ///
     /// - `folder_id = None` → 移到根目录

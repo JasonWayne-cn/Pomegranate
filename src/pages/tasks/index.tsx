@@ -58,6 +58,7 @@ import { QuadrantView } from "@/components/tasks/QuadrantView";
 import { CalendarView } from "@/components/tasks/CalendarView";
 import { GanttView } from "@/components/tasks/GanttView";
 import { ProjectManageModal } from "@/components/tasks/ProjectManageModal";
+import { PinToDesktopButton } from "@/components/tasks/PinToDesktopButton";
 
 const { Text, Paragraph } = Typography;
 
@@ -555,6 +556,13 @@ function DesktopTasksPage() {
                 value: `plugin:${pv.pluginId}:${pv.id}`,
               })),
             ]}
+          />
+          <PinToDesktopButton
+            currentCategory={
+              categoryParam && categoryParam !== "none"
+                ? (categoryMap.get(Number(categoryParam)) ?? null)
+                : null
+            }
           />
           <Button
             size="small"

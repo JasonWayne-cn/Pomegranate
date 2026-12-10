@@ -384,6 +384,10 @@ pub struct Folder {
     /// 非空表示这是外部目录挂载镜像文件夹（前端用不同的同步文件夹图标）
     #[serde(default)]
     pub mount_id: Option<i64>,
+    /// 加密文件夹：里面（含子文件夹）的文档一律加密。
+    /// 只看自身标记，祖先是否加密由前端顺着树算。
+    #[serde(default)]
+    pub is_encrypted: bool,
 }
 
 // ─── 标签 ─────────────────────────────────────
@@ -1915,6 +1919,9 @@ pub struct FolderManifestEntry {
     pub color: Option<String>,
     #[serde(default)]
     pub tombstone: bool,
+    /// 加密文件夹标记。false 不写进 manifest：老版本条目与哈希保持不变，升级后不会全量重推
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_encrypted: bool,
 }
 
 /// 闪卡复习记录只同步最近这么多天（防止 manifest 无限膨胀）

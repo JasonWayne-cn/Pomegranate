@@ -24,7 +24,7 @@ impl Database {
         let conn = self.conn_lock()?;
         let mut stmt = conn.prepare(
             "SELECT f.stable_uuid, COALESCE(f.updated_at, f.created_at), f.name, p.stable_uuid,
-                    f.sort_order, f.color
+                    f.sort_order, f.color, f.is_encrypted
              FROM folders f
              LEFT JOIN folders p ON p.id = f.parent_id AND p.mount_id IS NULL
              WHERE f.stable_uuid IS NOT NULL AND f.mount_id IS NULL",
@@ -40,6 +40,7 @@ impl Database {
                     sort_order: r.get(4)?,
                     color: r.get(5)?,
                     tombstone: false,
+                    is_encrypted: r.get::<_, i32>(6)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -164,22 +165,31 @@ impl Database {
                 };
                 tx.execute(
                     "UPDATE folders SET name = ?1, parent_id = ?2, sort_order = ?3, color = ?4,
-                        updated_at = ?5
-                     WHERE id = ?6",
-                    params![e.name, parent_id, e.sort_order, e.color, e.updated_at, id],
+                        is_encrypted = ?5, updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        e.name,
+                        parent_id,
+                        e.sort_order,
+                        e.color,
+                        e.is_encrypted as i32,
+                        e.updated_at,
+                        id
+                    ],
                 )?;
                 id
             }
             None => {
                 tx.execute(
-                    "INSERT INTO folders (stable_uuid, name, parent_id, sort_order, color, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO folders (stable_uuid, name, parent_id, sort_order, color, is_encrypted, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         e.stable_id,
                         e.name,
                         parent_id,
                         e.sort_order,
                         e.color,
+                        e.is_encrypted as i32,
                         e.updated_at
                     ],
                 )?;

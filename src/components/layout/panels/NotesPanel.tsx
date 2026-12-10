@@ -36,7 +36,11 @@ import {
   PinOff,
   Inbox,
   Sparkles,
+  Lock,
+  Unlock,
 } from "lucide-react";
+import { useFolderEncrypt } from "@/components/vault/useFolderEncrypt";
+import { isFolderEncrypted } from "@/components/vault/useVaultGate";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderFilled } from "@ant-design/icons";
 import type { DataNode } from "antd/es/tree";
@@ -245,6 +249,18 @@ function folderTooltip(f: Folder): string {
   return `文档 ${f.note_count}，Office ${f.office_count ?? 0}，PDF ${f.pdf_count ?? 0}`;
 }
 
+/** 在文件夹树中按 id 查找节点（右键菜单判断加密标记用） */
+function findFolderNode(folders: Folder[], id: number): Folder | null {
+  for (const f of folders) {
+    if (f.id === id) return f;
+    if (f.children.length) {
+      const found = findFolderNode(f.children, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 /** 在文件夹树中按 id 查找名称 */
 function findFolderName(folders: Folder[], id: number): string | null {
   for (const f of folders) {
@@ -324,6 +340,7 @@ export function NotesPanel() {
     new URLSearchParams(location.search).get("folder") === "uncategorized";
   const foldersRefreshTick = useAppStore((s) => s.foldersRefreshTick);
   const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
+  const folderEnc = useFolderEncrypt();
   // 订阅 tabs：编辑器 handleTitleChange 实时调 updateTabTitle，这里把 tab.title
   // 当作 ephemeral overlay 覆盖渲染——用户在编辑器输入标题立刻能看到侧边栏跟随，
   // 不必等保存。tab 关闭后 overlay 自然消失，回退到 DB 标题。
@@ -1424,6 +1441,26 @@ export function NotesPanel() {
         },
       },
       { type: "divider" },
+      // 加密文件夹：里面（含子文件夹）的文档全部加密，新建 / 移入的自动加密
+      (() => {
+        const node = findFolderNode(folders, folderId);
+        const inherited =
+          !node?.is_encrypted && isFolderEncrypted(folders, node?.parent_id);
+        return {
+          key: "encrypt-folder",
+          icon: node?.is_encrypted ? <Unlock size={14} /> : <Lock size={14} />,
+          label: node?.is_encrypted
+            ? "取消文件夹加密…"
+            : inherited
+              ? "加密文件夹（上级已加密）"
+              : "加密文件夹…",
+          onClick: () => {
+            close();
+            if (node) void folderEnc.toggle(node, inherited);
+          },
+        };
+      })(),
+      { type: "divider" },
       {
         key: "rename",
         icon: <Edit3 size={14} />,
@@ -1927,6 +1964,13 @@ export function NotesPanel() {
           <FolderFilled style={{ flexShrink: 0, color: token.colorPrimary }} />
         )}
         <span className="truncate">{display}</span>
+        {folder?.is_encrypted && (
+          <Lock
+            size={12}
+            style={{ flexShrink: 0, color: token.colorWarning }}
+            aria-label="已加密文件夹"
+          />
+        )}
         {folder && showFolderNoteCount && folder.note_count > 0 && (
           <span
             style={{
@@ -2293,6 +2337,9 @@ export function NotesPanel() {
           onClose={() => setContextMenu(null)}
         />
       )}
+
+      {/* 文件夹加密时先确保保险库解锁 */}
+      {folderEnc.modal}
 
       {/* 扫描文件夹 → 预览 → 导入 */}
       {importPreview && (

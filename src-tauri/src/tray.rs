@@ -1,3 +1,6 @@
+use std::sync::{Arc, Mutex};
+
+use serde::Deserialize;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -6,6 +9,96 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 
 use crate::services::sync_scheduler;
+use crate::services::updater_download::{self, Phase};
+
+/// 托盘「更新状态」项的 id；平时不在菜单里，有更新时插到「检查更新…」上方
+const UPDATE_ITEM_ID: &str = "update-status";
+const CHECK_UPDATE_ID: &str = "check-update";
+
+/// `updater://state` 载荷里托盘用得到的几个字段
+#[derive(Deserialize)]
+struct UpdaterBrief {
+    phase: String,
+    version: Option<String>,
+    downloaded: u64,
+    total: u64,
+}
+
+/// 托盘「更新状态」项的文字和能否点击；`None` = 没有更新，这一项不出现。
+fn update_tray_label(
+    phase: &str,
+    version: Option<&str>,
+    downloaded: u64,
+    total: u64,
+) -> Option<(String, bool)> {
+    let percent = if total > 0 {
+        format!(" {}%", (downloaded.min(total) * 100 / total))
+    } else {
+        String::new()
+    };
+    match phase {
+        "downloading" => Some((format!("正在下载更新{percent}"), false)),
+        "verifying" => Some(("正在校验更新包…".into(), false)),
+        "paused" => Some((format!("更新下载已暂停{percent}，继续…"), true)),
+        "ready" => Some((
+            format!("重启更新到 {}", version.unwrap_or("新版本")),
+            true,
+        )),
+        "error" => Some(("更新下载失败，查看…".into(), true)),
+        _ => None,
+    }
+}
+
+/// 让托盘「更新状态」项跟着 Rust 侧的更新状态走：只在文字 / 可点状态真的变了时才动菜单。
+fn sync_update_item(
+    app: &tauri::AppHandle,
+    menu: Menu<tauri::Wry>,
+    item: MenuItem<tauri::Wry>,
+) {
+    let shown: Arc<Mutex<Option<(String, bool)>>> = Arc::new(Mutex::new(None));
+    let handle = app.clone();
+    app.listen(updater_download::STATE_EVENT, move |event| {
+        let Ok(brief) = serde_json::from_str::<UpdaterBrief>(event.payload()) else {
+            return;
+        };
+        let next = update_tray_label(
+            &brief.phase,
+            brief.version.as_deref(),
+            brief.downloaded,
+            brief.total,
+        );
+        {
+            let mut guard = shown.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == next {
+                return;
+            }
+            *guard = next.clone();
+        }
+        let (menu, item) = (menu.clone(), item.clone());
+        // macOS：托盘菜单的写操作必须在主线程
+        let _ = handle.run_on_main_thread(move || {
+            let in_menu = menu.get(UPDATE_ITEM_ID).is_some();
+            match next {
+                Some((text, enabled)) => {
+                    let _ = item.set_text(text);
+                    let _ = item.set_enabled(enabled);
+                    if !in_menu {
+                        let items = menu.items().unwrap_or_default();
+                        let pos = items
+                            .iter()
+                            .position(|i| i.id() == CHECK_UPDATE_ID)
+                            .unwrap_or(items.len());
+                        let _ = menu.insert(&item, pos);
+                    }
+                }
+                None if in_menu => {
+                    let _ = menu.remove(&item);
+                }
+                None => {}
+            }
+        });
+    });
+}
 
 /// 初始化系统托盘
 /// `instance_id`: None = 默认实例；Some(N) = 第 N 个多开实例（在 tooltip 标识）
@@ -15,6 +108,21 @@ pub fn setup_tray(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 快捷操作
     let new_note = MenuItem::with_id(app, "new-note", "新建文档", true, Some("Ctrl+N"))?;
+    let quick_add = MenuItem::with_id(
+        app,
+        "quick-add",
+        "快速记一笔",
+        true,
+        Some("Ctrl+Alt+Space"),
+    )?;
+    // 待办桌面便签：有便签显示着就全部收起，否则全部打开（一张都没有时新建「今天」）
+    let task_widgets = MenuItem::with_id(
+        app,
+        "task-widgets",
+        "显示 / 收起桌面便签",
+        true,
+        None::<&str>,
+    )?;
     let open_daily = MenuItem::with_id(app, "open-daily", "打开当天日记", true, None::<&str>)?;
     let open_search = MenuItem::with_id(app, "open-search", "全局搜索", true, Some("Ctrl+K"))?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -37,17 +145,24 @@ pub fn setup_tray(
         autostart_enabled,
         None::<&str>,
     )?;
-    let check_update = MenuItem::with_id(app, "check-update", "检查更新…", true, None::<&str>)?;
+    let check_update = MenuItem::with_id(app, CHECK_UPDATE_ID, "检查更新…", true, None::<&str>)?;
+    // 更新状态项：先建好不放进菜单，由 sync_update_item 按更新状态插入 / 移除
+    let update_item = MenuItem::with_id(app, UPDATE_ITEM_ID, "", false, None::<&str>)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
 
     // 窗口 & 退出
     let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    // 逃生门：不经前端的强制退出。WebView 白屏 / 渲染进程崩掉后，
+    // 其余退出路径都要等前端 React 走完流程，只有这一项还能用。
+    let force_quit = MenuItem::with_id(app, "force-quit", "强制退出（不保存）", true, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
         &[
             &new_note,
+            &quick_add,
+            &task_widgets,
             &open_daily,
             &open_search,
             &sep1,
@@ -59,8 +174,11 @@ pub fn setup_tray(
             &sep3,
             &show,
             &quit,
+            &force_quit,
         ],
     )?;
+
+    sync_update_item(app.handle(), menu.clone(), update_item);
 
     // clone 给事件闭包使用（内部是 Arc，开销极小）
     let always_on_top_ref = always_on_top.clone();
@@ -99,6 +217,18 @@ pub fn setup_tray(
             "new-note" => {
                 bring_main_to_front(app);
                 let _ = app.emit("tray:new-note", ());
+            }
+            "quick-add" => {
+                // 悬浮窗独立唤起，不抢主窗口焦点（应用在后台也能弹）
+                if let Err(e) = crate::services::popout_window::open_quick_add(app) {
+                    log::warn!("[tray] 打开快速记一笔窗口失败: {}", e);
+                }
+            }
+            "task-widgets" => {
+                let data_dir = app.state::<crate::state::AppState>().data_dir.clone();
+                if let Err(e) = crate::services::task_widget::toggle_all(app, &data_dir) {
+                    log::warn!("[tray] 切换桌面便签失败: {}", e);
+                }
             }
             "open-daily" => {
                 bring_main_to_front(app);
@@ -142,9 +272,20 @@ pub fn setup_tray(
                     let _ = autostart_ref.set_checked(!checked);
                 }
             }
-            "check-update" => {
+            CHECK_UPDATE_ID => {
                 bring_main_to_front(app);
                 let _ = app.emit("tray:check-update", ());
+            }
+            UPDATE_ITEM_ID => {
+                bring_main_to_front(app);
+                // 已就绪直接装：交给前端走「先刷设置到磁盘 → 安装 → 重启」；
+                // 其它状态（暂停 / 失败）打开更新弹窗
+                let event = if updater_download::snapshot(app).phase == Phase::Ready {
+                    "tray:install-update"
+                } else {
+                    "tray:open-update"
+                };
+                let _ = app.emit(event, ());
             }
             "show" => {
                 bring_main_to_front(app);
@@ -154,6 +295,11 @@ pub fn setup_tray(
                 // 前端确认后通过 tauri-plugin-process 的 exit() 真正退出
                 bring_main_to_front(app);
                 let _ = app.emit("tray:request-exit", ());
+            }
+            "force-quit" => {
+                // 不 emit、不等前端、不做任何 IPC —— WebView 已经死了才会用到这一项。
+                log::warn!("[tray] 用户选择强制退出（跳过草稿检查与退出同步）");
+                app.exit(0);
             }
             _ => {}
         })

@@ -1,4 +1,6 @@
 mod commands;
+#[cfg(desktop)]
+mod crash_handler;
 mod crypto;
 mod database;
 mod error;
@@ -459,6 +461,11 @@ fn run_data_dir_migration_with_splash(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 进程最早期安装 panic hook：无控制台的 release 构建也必须能留下崩溃日志 + 原生提示，
+    // 否则任何 panic 都表现为"窗口闪一下消失"，线上完全无法定位。
+    #[cfg(desktop)]
+    crash_handler::install(early_app_data_dir().join("crash"));
+
     // 桌面端早期路径：多开实例锁 + .md 投递（移动端无此概念，整段跳过）
     #[cfg(desktop)]
     let lock_prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
@@ -540,7 +547,7 @@ pub fn run() {
         // 显示器组合分别记；旧插件的 `.window-state.json` 只在新记录为空时读一次打底。
     }
 
-    builder
+    let result = builder
         // ─── 应用初始化 ─────────────────────────────
         .setup(move |app| {
             // ⚠️ 第一步：立即显示主窗口，不依赖任何后续初始化成败。
@@ -818,6 +825,27 @@ pub fn run() {
             // 外部目录挂载：给已存在的挂载点补放 asset 协议范围
             #[cfg(desktop)]
             commands::mount::allow_mount_asset_scopes(app.handle());
+
+            // Windows：无边框窗口按 Alt 会触发系统菜单模态循环（白屏卡死），
+            // 给主窗口挂消息过滤器吞掉 SC_KEYMENU。详见 services::win_msg_guard。
+            #[cfg(all(desktop, windows))]
+            if let Some(window) = app.get_webview_window("main") {
+                services::win_msg_guard::install(&window);
+            }
+
+            // 恢复上次贴在桌面的待办便签（不抢焦点）。
+            // 开了「应用启动锁」就不自动恢复：便签不走锁屏门禁，启动即恢复等于没解锁就把待办
+            // 摆在桌面上。这种情况用户进应用后从托盘 / 待办页手动打开。
+            #[cfg(desktop)]
+            {
+                let state = app.state::<AppState>();
+                let locked = services::app_lock::is_set(&state.db).unwrap_or(true);
+                if locked {
+                    log::info!("[task-widget] 已开启应用启动锁，跳过自动恢复桌面便签");
+                } else {
+                    services::task_widget::open_all(app.handle(), &state.data_dir, false);
+                }
+            }
 
             // 窗口标题区分实例（DEV/PROD × 默认/实例N 四态）
             // 仅桌面端：移动端无窗口标题概念（标题栏由系统/状态栏管理）
@@ -1374,6 +1402,8 @@ pub fn run() {
             commands::vault::encrypt_note,
             commands::vault::decrypt_note,
             commands::vault::disable_note_encrypt,
+            commands::vault::encrypt_folder,
+            commands::vault::decrypt_folder,
             // T-013 自定义数据目录
             commands::data_dir::get_data_dir_info,
             commands::data_dir::inspect_data_dir,
@@ -1661,6 +1691,23 @@ pub fn run() {
             commands::tasks::snooze_task_reminder,
             commands::tasks::complete_task_occurrence,
             commands::tasks::search_tasks,
+            // 待办桌面便签（仅桌面端）
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_list,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_get,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_create,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_update,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_save_bounds,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_close,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_toggle_all,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_open_main,
             // 全局快捷键（仅桌面端；移动端无此概念）
             #[cfg(desktop)]
             commands::shortcut::list_shortcut_bindings,
@@ -1835,8 +1882,18 @@ pub fn run() {
                 let _ = window.emit("app:close-requested", ());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+
+    if let Err(e) = result {
+        #[cfg(desktop)]
+        crash_handler::report_fatal(
+            early_app_data_dir().join("crash"),
+            &format!("应用启动 / 运行失败: {e}"),
+        );
+        #[cfg(not(desktop))]
+        eprintln!("应用启动 / 运行失败: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// dev 模式首次启动时，把旧的无前缀数据自动迁移到 dev- 前缀

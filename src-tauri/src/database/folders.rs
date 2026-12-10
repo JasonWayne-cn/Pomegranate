@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 
 use crate::error::AppError;
 use crate::models::Folder;
@@ -62,6 +62,7 @@ struct FolderRow {
     office_count: usize,
     pdf_count: usize,
     mount_id: Option<i64>,
+    is_encrypted: bool,
 }
 
 impl Database {
@@ -91,7 +92,115 @@ impl Database {
             office_count: 0,
             pdf_count: 0,
             mount_id: None,
+            is_encrypted: false,
         })
+    }
+
+    /// 设置 / 取消文件夹加密标记（只改标记，批量加解密由 Service 层负责）。
+    pub fn set_folder_encrypted(&self, id: i64, encrypted: bool) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE folders
+             SET is_encrypted = ?1, updated_at = datetime('now', 'localtime')
+             WHERE id = ?2",
+            params![encrypted as i32, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("文件夹 {} 不存在", id)));
+        }
+        Ok(())
+    }
+
+    /// 文件夹子树（含自身）里未回收的文档 id。`encrypted` 按加密状态筛；
+    /// 白板等非文本文档不在内（白板 content 是画布 JSON，加密后编辑器读不了）。
+    pub fn list_folder_subtree_note_ids(
+        &self,
+        folder_id: i64,
+        encrypted: bool,
+    ) -> Result<Vec<i64>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let folder_ids = bfs_descendant_ids(&conn, folder_id)?;
+        if folder_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (1..=folder_ids.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id FROM notes
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_encrypted = {}
+               AND COALESCE(note_type, 'markdown') NOT IN ('whiteboard')",
+            placeholders,
+            encrypted as i32
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let ids = stmt
+            .query_map(params_from_iter(folder_ids.iter()), |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// 这个文件夹或它的任一祖先是否标了加密（加密文件夹的子文件夹也算加密区）。
+    pub fn is_folder_in_encrypted_tree(&self, folder_id: i64) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut cur = Some(folder_id);
+        let mut guard = 0;
+        while let Some(id) = cur {
+            let row: Option<(i32, Option<i64>)> = conn
+                .query_row(
+                    "SELECT is_encrypted, parent_id FROM folders WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            match row {
+                Some((enc, parent)) => {
+                    if enc != 0 {
+                        return Ok(true);
+                    }
+                    cur = parent;
+                }
+                None => return Ok(false),
+            }
+            guard += 1;
+            if guard > 256 {
+                break; // 防脏数据成环
+            }
+        }
+        Ok(false)
+    }
+
+    /// 所有加密文件夹子树里还是明文的文档（保险库锁着时新建 / 同步来的 / MCP 写入的），
+    /// 解锁后补加密用。
+    pub fn list_plain_notes_in_encrypted_folders(&self) -> Result<Vec<i64>, AppError> {
+        let roots: Vec<i64> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            let mut stmt = conn.prepare("SELECT id FROM folders WHERE is_encrypted = 1")?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::new();
+        for root in roots {
+            for id in self.list_folder_subtree_note_ids(root, false)? {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// 按 (parent_id, name) 查找文件夹：用于导入时同名合并/复用，避免重复创建。
@@ -158,9 +267,22 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         if folder_mount_id(&conn, id)?.is_some() {
-            return Err(AppError::InvalidInput(
-                "外部目录的镜像文件夹不能直接删除，请在「外部目录」页移除挂载".into(),
-            ));
+            // 挂载点自身已被删除时可能留下孤儿镜像文件夹，这种行允许直接删掉；
+            // 挂载点仍存在时由 Service 层判断磁盘目录是否已消失再决定。
+            let mount_exists: i64 = conn.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM external_mounts m
+                     JOIN folders f ON f.mount_id = m.id
+                     WHERE f.id = ?1
+                 )",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if mount_exists != 0 {
+                return Err(AppError::InvalidInput(
+                    "外部目录的镜像文件夹不能直接删除，请在「外部目录」页移除挂载".into(),
+                ));
+            }
         }
         let affected = conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
         Ok(affected > 0)
@@ -368,7 +490,7 @@ impl Database {
                     (SELECT COUNT(*) FROM notes n
                        WHERE n.folder_id = f.id AND n.is_deleted = 0 AND n.ext_index_only = 1
                          AND lower(COALESCE(n.source_file_type, '')) = 'pdf') AS pdf_count,
-                    f.mount_id
+                    f.mount_id, f.is_encrypted
              FROM folders f ORDER BY f.sort_order, f.name",
         )?;
 
@@ -383,6 +505,7 @@ impl Database {
                     office_count: row.get(5)?,
                     pdf_count: row.get(6)?,
                     mount_id: row.get(7)?,
+                    is_encrypted: row.get::<_, i32>(8)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -421,6 +544,7 @@ fn build_folder_tree(rows: &[FolderRow]) -> Vec<Folder> {
                     office_count,
                     pdf_count,
                     mount_id: r.mount_id,
+                    is_encrypted: r.is_encrypted,
                 }
             })
             .collect()

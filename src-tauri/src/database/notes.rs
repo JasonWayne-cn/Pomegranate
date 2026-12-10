@@ -887,10 +887,42 @@ impl Database {
         Ok(result)
     }
 
-    /// 更新加密文档的密文（不改 is_encrypted / placeholder；用于"已加密态下编辑"保存）
+    /// 更新加密文档的标题 / 文件夹 / 密文。
     ///
-    /// 预留给 T-007b：解锁态下直接在编辑器里编辑加密文档，保存时重加密写回。
-    /// v1 的流程是"取消加密 → 编辑 → 重新加密"，暂未调用。
+    /// `blob = None` 表示正文没变（只改标题 / 文件夹 / 传回占位符），密文保持原样。
+    /// content 始终保留占位符，绝不在已加密文档上写明文。
+    pub fn update_encrypted_note(
+        &self,
+        id: i64,
+        title: &str,
+        folder_id: Option<i64>,
+        blob: Option<&[u8]>,
+    ) -> Result<Note, AppError> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            let normalized = crate::database::links::normalize_title(title);
+            let affected = conn.execute(
+                "UPDATE notes SET title = ?1, folder_id = ?2, title_normalized = ?3,
+                        encrypted_blob = COALESCE(?4, encrypted_blob),
+                        updated_at = datetime('now', 'localtime')
+                 WHERE id = ?5 AND is_deleted = 0 AND is_encrypted = 1",
+                params![title, folder_id, normalized, blob, id],
+            )?;
+            if affected == 0 {
+                return Err(AppError::NotFound(format!(
+                    "文档 {} 不存在或未处于加密态",
+                    id
+                )));
+            }
+        }
+        self.get_note(id)?
+            .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", id)))
+    }
+
+    /// 更新加密文档的密文（不改 is_encrypted / placeholder；用于"已加密态下编辑"保存）
     #[allow(dead_code)]
     pub fn update_encrypted_blob(&self, id: i64, blob: &[u8]) -> Result<(), AppError> {
         let conn = self

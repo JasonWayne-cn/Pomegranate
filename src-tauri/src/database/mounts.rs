@@ -73,6 +73,15 @@ pub struct ExternalNoteMeta {
     pub error: Option<String>,
 }
 
+/// 镜像文件夹所属的挂载点信息（删除判断 / 磁盘存在性检查用）
+#[derive(Debug, Clone)]
+pub struct FolderMountInfo {
+    pub mount_id: i64,
+    /// 镜像相对路径；挂载根为空串
+    pub ext_rel_path: Option<String>,
+    pub root_path: String,
+}
+
 /// 扫描前的影子文档路径快照（用于识别外部移动/归档）
 #[derive(Debug, Clone)]
 pub struct ExternalPathRow {
@@ -507,6 +516,121 @@ impl Database {
             params![rel_path, folder_id, note_id],
         )?;
         Ok(())
+    }
+
+    /// 查询文件夹的挂载归属（删除判断用）。
+    /// 返回 `None` 表示不是镜像文件夹，或挂载点已被删除（孤儿行）。
+    pub fn get_folder_mount_info(
+        &self,
+        folder_id: i64,
+    ) -> Result<Option<FolderMountInfo>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let row = conn
+            .query_row(
+                "SELECT f.mount_id, f.ext_rel_path, m.root_path
+                 FROM folders f
+                 JOIN external_mounts m ON m.id = f.mount_id
+                 WHERE f.id = ?1",
+                params![folder_id],
+                |row| {
+                    Ok(FolderMountInfo {
+                        mount_id: row.get(0)?,
+                        ext_rel_path: row.get(1)?,
+                        root_path: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 列出挂载点下所有非根镜像文件夹（id + 相对路径）。
+    ///
+    /// 挂载根（`ext_rel_path = ''`）不在结果里：它代表挂载点本身，
+    /// 只能通过「外部目录」页移除挂载来处理。
+    pub fn list_external_mirror_folders(
+        &self,
+        mount_id: i64,
+    ) -> Result<Vec<(i64, String)>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ext_rel_path FROM folders
+             WHERE mount_id = ?1 AND ext_rel_path IS NOT NULL AND ext_rel_path <> ''",
+        )?;
+        let rows = stmt.query_map(params![mount_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// 永久删除镜像文件夹（含所有子孙）及其中的影子文档。
+    ///
+    /// 只用于"磁盘目录已被删除"的场景：源文件已经不在了，镜像没有保留价值。
+    /// 非挂载文档（用户拖进来的本地文档）不删除，删除文件夹后由
+    /// `folders.parent_id ON DELETE SET NULL` 语义把它们留作未分类。
+    pub fn purge_external_folders(
+        &self,
+        mount_id: i64,
+        folder_ids: &[i64],
+    ) -> Result<(usize, usize), AppError> {
+        if folder_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+
+        let mut all_ids: Vec<i64> = Vec::new();
+        for id in folder_ids {
+            all_ids.extend(super::folders::bfs_descendant_ids(&tx, *id)?);
+        }
+        all_ids.sort_unstable();
+        all_ids.dedup();
+
+        let mut notes_deleted = 0usize;
+        for chunk in all_ids.chunks(400) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{}", i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM notes WHERE mount_id = ?1 AND folder_id IN ({})",
+                placeholders
+            );
+            let mut values: Vec<&dyn rusqlite::types::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            values.push(&mount_id);
+            for id in chunk {
+                values.push(id);
+            }
+            notes_deleted += tx.execute(&sql, values.as_slice())?;
+        }
+
+        let mut folders_deleted = 0usize;
+        for chunk in all_ids.chunks(400) {
+            let placeholders = (2..=chunk.len() + 1)
+                .map(|i| format!("?{}", i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM folders WHERE mount_id = ?1 AND id IN ({})",
+                placeholders
+            );
+            let mut values: Vec<&dyn rusqlite::types::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            values.push(&mount_id);
+            for id in chunk {
+                values.push(id);
+            }
+            folders_deleted += tx.execute(&sql, values.as_slice())?;
+        }
+
+        tx.commit()?;
+        Ok((notes_deleted, folders_deleted))
     }
 
     /// 清理挂载点下已经没有文档、也没有子文件夹的镜像文件夹（自底向上）。

@@ -909,13 +909,14 @@ function DesktopNoteEditorPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [noteData, tags, folderTree, existingTags, links] = await Promise.all([
+      const [rawNote, tags, folderTree, existingTags, links] = await Promise.all([
         noteApi.get(noteId),
         tagApi.list(),
         folderApi.list(),
         tagApi.getNoteTags(noteId),
         linkApi.getBacklinks(noteId),
       ]);
+      let noteData = rawNote;
       // 白板本质是 note_type='whiteboard' 的文档：直接替换到画布页，
       // 否则会把 Excalidraw 场景 JSON 当 Markdown 正文渲染出来。
       // 必须发生在 openTab 之前，避免给白板留下一个"文档编辑器"标签页。
@@ -923,6 +924,17 @@ function DesktopNoteEditorPage() {
         navigate(`/whiteboard/${noteData.id}`, { replace: true });
         return;
       }
+      // 加密文档：解锁状态下直接解密显示、照常编辑（保存时后端自动重新加密）；
+      // 锁着就显示解锁面板，绝不让占位符进入编辑器。
+      let locked = false;
+      if (noteData.is_encrypted) {
+        try {
+          noteData = { ...noteData, content: await vaultApi.decryptNote(noteId) };
+        } catch {
+          locked = true;
+        }
+      }
+      setEncLocked(locked);
       ownedNoteIdRef.current = noteData.id;
       setNote(noteData);
       setAllTags(tags);
@@ -943,7 +955,11 @@ function DesktopNoteEditorPage() {
         title: noteData.title,
         content: noteData.content,
       };
-      if (draft && (draft.title !== noteData.title || draft.content !== noteData.content)) {
+      if (
+        !locked &&
+        draft &&
+        (draft.title !== noteData.title || draft.content !== noteData.content)
+      ) {
         setTitle(draft.title);
         setContent(draft.content);
         setDirty(true);
@@ -1185,6 +1201,8 @@ function DesktopNoteEditorPage() {
   async function handleSave(silent = false) {
     // 状态仍属于上一篇文档时禁止写入，避免切文档竞态把旧内容覆盖到新 id
     if (ownedNoteIdRef.current !== noteId) return;
+    // 加密文档未解锁：内容只是占位符，任何保存都会污染密文
+    if (encLocked) return;
     if (!title.trim()) {
       if (!silent) message.warning("标题不能为空");
       return;
@@ -1519,6 +1537,8 @@ function DesktopNoteEditorPage() {
     open: boolean;
     mode: "setup" | "unlock";
   }>({ open: false, mode: "unlock" });
+  /** 加密文档在保险库锁着时只显示解锁面板，不把占位符交给编辑器 */
+  const [encLocked, setEncLocked] = useState(false);
   /** 本次打开保险库弹窗是否为了继续切换加密态（解锁成功后自动继续） */
   const vaultPendingToggleRef = useRef(false);
 
@@ -1535,8 +1555,18 @@ function DesktopNoteEditorPage() {
         await vaultApi.encryptNote(noteId);
         message.success("已加密（主界面将显示占位文本）");
       }
-      // 重新拉文档以拿到最新 is_encrypted / content 占位符
-      const fresh = await noteApi.get(noteId);
+      // 重新拉文档以拿到最新 is_encrypted；解锁态下解密回明文继续显示
+      const raw = await noteApi.get(noteId);
+      let fresh = raw;
+      let locked = false;
+      if (raw.is_encrypted) {
+        try {
+          fresh = { ...raw, content: await vaultApi.decryptNote(noteId) };
+        } catch {
+          locked = true;
+        }
+      }
+      setEncLocked(locked);
       savedRef.current = { title: fresh.title, content: fresh.content };
       setNote(fresh);
       setContent(fresh.content);
@@ -1544,6 +1574,16 @@ function DesktopNoteEditorPage() {
       setDirty(false);
     } catch (e) {
       message.error(String(e));
+    }
+  }
+
+  /** 加密文档被锁住时：先确认保险库状态，再弹解锁 / 首次设置 */
+  async function handleUnlockEncrypted() {
+    try {
+      const vs = await vaultApi.status();
+      setVaultModal({ open: true, mode: vs === "notset" ? "setup" : "unlock" });
+    } catch (e) {
+      message.error(`读取保险库状态失败：${e}`);
     }
   }
 
@@ -2518,7 +2558,18 @@ function DesktopNoteEditorPage() {
           </div>
 
           {/* 内容编辑区 */}
-          {viewMode === "source" ? (
+          {encLocked ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-24">
+              <Lock size={36} strokeWidth={1.6} style={{ opacity: 0.7 }} />
+              <div style={{ fontSize: 15, fontWeight: 500 }}>这篇文档已加密</div>
+              <div style={{ fontSize: 12, opacity: 0.6 }}>
+                输入主密码解锁后即可查看和编辑，本次运行期间保持解锁
+              </div>
+              <Button type="primary" icon={<Unlock size={14} />} onClick={handleUnlockEncrypted}>
+                解锁查看
+              </Button>
+            </div>
+          ) : viewMode === "source" ? (
             <div style={{ padding: "8px 0" }}>
               <MarkdownSourceEditor value={content} onChange={handleContentChange} />
             </div>
@@ -2967,6 +3018,11 @@ function DesktopNoteEditorPage() {
           setVaultModal((s) => ({ ...s, open: false }));
         }}
         onSuccess={() => {
+          // 锁住的加密文档：解锁后直接把正文载出来
+          if (encLocked) {
+            void loadData();
+            return;
+          }
           if (!vaultPendingToggleRef.current) return;
           vaultPendingToggleRef.current = false;
           // 解锁 / 首次设置成功后直接继续加密，不再要求用户点第二次

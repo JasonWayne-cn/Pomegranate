@@ -352,6 +352,25 @@ export function AppLayout() {
     (async (): Promise<{ hasUpdate: boolean; error?: string }> => ({
       hasUpdate: false,
     }));
+  const installAndRelaunch = updater?.installAndRelaunch;
+
+  // 桌面便签的「在主窗口打开 / 详情」；托盘更新状态项的「打开更新 / 立即安装」。
+  useEffect(() => {
+    let cancelled = false;
+    const unlisteners: UnlistenFn[] = [];
+    const keep = (fn: UnlistenFn) => (cancelled ? fn() : unlisteners.push(fn));
+    listen<string>("task-widget:navigate", (e) => {
+      if (typeof e.payload === "string" && e.payload) navigate(e.payload);
+    }).then(keep);
+    listen("tray:open-update", () => openModal()).then(keep);
+    listen("tray:install-update", () => {
+      if (installAndRelaunch) void installAndRelaunch();
+    }).then(keep);
+    return () => {
+      cancelled = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, [navigate, openModal, installAndRelaunch]);
 
   // 启动时静默 pull：让用户从其他设备做的修改自动拉到本地，避免后续编辑产生冲突。
   // 只主窗（label === 'main'）跑一次：pop-out 子窗共用同一个 DB，没必要重复 pull。

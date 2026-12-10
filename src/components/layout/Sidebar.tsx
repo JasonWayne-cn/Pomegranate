@@ -14,6 +14,8 @@ import {
   ContextMenuOverlay,
   type ContextMenuEntry,
 } from "@/components/ui/ContextMenuOverlay";
+import { useFolderEncrypt } from "@/components/vault/useFolderEncrypt";
+import { isFolderEncrypted } from "@/components/vault/useVaultGate";
 import {
   Home,
   NotebookText,
@@ -39,6 +41,8 @@ import {
   Presentation,
   Package,
   FileUp,
+  Lock,
+  Unlock,
 } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOutlined } from "@ant-design/icons";
@@ -125,6 +129,7 @@ export function Sidebar() {
   // 订阅全局文件夹刷新信号：外部（如导入、设置页）调用 bumpFoldersRefresh
   // 时 tick 递增，触发 Sidebar 重新拉取文件夹树
   const foldersRefreshTick = useAppStore((s) => s.foldersRefreshTick);
+  const folderEnc = useFolderEncrypt();
   const { token } = antdTheme.useToken();
 
   // 应用启动时拉一次紧急任务数，后续由任务页在变更后触发 refreshTaskStats
@@ -545,6 +550,26 @@ export function Sidebar() {
         },
       },
       { type: "divider" },
+      // 加密文件夹：里面（含子文件夹）的文档全部加密，新建 / 移入的自动加密
+      (() => {
+        const node = findFolderNode(folders, Number(key));
+        const inherited =
+          !node?.is_encrypted && isFolderEncrypted(folders, node?.parent_id);
+        return {
+          key: "encrypt-folder",
+          icon: node?.is_encrypted ? <Unlock size={14} /> : <Lock size={14} />,
+          label: node?.is_encrypted
+            ? "取消文件夹加密…"
+            : inherited
+              ? "加密文件夹（上级已加密）"
+              : "加密文件夹…",
+          onClick: () => {
+            close();
+            if (node) void folderEnc.toggle(node, inherited);
+          },
+        };
+      })(),
+      { type: "divider" },
       {
         key: "rename",
         icon: <Edit3 size={14} />,
@@ -715,6 +740,13 @@ export function Sidebar() {
       >
         <FolderOutlined style={{ flexShrink: 0 }} />
         <span className="truncate">{name}</span>
+        {findFolderNode(folders, Number(key))?.is_encrypted && (
+          <Lock
+            size={12}
+            style={{ flexShrink: 0, color: token.colorWarning }}
+            aria-label="已加密文件夹"
+          />
+        )}
       </span>
     );
   }
@@ -1026,6 +1058,9 @@ export function Sidebar() {
         />
       )}
 
+      {/* 文件夹加密时先确保保险库解锁 */}
+      {folderEnc.modal}
+
       {/* 扫描文件夹 → 预览 → 导入 */}
       {importPreview && (
         <ImportPreviewModal
@@ -1074,6 +1109,17 @@ export function Sidebar() {
 // ─── 辅助函数 ─────────────────────────────
 
 /** 在文件夹树中按 id 查找名称 */
+function findFolderNode(folders: Folder[], id: number): Folder | null {
+  for (const f of folders) {
+    if (f.id === id) return f;
+    if (f.children.length) {
+      const found = findFolderNode(f.children, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 function findFolderName(folders: Folder[], id: number): string | null {
   for (const f of folders) {
     if (f.id === id) return f.name;

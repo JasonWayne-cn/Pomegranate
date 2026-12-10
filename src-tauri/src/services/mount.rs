@@ -299,6 +299,13 @@ fn parent_rel(rel: &str) -> String {
     rel.rsplit_once('/').map(|(p, _)| p.to_string()).unwrap_or_default()
 }
 
+/// 把 DB 里的相对路径（`/` 分隔）拼成平台原生路径。
+fn join_rel(root: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_path_buf(), |p, part| p.join(part))
+}
+
 fn normalize_path_for_compare(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     s.trim_end_matches('/').to_lowercase()
@@ -724,6 +731,43 @@ impl MountService {
         Ok(out)
     }
 
+    /// 清理磁盘上已经不存在的外部目录镜像（含其影子文档）。
+    ///
+    /// 用户在资源管理器里删除/移动外部目录后，后台扫描只会把文件标记为"缺失"，
+    /// 镜像文件夹会一直留在文档树里（删除又会被"镜像文件夹不能删除"挡住）。
+    /// 这里按磁盘存在性把整棵消失的镜像子树清掉，返回删除的文件夹数。
+    /// 挂载根不可访问时不做任何清理——整个挂载点是否移除由用户决定。
+    pub fn purge_vanished_external_dirs(
+        db: &Database,
+        mount: &ExternalMount,
+    ) -> Result<usize, AppError> {
+        let root = Path::new(&mount.root_path);
+        if !root.is_dir() {
+            return Ok(0);
+        }
+        let folders = db.list_external_mirror_folders(mount.id)?;
+        if folders.is_empty() {
+            return Ok(0);
+        }
+        let vanished: Vec<i64> = folders
+            .into_iter()
+            .filter(|(_, rel)| !join_rel(root, rel).is_dir())
+            .map(|(id, _)| id)
+            .collect();
+        if vanished.is_empty() {
+            return Ok(0);
+        }
+        let (notes, folders_deleted) = db.purge_external_folders(mount.id, &vanished)?;
+        log::info!(
+            "[mount] {}: 清理磁盘已删除的镜像目录 {} 个（影子文档 {} 篇，子文件夹 {} 个）",
+            mount.name,
+            vanished.len(),
+            notes,
+            folders_deleted
+        );
+        Ok(folders_deleted.max(vanished.len()))
+    }
+
     /// 扫描一个挂载点，增量更新影子文档
     pub fn scan_mount<R: Runtime, E: Emitter<R>>(
         db: &Database,
@@ -746,6 +790,15 @@ impl MountService {
                 .errors
                 .push(format!("目录不可访问: {}", mount.root_path));
             return Ok(result);
+        }
+
+        // 先清掉磁盘上已经不存在的镜像目录，避免它们以"空壳 + 缺失文档"
+        // 的形式继续留在文档树里（手动扫描 / 轮询扫描都会走到这里）。
+        match Self::purge_vanished_external_dirs(db, mount) {
+            Ok(_) => {}
+            Err(e) => result
+                .errors
+                .push(format!("清理已删除的外部目录失败: {}", e)),
         }
 
         let files: Vec<PathBuf> = WalkDir::new(&root)
@@ -1675,6 +1728,63 @@ mod tests {
         assert!(normalize_scope(scope(MountScopeMode::Include, &[], true)).is_ok());
     }
 
+    /// 回归测试：磁盘上删掉外部子目录后，镜像文件夹和影子文档要能被清掉，
+    /// 否则文档树会留下无法删除的"影子文件夹"。
+    #[test]
+    fn purge_vanished_external_dirs_removes_mirror_and_shadow() {
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_purge_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sub = root.join("txt");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), "# A").unwrap();
+
+        let db = Database::init(":memory:").unwrap();
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "测试挂载".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        let folder = db
+            .ensure_external_folder(mount.id, mount.root_folder_id, "txt")
+            .unwrap();
+        db.upsert_external_note(
+            mount.id,
+            "txt/a.md",
+            folder,
+            "A",
+            "# A",
+            "hash",
+            "hash",
+            "hash",
+            1,
+            3,
+            Some(&sub.join("a.md").to_string_lossy()),
+            Some("md"),
+            Some("ok"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        // 磁盘目录删除后，轻量巡检应把镜像子树 + 影子文档一起清掉
+        std::fs::remove_dir_all(&sub).unwrap();
+        let removed = MountService::purge_vanished_external_dirs(&db, &mount).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(removed > 0, "应清理消失的镜像目录");
+        assert!(db.list_external_mirror_folders(mount.id).unwrap().is_empty());
+        assert!(db.list_external_entries(mount.id).unwrap().is_empty());
+    }
+
     /// 回归测试：白名单模式下根目录直属文件曾被 `filter_entry` 误剪。
     #[test]
     fn include_scope_walk_keeps_root_files_when_enabled() {
@@ -1738,6 +1848,19 @@ pub async fn run_mount_watch_loop(app: tauri::AppHandle) {
             if !mount.index_enabled || !mount.available {
                 continue;
             }
+
+            // 轻量目录巡检：只 stat 镜像目录是否还在磁盘上，与扫描间隔无关。
+            // 用户在资源管理器删掉目录后，文档树能在 5 秒内同步消失，
+            // 不用等下一轮完整扫描（默认 10 分钟）。
+            match MountService::purge_vanished_external_dirs(&state.db, &mount) {
+                Ok(n) if n > 0 => {
+                    let _ = app.emit("external:changed", mount.id);
+                    let _ = app.emit("db:external-changed", ());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("[mount-watch] 清理已删除目录失败 {}: {}", mount.name, e),
+            }
+
             let interval = std::time::Duration::from_secs(mount.scan_interval.clamp(2, 3600) as u64);
             let due = last_scan
                 .get(&mount.id)

@@ -823,6 +823,8 @@ export interface Folder {
   color: string | null;
   /** 非空表示这是外部目录挂载的镜像文件夹（目录树显示同步文件夹图标） */
   mount_id?: number | null;
+  /** 加密文件夹：里面（含子文件夹）的文档一律加密。只看自身标记 */
+  is_encrypted?: boolean;
 }
 
 /**
@@ -1671,6 +1673,12 @@ export interface DraftNoteResponse {
 
 /** Vault 整体状态（三态机）*/
 export type VaultStatus = "notset" | "locked" | "unlocked";
+
+/** 文件夹批量加 / 解密结果 */
+export interface FolderEncryptResult {
+  done: number;
+  failed: number;
+}
 
 /**
  * 应用启动锁状态（软锁 / 全局进入密码，非真加密）。
@@ -3591,4 +3599,40 @@ export interface DingTalkConfig {
   configured: boolean;
   webhookMasked?: string | null;
   hasSecret: boolean;
+}
+
+// ─── 桌面待办便签 ─────────────────────────────
+export type TaskWidgetView = "today" | "important" | "todo" | "category";
+export type TaskWidgetColor =
+  | "yellow"
+  | "blue"
+  | "green"
+  | "pink"
+  | "purple"
+  | "dark";
+/** 置顶 / 普通 / 贴桌面（永远在其它窗口下面） */
+export type TaskWidgetLayer = "top" | "normal" | "bottom";
+
+/** 一张便签的配置（Rust services::task_widget::TaskWidget，存本机 JSON，不同步） */
+export interface TaskWidget {
+  id: number;
+  view: TaskWidgetView;
+  categoryId: number | null;
+  color: TaskWidgetColor;
+  layer: TaskWidgetLayer;
+  x: number | null;
+  y: number | null;
+  width: number;
+  height: number;
+  visible: boolean;
+  showDone: boolean;
+}
+
+/** 改便签设置：不传的字段不动 */
+export interface TaskWidgetPatch {
+  view?: TaskWidgetView;
+  categoryId?: number;
+  color?: TaskWidgetColor;
+  layer?: TaskWidgetLayer;
+  showDone?: boolean;
 }

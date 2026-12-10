@@ -62,6 +62,7 @@ pub mod export_word;
 #[cfg(desktop)]
 pub mod export_word_json;
 pub mod folder;
+pub mod folder_encrypt;
 pub mod folder_watch;
 pub mod hash;
 pub mod hidden_pin;
@@ -141,6 +142,9 @@ pub mod sync_v1_scheduler;
 pub mod tag;
 pub mod task_attachment;
 pub mod task_reminder;
+// 待办桌面便签：多窗口仅桌面端
+#[cfg(desktop)]
+pub mod task_widget;
 pub mod tasks;
 pub mod template;
 pub mod trash;
@@ -152,3 +156,6 @@ pub mod web_clip;
 pub mod webdav;
 pub mod whiteboard;
 pub mod window_size;
+// Windows 专属：无边框窗口 Alt 系统菜单死锁防护
+#[cfg(windows)]
+pub mod win_msg_guard;
