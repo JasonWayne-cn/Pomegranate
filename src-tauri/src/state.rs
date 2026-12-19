@@ -35,6 +35,12 @@ pub struct AppState {
     pub ai_approval_gate: tokio::sync::Mutex<()>,
     /// 已取消生成的会话（用于拦住排队中的审批请求，发送前清除）
     pub ai_cancelled: Mutex<std::collections::HashSet<i64>>,
+    /// 单写者回合锁：同一会话同时只允许一个回合执行
+    pub ai_turn_guards: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// 回合中消息注入 inbox（conversation_id -> 待注入文本）
+    pub ai_steer_inbox: Mutex<std::collections::HashMap<i64, Vec<String>>>,
+    /// 上次请求的上下文 token 估算（conversation_id -> tokens）
+    pub ai_context_tokens: Mutex<std::collections::HashMap<i64, usize>>,
     /// 插件 AI 生成取消信号 (runtime token -> sender)
     pub plugin_ai_cancel: Mutex<std::collections::HashMap<String, watch::Sender<bool>>>,
     /// 自动同步调度器唤醒信号：配置变更时 notify_one 重载
@@ -168,6 +174,9 @@ impl AppState {
             ai_approvals: Mutex::new(std::collections::HashMap::new()),
             ai_approval_gate: tokio::sync::Mutex::new(()),
             ai_cancelled: Mutex::new(std::collections::HashSet::new()),
+            ai_turn_guards: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            ai_steer_inbox: Mutex::new(std::collections::HashMap::new()),
+            ai_context_tokens: Mutex::new(std::collections::HashMap::new()),
             plugin_ai_cancel: Mutex::new(std::collections::HashMap::new()),
             sync_scheduler_notify: Arc::new(Notify::new()),
             reminder_notify: Arc::new(Notify::new()),

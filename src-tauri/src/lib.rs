@@ -991,6 +991,14 @@ pub fn run() {
                 }
             }
 
+            // Automations 调度器：每 30s 检查到期定时 Agent 任务
+            {
+                let app_handle_auto = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    services::agent::automations::run_scheduler(app_handle_auto).await;
+                });
+            }
+
             // 自动同步调度器：仅默认实例启动，避免多实例并发推送 WebDAV 互相覆盖
             // 仅桌面端：移动端按 T-M014 改"手动同步按钮"，且 sync_v1_scheduler 依赖 rust-s3
             #[cfg(desktop)]
@@ -1517,6 +1525,18 @@ pub fn run() {
             commands::ai::update_ai_conversation_agent_settings,
             commands::ai::set_ai_conversation_plan_mode,
             commands::ai::respond_ai_approval,
+            commands::ai::steer_ai_message,
+            commands::ai::compact_ai_conversation,
+            // Automations（定时 Agent 任务）
+            commands::automations::list_ai_automations,
+            commands::automations::create_ai_automation,
+            commands::automations::update_ai_automation,
+            commands::automations::delete_ai_automation,
+            commands::automations::set_ai_automation_enabled,
+            commands::automations::run_ai_automation_now,
+            // App Control Surface（只读白名单）
+            commands::control::agent_control_list_commands,
+            commands::control::agent_control_invoke,
             commands::ai::list_ai_messages,
             commands::ai::send_ai_message,
             commands::ai::cancel_ai_generation,

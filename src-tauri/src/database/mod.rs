@@ -1,5 +1,7 @@
+pub mod agent;
 pub mod ai;
 pub mod asr;
+pub mod automations;
 pub mod cards;
 pub mod cjk;
 pub mod claude_agent;

@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 101;
+pub const SCHEMA_VERSION: i32 = 104;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -138,6 +138,9 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             98 => migrate_v98_to_v99(conn)?,
             99 => migrate_v99_to_v100(conn)?,
             100 => migrate_v100_to_v101(conn)?,
+            101 => migrate_v101_to_v102(conn)?,
+            102 => migrate_v102_to_v103(conn)?,
+            103 => migrate_v103_to_v104(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3700,6 +3703,79 @@ fn migrate_v100_to_v101(conn: &Connection) -> Result<(), AppError> {
         )?;
     }
     set_version(conn, 101)?;
+    Ok(())
+}
+
+/// v101 -> v102：Agent 工具授权持久化表
+///
+/// scope：session（本会话此类）/ shape（本会话参数指纹）/ project / global。
+/// context_hash 为规范化参数 SHA-256；expires_at 可空（NULL = 不过期）。
+fn migrate_v101_to_v102(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v101 -> v102 (ai_tool_permissions)");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_tool_permissions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            tool_name       TEXT NOT NULL,
+            scope           TEXT NOT NULL,
+            conversation_id INTEGER,
+            context_hash    TEXT,
+            allowed         INTEGER NOT NULL DEFAULT 1,
+            expires_at      TEXT,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_tool_permissions_lookup
+            ON ai_tool_permissions(tool_name, scope, conversation_id, context_hash);",
+    )?;
+    set_version(conn, 102)?;
+    Ok(())
+}
+
+/// v102 -> v103：Agent 回合检查点 + 会话持久化摘要
+fn migrate_v102_to_v103(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v102 -> v103 (ai_turn_checkpoints / ai_conversation_summaries)");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_turn_checkpoints (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            turn_id         TEXT NOT NULL,
+            state_json      TEXT NOT NULL,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_turn_checkpoints_conv
+            ON ai_turn_checkpoints(conversation_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS ai_conversation_summaries (
+            conversation_id     INTEGER PRIMARY KEY,
+            summary             TEXT NOT NULL,
+            through_message_id  INTEGER NOT NULL,
+            updated_at          TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );",
+    )?;
+    set_version(conn, 103)?;
+    Ok(())
+}
+
+/// v103 -> v104：Automations（定时 Agent 任务）
+fn migrate_v103_to_v104(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v103 -> v104 (ai_automations)");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ai_automations (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            name            TEXT NOT NULL,
+            prompt          TEXT NOT NULL,
+            schedule        TEXT NOT NULL,
+            conversation_id INTEGER,
+            model_id        INTEGER,
+            enabled         INTEGER NOT NULL DEFAULT 1,
+            last_run_at     TEXT,
+            next_run_at     TEXT,
+            created_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            updated_at      TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_automations_due
+            ON ai_automations(enabled, next_run_at);",
+    )?;
+    set_version(conn, 104)?;
     Ok(())
 }
 

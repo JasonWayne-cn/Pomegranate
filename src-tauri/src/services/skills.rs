@@ -281,6 +281,40 @@ pub fn tool_schemas() -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "load_skill",
+                "description": "按名称加载用户自定义技能的正文（SKILL.md）。system prompt 里只列出技能名与一行描述；命中某个技能时先调用本工具加载正文，再按其步骤执行。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "技能名（见 system prompt 中的技能索引）" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "delegate_task",
+                "description": "把只读子任务委派给独立子代理：子代理在隔离上下文中基于知识库资料给出摘要与引用笔记 ID。适合需要并行调研或压缩大量资料的任务；不建议用于写操作或简单问题。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "要委派的子任务描述（自包含、明确）" },
+                        "tools": {
+                            "type": "array",
+                            "items": { "type": "string", "enum": ["search_notes", "get_note"] },
+                            "description": "允许子代理使用的只读工具（默认 [\"search_notes\"]）"
+                        },
+                        "max_sources": { "type": "integer", "description": "最多参考的笔记条数，默认 3，最大 5", "default": 3 }
+                    },
+                    "required": ["task"]
+                }
+            }
+        }),
     ]
 }
 
@@ -300,6 +334,8 @@ pub fn known_skill_names() -> &'static [&'static str] {
         "read_spill",
         "update_plan",
         "exit_plan_mode",
+        "load_skill",
+        "delegate_task",
     ]
 }
 
@@ -329,9 +365,15 @@ pub fn dispatch(
         // 数据集是文件级资产（不属于任何文件夹），folder scope 对它没有意义，故不传 scope_ids
         "list_datasets" => run_list_datasets(db)?,
         "query_dataset" => run_query_dataset(db, args_json)?,
-        // 网络工具是异步的，由 `dispatch_with_mcp` 在进入本函数前路由；
+        // 网络/会话级/子代理工具是异步或走 AppHandle 的，由 `dispatch_with_mcp` 在进入本函数前路由；
         // 这里显式识别，避免被当成"未知 skill"。
-        "web_search" | "web_fetch" => {
+        "web_search"
+        | "web_fetch"
+        | "read_spill"
+        | "update_plan"
+        | "exit_plan_mode"
+        | "load_skill"
+        | "delegate_task" => {
             return Err(AppError::Custom(format!(
                 "{name} 需要通过异步 dispatch_with_mcp 调用"
             )))
@@ -567,6 +609,32 @@ pub async fn dispatch_with_mcp(
     result_limit: usize,
     conversation_id: i64,
 ) -> Result<String, AppError> {
+    // 按需加载用户技能正文（Skills 按需披露）
+    if name == "load_skill" {
+        #[derive(Deserialize)]
+        struct LoadSkillArgs {
+            name: String,
+        }
+        let args: LoadSkillArgs = serde_json::from_str(args_json)
+            .map_err(|e| AppError::Custom(format!("load_skill 参数非法: {e}")))?;
+        let state = app
+            .try_state::<AppState>()
+            .ok_or_else(|| AppError::Custom("AppState 未就绪".into()))?;
+        return crate::services::agent::skills_disclosure::load_skill(&state.data_dir, &args.name)
+            .map(|s| truncate(&s, result_limit.max(4000)));
+    }
+
+    // 子代理委派：隔离上下文的一次性只读子任务
+    if name == "delegate_task" {
+        return crate::services::agent::subagent::run_subagent(
+            db,
+            conversation_id,
+            args_json,
+            result_limit,
+        )
+        .await;
+    }
+
     // 溢写读取：不属于知识库工具，直接读会话私有 spill 文件
     if name == "read_spill" {
         let args: ReadSpillArgs = serde_json::from_str(args_json)

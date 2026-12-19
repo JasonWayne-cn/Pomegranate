@@ -1142,9 +1142,30 @@ export const aiChatApi = {
   /** 切换会话的计划模式 */
   setPlanMode: (id: number, active: boolean) =>
     invoke<void>("set_ai_conversation_plan_mode", { id, active }),
-  /** 应答一次写工具审批：allow_once / allow_session / reject */
-  respondApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject") =>
-    invoke<void>("respond_ai_approval", { approvalId, decision }),
+  /** 应答一次写工具审批：allow_once / allow_session / allow_shape / allow_always / reject */
+  respondApproval: (
+    approvalId: string,
+    decision:
+      | "allow_once"
+      | "allow_session"
+      | "allow_shape"
+      | "allow_always"
+      | "reject",
+  ) => invoke<void>("respond_ai_approval", { approvalId, decision }),
+  /** 回合中注入一条消息（steer） */
+  steerMessage: (conversationId: number, text: string) =>
+    invoke<void>("steer_ai_message", { conversationId, text }),
+  /** 手动压缩会话历史（生成持久化摘要，不删除 UI 历史） */
+  compactConversation: (conversationId: number, keepLast?: number) =>
+    invoke<{
+      summary: string;
+      throughMessageId: number;
+      compactedMessages: number;
+      keptMessages: number;
+    }>("compact_ai_conversation", {
+      conversationId,
+      keepLast: keepLast ?? null,
+    }),
   listMessages: (conversationId: number) =>
     invoke<AiMessage[]>("list_ai_messages", { conversationId }),
   /**
@@ -2269,4 +2290,85 @@ export const feedbackApi = {
   /** 发送反馈到钉钉群 */
   submitDingtalk: (input: FeedbackInput) =>
     invoke<void>("feedback_submit_dingtalk", { input }),
+};
+
+/** Automations（定时 Agent 任务） */
+export interface AiAutomation {
+  id: number;
+  name: string;
+  prompt: string;
+  schedule: string;
+  conversationId: number | null;
+  modelId: number | null;
+  enabled: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const automationApi = {
+  list: () => invoke<AiAutomation[]>("list_ai_automations"),
+  create: (input: {
+    name: string;
+    prompt: string;
+    schedule: string;
+    conversationId?: number | null;
+    modelId?: number | null;
+    enabled?: boolean;
+  }) =>
+    invoke<AiAutomation>("create_ai_automation", {
+      name: input.name,
+      prompt: input.prompt,
+      schedule: input.schedule,
+      conversationId: input.conversationId ?? null,
+      modelId: input.modelId ?? null,
+      enabled: input.enabled ?? true,
+    }),
+  update: (
+    id: number,
+    patch: {
+      name?: string;
+      prompt?: string;
+      schedule?: string;
+      enabled?: boolean;
+      conversationId?: number | null;
+      modelId?: number | null;
+    },
+  ) =>
+    invoke<AiAutomation>("update_ai_automation", {
+      id,
+      name: patch.name ?? null,
+      prompt: patch.prompt ?? null,
+      schedule: patch.schedule ?? null,
+      enabled: patch.enabled ?? null,
+      // -1 表示清空关联（Tauri 无法区分 undefined 与 null）
+      conversationId:
+        patch.conversationId === undefined
+          ? null
+          : (patch.conversationId ?? -1),
+      modelId: patch.modelId === undefined ? null : (patch.modelId ?? -1),
+    }),
+  remove: (id: number) => invoke<boolean>("delete_ai_automation", { id }),
+  setEnabled: (id: number, enabled: boolean) =>
+    invoke<AiAutomation>("set_ai_automation_enabled", { id, enabled }),
+  runNow: (id: number) =>
+    invoke<number>("run_ai_automation_now", { id }),
+};
+
+/** App Control Surface：只读白名单命令（供外部 agent / 自动化脚本） */
+export const controlApi = {
+  /** 列出白名单命令 */
+  listCommands: () =>
+    invoke<
+      Array<{
+        name: string;
+        description: string;
+        readOnly: boolean;
+        reversible: boolean;
+      }>
+    >("agent_control_list_commands"),
+  /** 调用一条白名单命令 */
+  invoke: (command: string, args?: Record<string, unknown>) =>
+    invoke<unknown>("agent_control_invoke", { command, args: args ?? {} }),
 };

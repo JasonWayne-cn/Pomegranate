@@ -293,7 +293,8 @@ pub fn set_ai_conversation_plan_mode(
     Ok(())
 }
 
-/// 应答一次写工具审批。decision: allow_once / allow_session / reject
+/// 应答一次写工具审批。
+/// decision: allow_once / allow_session / allow_shape / allow_always / reject
 #[tauri::command]
 pub fn respond_ai_approval(
     state: State<'_, AppState>,
@@ -301,6 +302,31 @@ pub fn respond_ai_approval(
     decision: String,
 ) -> Result<(), String> {
     crate::services::ai_approval::respond(&state, &approval_id, &decision)
+        .map_err(|e| e.to_string())
+}
+
+/// 回合中注入一条消息（steer）：当前回合下一轮模型请求前插入为 user 消息。
+#[tauri::command]
+pub fn steer_ai_message(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+    text: String,
+) -> Result<(), String> {
+    crate::services::agent::steer::push_steer(&state, conversation_id, &text)
+        .map_err(|e| e.to_string())
+}
+
+/// 手动压缩会话：把较早历史压成持久化摘要（不删除 UI 历史原文）。
+#[tauri::command]
+pub fn compact_ai_conversation(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+    keep_last: Option<usize>,
+) -> Result<crate::services::agent::compaction::CompactResult, String> {
+    let keep = keep_last
+        .unwrap_or(crate::services::agent::compaction::DEFAULT_KEEP_LAST)
+        .clamp(2, 50);
+    crate::services::agent::compaction::compact_conversation(&state.db, conversation_id, keep)
         .map_err(|e| e.to_string())
 }
 
@@ -407,6 +433,8 @@ pub fn cancel_ai_generation(
     }
     // 取消生成时，待审批的写操作一律按拒绝处理，避免工具循环挂到超时
     crate::services::ai_approval::cancel_conversation(&state, conversation_id);
+    // 同时丢弃尚未注入的 steer 消息，避免下一轮误带入
+    crate::services::agent::steer::clear_steer(&state, conversation_id);
     Ok(())
 }
 

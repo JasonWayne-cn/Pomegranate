@@ -1,11 +1,13 @@
 pub mod ai;
 pub mod ai_provider;
+pub mod automations;
 pub mod app_lock;
 pub mod asr;
 pub mod attachment;
 pub mod cards;
 pub mod claude_agent;
 pub mod config;
+pub mod control;
 pub mod daily;
 pub mod data_dir;
 pub mod dataset;

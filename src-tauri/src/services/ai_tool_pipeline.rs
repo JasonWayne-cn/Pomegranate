@@ -22,7 +22,53 @@ pub struct ToolExecutionCtx<'a> {
 }
 
 /// dispatch 之前调用；返回 Err 表示该调用被策略拒绝，不应执行。
+///
+/// 顺序：PreToolUse hooks → Inspector 链（安全 / 外发 / 权限）→ 写工具审批（含授权粒度与持久化授权）。
 pub async fn pre_execute(ctx: &ToolExecutionCtx<'_>) -> Result<(), AppError> {
+    // PreToolUse hooks：脚本可阻断（退出码 2 或输出 {"decision":"block"}）
+    let hook_payload = serde_json::json!({
+        "event": "PreToolUse",
+        "tool": ctx.tool_name,
+        "args": serde_json::from_str::<serde_json::Value>(ctx.args_json)
+            .unwrap_or_else(|_| serde_json::Value::String(ctx.args_json.to_string())),
+        "conversationId": ctx.conversation_id,
+        "toolCallId": ctx.tool_call_id,
+    });
+    let hook_outcome = crate::services::agent::hooks::run_hooks(
+        &ctx.state.data_dir,
+        crate::services::agent::hooks::EVENT_PRE_TOOL_USE,
+        &hook_payload,
+    )
+    .await;
+    if let Some(reason) = hook_outcome.blocked {
+        let _ = ctx.state.db.record_ai_approval(
+            ctx.conversation_id,
+            ctx.tool_call_id,
+            ctx.tool_name,
+            ctx.args_json,
+            "blocked_hook",
+        );
+        return Err(AppError::Custom(format!(
+            "工具 `{}` 被插件 hook 阻断：{}",
+            ctx.tool_name, reason
+        )));
+    }
+
+    let inspections = crate::services::agent::inspect::inspect_tool(ctx.tool_name, ctx.args_json);
+    let summary = crate::services::agent::inspect::summarize(&inspections);
+    if let Some(reason) = summary.deny_reason {
+        let _ = ctx.state.db.record_ai_approval(
+            ctx.conversation_id,
+            ctx.tool_call_id,
+            ctx.tool_name,
+            ctx.args_json,
+            "blocked_inspector",
+        );
+        return Err(AppError::Custom(format!(
+            "工具 `{}` 被安全策略拒绝：{}",
+            ctx.tool_name, reason
+        )));
+    }
     crate::services::ai_approval::authorize_write_tool(
         ctx.app,
         ctx.state,
@@ -35,7 +81,25 @@ pub async fn pre_execute(ctx: &ToolExecutionCtx<'_>) -> Result<(), AppError> {
 }
 
 /// dispatch 成功之后调用；返回最终回注给模型的文本。
-pub fn post_execute(ctx: &ToolExecutionCtx<'_>, result: &str) -> String {
+///
+/// 顺序：PostToolUse hooks（只观察/记录，不回溯阻断）→ 超长结果溢写。
+pub async fn post_execute(ctx: &ToolExecutionCtx<'_>, result: &str) -> String {
+    let preview: String = result.chars().take(2000).collect();
+    let hook_payload = serde_json::json!({
+        "event": "PostToolUse",
+        "tool": ctx.tool_name,
+        "args": serde_json::from_str::<serde_json::Value>(ctx.args_json)
+            .unwrap_or_else(|_| serde_json::Value::String(ctx.args_json.to_string())),
+        "result": preview,
+        "conversationId": ctx.conversation_id,
+        "toolCallId": ctx.tool_call_id,
+    });
+    let _ = crate::services::agent::hooks::run_hooks(
+        &ctx.state.data_dir,
+        crate::services::agent::hooks::EVENT_POST_TOOL_USE,
+        &hook_payload,
+    )
+    .await;
     crate::services::ai_spill::maybe_spill(
         &ctx.state.data_dir,
         ctx.conversation_id,

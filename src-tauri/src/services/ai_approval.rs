@@ -36,6 +36,14 @@ struct ApprovalRequestPayload {
     args_json: String,
     kind: &'static str,
     expires_in_secs: u64,
+    /// 风险等级（low / medium / high）
+    risk_level: Option<String>,
+    /// 风险说明（来自检查器）
+    risk_note: Option<String>,
+    /// 数据外发主机列表
+    egress: Vec<crate::services::agent::types::Egress>,
+    /// 可选授权粒度：once / session / shape / always
+    grants: Vec<&'static str>,
 }
 
 /// 写工具调用前调用；非写工具直接放行。
@@ -94,6 +102,24 @@ pub async fn authorize_write_tool(
             )))
         }
         _ => {
+            // 已有持久化授权（session / shape / project / global）：直接放行并留审计
+            if crate::services::agent::permission::is_granted(
+                &state.db,
+                tool_name,
+                conversation_id,
+                args_json,
+            )
+            .unwrap_or(false)
+            {
+                let _ = state.db.record_ai_approval(
+                    conversation_id,
+                    tool_call_id,
+                    tool_name,
+                    args_json,
+                    "allowed_by_grant",
+                );
+                return Ok(());
+            }
             // 串行化审批：同一轮多个写工具时，前端一次只看到并处理一个弹窗
             let _gate = state.ai_approval_gate.lock().await;
             // 排队期间用户可能已取消生成，此时不再发起新的审批弹窗
@@ -140,6 +166,9 @@ pub async fn authorize_write_tool(
                 );
             }
 
+            let inspections =
+                crate::services::agent::inspect::inspect_tool(tool_name, args_json);
+            let summary = crate::services::agent::inspect::summarize(&inspections);
             let payload = ApprovalRequestPayload {
                 id: approval_id.clone(),
                 conversation_id,
@@ -148,6 +177,17 @@ pub async fn authorize_write_tool(
                 args_json: args_json.chars().take(4000).collect(),
                 kind: "write_tool",
                 expires_in_secs: APPROVAL_TIMEOUT_SECS,
+                risk_level: Some(
+                    match summary.risk_level {
+                        crate::services::agent::types::RiskLevel::Low => "low",
+                        crate::services::agent::types::RiskLevel::Medium => "medium",
+                        crate::services::agent::types::RiskLevel::High => "high",
+                    }
+                    .to_string(),
+                ),
+                risk_note: summary.risk_note,
+                egress: summary.egress,
+                grants: vec!["once", "session", "shape", "always"],
             };
             if let Err(e) = app.emit("ai:approval_request", &payload) {
                 if let Ok(mut pending) = state.ai_approvals.lock() {
@@ -192,6 +232,40 @@ pub async fn authorize_write_tool(
                             tool_name,
                             args_json,
                             "allowed_session",
+                        );
+                        Ok(())
+                    }
+                    "allow_shape" => {
+                        let _ = crate::services::agent::permission::record_grant(
+                            &state.db,
+                            tool_name,
+                            conversation_id,
+                            args_json,
+                            "shape",
+                        );
+                        let _ = state.db.record_ai_approval(
+                            conversation_id,
+                            tool_call_id,
+                            tool_name,
+                            args_json,
+                            "allowed_shape",
+                        );
+                        Ok(())
+                    }
+                    "allow_always" => {
+                        let _ = crate::services::agent::permission::record_grant(
+                            &state.db,
+                            tool_name,
+                            conversation_id,
+                            args_json,
+                            "global",
+                        );
+                        let _ = state.db.record_ai_approval(
+                            conversation_id,
+                            tool_call_id,
+                            tool_name,
+                            args_json,
+                            "allowed_always",
                         );
                         Ok(())
                     }
@@ -243,13 +317,15 @@ fn is_write_tool_name(name: &str) -> bool {
     crate::commands::mcp::is_kb_write_tool(bare)
 }
 
-/// 前端应答审批。decision: allow_once / allow_session / reject
+/// 前端应答审批。decision: allow_once / allow_session / allow_shape / allow_always / reject
 pub fn respond(state: &AppState, approval_id: &str, decision: &str) -> Result<(), AppError> {
     let decision = match decision {
-        "allow_once" | "allow_session" | "reject" => decision.to_string(),
+        "allow_once" | "allow_session" | "allow_shape" | "allow_always" | "reject" => {
+            decision.to_string()
+        }
         other => {
             return Err(AppError::InvalidInput(format!(
-                "未知审批决定: {other}（应为 allow_once / allow_session / reject）"
+                "未知审批决定: {other}（应为 allow_once / allow_session / allow_shape / allow_always / reject）"
             )))
         }
     };
@@ -310,10 +386,22 @@ mod tests {
     #[test]
     fn unknown_decision_is_rejected_before_lookup() {
         // 用一个假的 state 不可行，这里只覆盖 decision 白名单逻辑。
-        for d in ["allow_once", "allow_session", "reject"] {
-            assert!(matches!(d, "allow_once" | "allow_session" | "reject"));
+        for d in [
+            "allow_once",
+            "allow_session",
+            "allow_shape",
+            "allow_always",
+            "reject",
+        ] {
+            assert!(matches!(
+                d,
+                "allow_once" | "allow_session" | "allow_shape" | "allow_always" | "reject"
+            ));
         }
-        assert!(!matches!("bogus", "allow_once" | "allow_session" | "reject"));
+        assert!(!matches!(
+            "bogus",
+            "allow_once" | "allow_session" | "allow_shape" | "allow_always" | "reject"
+        ));
     }
 
     #[test]

@@ -1076,7 +1076,12 @@ function DesktopAiChatPage() {
 
   /** 应答写工具审批 */
   async function handleRespondApproval(
-    decision: "allow_once" | "allow_session" | "reject",
+    decision:
+      | "allow_once"
+      | "allow_session"
+      | "allow_shape"
+      | "allow_always"
+      | "reject",
   ) {
     if (!approvalRequest) return;
     setApprovalBusy(true);
@@ -2000,6 +2005,20 @@ function DesktopAiChatPage() {
             onClick={() => void handleRespondApproval("allow_session")}
           >
             本会话自动允许
+          </Button>,
+          <Button
+            key="shape"
+            loading={approvalBusy}
+            onClick={() => void handleRespondApproval("allow_shape")}
+          >
+            本会话同参数允许
+          </Button>,
+          <Button
+            key="always"
+            loading={approvalBusy}
+            onClick={() => void handleRespondApproval("allow_always")}
+          >
+            始终允许
           </Button>,
           <Button
             key="once"
