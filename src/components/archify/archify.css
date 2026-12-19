@@ -1,0 +1,98 @@
+/* archify 框图宿主容器：尺寸适配与交互提示（主题变量/规则由 vendor/archify-svg.css 提供） */
+.archify-diagram-host {
+  width: 100%;
+}
+
+.archify-diagram-host > svg {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+}
+
+.archify-diagram-host [data-node-id] {
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+/* 选中节点高亮：弱化其余节点 */
+.archify-diagram-host[data-has-selection="true"] [data-node-id] {
+  opacity: 0.32;
+}
+
+.archify-diagram-host[data-has-selection="true"] [data-node-id].archify-node-selected {
+  opacity: 1;
+}
+
+/* 交互容器：填充父级高度，滚轮缩放 + 拖拽平移 */
+.archify-svg--interactive {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+
+.archify-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: grab;
+  user-select: none;
+}
+
+.archify-viewport:active {
+  cursor: grabbing;
+}
+
+.archify-viewport__content {
+  width: 100%;
+  transform-origin: center center;
+  user-select: none;
+}
+
+.archify-viewport__controls {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.16);
+  backdrop-filter: blur(4px);
+}
+
+.archify-viewport__controls button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.archify-viewport__controls button:hover {
+  background: rgba(127, 127, 127, 0.24);
+}
+
+.archify-viewport__hint {
+  position: absolute;
+  left: 10px;
+  bottom: 8px;
+  z-index: 3;
+  font-size: 11px;
+  opacity: 0.55;
+  pointer-events: none;
+  user-select: none;
+}

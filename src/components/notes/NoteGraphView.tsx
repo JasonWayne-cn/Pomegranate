@@ -15,11 +15,13 @@ import {
   ExternalLink,
   FileText,
   LayoutGrid,
+  Network,
   RefreshCw,
   Sparkles,
   X,
 } from "lucide-react";
 import { llmGraphApi } from "@/lib/api";
+import { GraphArchifyView } from "@/components/graph/GraphArchifyView";
 import type {
   LlmEntityNote,
   LlmGraphData,
@@ -62,6 +64,10 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
   const [extracting, setExtracting] = useState(false);
   const [progress, setProgress] = useState<LlmGraphProgress | null>(null);
   const [layout, setLayout] = useState<string>("d3-force");
+  /** 力导向图谱 / Archify 静态框图 */
+  const [view, setView] = useState<"graph" | "block">("graph");
+  /** 当前选中实体在框图中的 component id（e<id>），用于高亮弱化其他节点 */
+  const [blockSelectedId, setBlockSelectedId] = useState<string | null>(null);
   const [selected, setSelected] = useState<{
     name: string;
     type: string;
@@ -88,7 +94,7 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
   }, [open, noteId]);
 
   useEffect(() => {
-    if (!open || !containerRef.current || !data || data.nodes.length === 0) {
+    if (!open || view !== "graph" || !containerRef.current || !data || data.nodes.length === 0) {
       return;
     }
     graphRef.current?.destroy();
@@ -184,6 +190,7 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
       const gid = String(evt.target?.id ?? "");
       const n = data.nodes.find((x) => `e${x.id}` === gid);
       if (!n) return;
+      setBlockSelectedId(gid);
       setSelected({
         name: n.name,
         type: n.entity_type,
@@ -204,7 +211,22 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
       graphRef.current?.destroy();
       graphRef.current = null;
     };
-  }, [open, data, layout, token]);
+  }, [open, data, layout, token, view]);
+
+  /** 框图模式点击实体：与 G6 node:click 同样的选中/相关文档逻辑 */
+  function handleBlockNodeClick(componentId: string) {
+    const n = data?.nodes.find((x) => `e${x.id}` === componentId);
+    if (!n) return;
+    setBlockSelectedId(componentId);
+    setSelected({ name: n.name, type: n.entity_type, description: n.description });
+    setRelatedDocs([]);
+    setRelatedLoading(true);
+    llmGraphApi
+      .getEntityNotes(n.name, 20)
+      .then(setRelatedDocs)
+      .catch(() => setRelatedDocs([]))
+      .finally(() => setRelatedLoading(false));
+  }
 
   async function handleExtract() {
     if (!Number.isFinite(noteId)) return;
@@ -280,22 +302,34 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
             aria-label="在新页面打开"
           />
         </Tooltip>
-        <Dropdown
-          trigger={["click"]}
-          menu={{
-            items: LAYOUT_ITEMS,
-            selectedKeys: [layout],
-            onClick: ({ key }) => setLayout(key),
-          }}
-        >
+        <Tooltip title={view === "graph" ? "切换为框图" : "切换为力导向"}>
           <Button
             size="small"
             type="text"
-            icon={<LayoutGrid size={14} />}
-            title="图谱布局"
-            aria-label="图谱布局"
+            icon={<Network size={14} />}
+            onClick={() => setView((v) => (v === "graph" ? "block" : "graph"))}
+            title={view === "graph" ? "切换为框图" : "切换为力导向"}
+            aria-label={view === "graph" ? "切换为框图" : "切换为力导向"}
           />
-        </Dropdown>
+        </Tooltip>
+        {view === "graph" && (
+          <Dropdown
+            trigger={["click"]}
+            menu={{
+              items: LAYOUT_ITEMS,
+              selectedKeys: [layout],
+              onClick: ({ key }) => setLayout(key),
+            }}
+          >
+            <Button
+              size="small"
+              type="text"
+              icon={<LayoutGrid size={14} />}
+              title="图谱布局"
+              aria-label="图谱布局"
+            />
+          </Dropdown>
+        )}
         <Tooltip title="抽取 / 更新图谱">
           <Button
             size="small"
@@ -385,6 +419,30 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
           </div>
         )}
         <div ref={containerRef} style={{ position: "absolute", inset: 0 }} />
+        {view === "block" && data && data.nodes.length > 0 && (
+          <div
+            style={{
+              position: "absolute",
+              inset: 0,
+              zIndex: 1,
+              overflow: "hidden",
+              display: "flex",
+              flexDirection: "column",
+              padding: "6px 8px",
+              background: token.colorBgContainer,
+            }}
+          >
+            <GraphArchifyView
+              mode="llm"
+              llmData={data}
+              title="文档图谱"
+              maxNodes={30}
+              onNodeClick={handleBlockNodeClick}
+              interactive
+              selectedNodeId={blockSelectedId}
+            />
+          </div>
+        )}
         {selected && (
           <div
             style={{
@@ -392,6 +450,7 @@ export function NoteGraphView({ open, noteId, onClose }: Props) {
               left: 10,
               right: 10,
               bottom: 10,
+              zIndex: 2,
               maxHeight: 210,
               overflow: "auto",
               background: token.colorBgElevated,
