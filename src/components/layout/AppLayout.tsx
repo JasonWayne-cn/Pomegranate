@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect, useCallback } from "react";
+import { useRef, useState, useEffect, useCallback, lazy, Suspense } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
 import { Layout, Button, theme as antdTheme, Tooltip, Dropdown, message } from "antd";
 import { PushpinOutlined, PushpinFilled } from "@ant-design/icons";
@@ -16,6 +16,7 @@ import { getThemesByCategory } from "@/theme/tokens";
 import type { ThemeMode } from "@/theme/tokens";
 import { ActivityBar, deriveActiveViewFromPath } from "./ActivityBar";
 import { SidePanel, viewHasPanel } from "./SidePanel";
+import { DesktopNotesListHost } from "@/pages/notes";
 import { ModuleActions } from "@/components/module/ModuleActions";
 import { TabBar } from "./TabBar";
 import { WindowControls } from "./WindowControls";
@@ -29,6 +30,7 @@ import { ShortcutsPanel } from "@/components/ui/ShortcutsPanel";
 import { createBlankAndOpen } from "@/lib/noteCreator";
 import { UpdateBadge } from "@/components/ui/UpdateBadge";
 import { UpdateModal } from "@/components/ui/UpdateModal";
+import { WhatsNewModal } from "@/components/ui/WhatsNewModal";
 import { ExternalOpenPrompt } from "@/components/ExternalOpenPrompt";
 import { useUpdater } from "@/components/updater/UpdaterProvider";
 import { SyncStatusButton } from "./SyncStatusButton";
@@ -37,6 +39,11 @@ import { FeedbackModal } from "@/components/feedback/FeedbackModal";
 import { syncV1Api } from "@/lib/api";
 
 const { Header, Sider, Content } = Layout;
+
+// 文档编辑器宿主（keep-alive）：懒加载，首次进入文档编辑页后才拉取编辑器 chunk
+const DesktopEditorTabsHost = lazy(() =>
+  import("@/pages/notes/editor").then((m) => ({ default: m.DesktopEditorTabsHost })),
+);
 
 // macOS 上使用 titleBarStyle: "Overlay" 保留原生红黄绿按钮（见 tauri.macos.conf.json）。
 // 避免 `decorations: false` 触发 NSWindow setStyleMask 反复重建（2026-04-22 卡死根因）。
@@ -155,6 +162,28 @@ export function AppLayout() {
 
   // 插件视图路由：Content 不应加 padding / overflow，由插件页面自行控制布局
   const isPluginViewRoute = location.pathname.startsWith("/plugin-view/");
+
+  // 文档编辑页：滚动由编辑器内部的正文主列 / 大纲列各自负责，
+  // Content 不能再作为滚动容器，否则窗口最右会出现“整页”滚动条。
+  const isEditorRoute = /^\/notes\/\d+\/?$/.test(location.pathname);
+  // 编辑器宿主常驻：首次进入文档编辑页后一直挂载，切到文档列表/其他页面只隐藏，
+  // 这样编辑器容器与文档列表容器互相独立，返回任何已打开文档 tab 都无需重新加载。
+  const [editorHostActivated, setEditorHostActivated] = useState(isEditorRoute);
+  useEffect(() => {
+    if (isEditorRoute) setEditorHostActivated(true);
+  }, [isEditorRoute]);
+  // 文档列表同样作为独立常驻容器：首次进入 /notes 后保持挂载，切去文档编辑页只隐藏
+  const isNotesListRoute = location.pathname === "/notes";
+  const [notesListActivated, setNotesListActivated] = useState(isNotesListRoute);
+  useEffect(() => {
+    if (isNotesListRoute) setNotesListActivated(true);
+  }, [isNotesListRoute]);
+  // 记录文档列表页最后停留时的查询串（?folder=... 等），供「文档列表」入口返回时还原状态
+  useEffect(() => {
+    if (isNotesListRoute) {
+      useAppStore.getState().setNotesListLastSearch(location.search);
+    }
+  }, [isNotesListRoute, location.search]);
 
   // SidePanel 是否最终可见：视图自身有 panel + 用户未手动折叠 + 不在 standalone/插件路由
   const panelShown =
@@ -664,9 +693,20 @@ export function AppLayout() {
             // popout 内容直接贴窗框看着挤
             paddingLeft: isPopoutWindow ? 16 : undefined,
             paddingRight: isPopoutWindow ? 16 : undefined,
-            overflow: isPluginViewRoute ? "hidden" : "auto",
+            overflow:
+              isPluginViewRoute || isEditorRoute ? "hidden" : "auto",
           }}
         >
+          {(isEditorRoute || editorHostActivated) && (
+            <div style={{ display: isEditorRoute ? undefined : "none" }}>
+              <Suspense fallback={null}>
+                <DesktopEditorTabsHost />
+              </Suspense>
+            </div>
+          )}
+          {(isNotesListRoute || notesListActivated) && (
+            <DesktopNotesListHost active={isNotesListRoute} />
+          )}
           <Outlet />
         </Content>
       </Layout>
@@ -698,6 +738,8 @@ export function AppLayout() {
         onClose={() => setAsrCaptureOpen(false)}
       />
       <UpdateModal open={modalOpen} onClose={closeModal} />
+      {/* 更新后首次打开弹一次「新功能」 */}
+      <WhatsNewModal />
       <FeedbackModal
         open={feedbackOpen}
         onClose={() => setFeedbackOpen(false)}

@@ -21,10 +21,11 @@ import {
   App as AntdApp,
   theme as antdTheme,
 } from "antd";
-import { ArrowLeft, Save, Trash2, Pin, FolderOpen, Tags, Link2, Share, Maximize2, Minimize2, FileText as FileTextIcon, ChevronRight, ChevronDown, CornerUpLeft, Folder as FolderIcon, Eye, EyeOff, Lock, Unlock, Bot, ListTree, Network, ExternalLink, Printer, GitBranch, History, Presentation, Pencil, BookOpen, Code } from "lucide-react";
+import { Save, Trash2, Pin, FolderOpen, Tags, Link2, Share, Maximize2, Minimize2, FileText as FileTextIcon, ChevronRight, ChevronDown, CornerUpLeft, Folder as FolderIcon, Eye, EyeOff, Lock, Unlock, Bot, ListTree, Network, ExternalLink, Printer, GitBranch, History, Presentation, Pencil, BookOpen, Code, Sparkles } from "lucide-react";
 import { CloseCircleFilled } from "@ant-design/icons";
 import { useAppStore, EDITOR_FONT_DEFAULTS } from "@/store";
 import { useTabsStore } from "@/store/tabs";
+import { useAttachmentPreviewStore } from "@/store/attachmentPreview";
 import { noteApi, tagApi, folderApi, linkApi, exportApi, sourceFileApi, vaultApi, sourceWritebackApi, mountApi } from "@/lib/api";
 import { VaultModal } from "@/components/vault/VaultModal";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
@@ -42,6 +43,7 @@ import {
 } from "@/lib/printNote";
 import { printHtmlAsPdf } from "@/lib/exportPdf";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
+import { officePathForNote } from "@/lib/office/resolveOffice";
 import { useCtrlWheelZoom } from "@/hooks/useCtrlWheelZoom";
 import { TiptapEditor } from "@/components/editor";
 import { MarkdownSourceEditor } from "@/components/editor/MarkdownSourceEditor";
@@ -55,7 +57,6 @@ import { TagColorPicker } from "@/components/TagColorPicker";
 import { MicButton } from "@/components/MicButton";
 import { NoteAiDrawer } from "@/components/ai/NoteAiDrawer";
 import { AttachmentPreviewModal } from "@/components/preview/AttachmentPreviewModal";
-import { MindMapView } from "@/components/notes/MindMapView";
 import { NoteGraphView } from "@/components/notes/NoteGraphView";
 import type { Note, Tag, Folder, NoteLink, MountNoteStatus, WordExportResult } from "@/types";
 
@@ -68,6 +69,47 @@ const CURRENT_WINDOW_LABEL = (() => {
   catch { return ""; }
 })();
 const IS_POPOUT_WINDOW = CURRENT_WINDOW_LABEL.startsWith("popout-");
+
+/**
+ * 每篇文档上次的阅读滚动位置（按 noteId 索引，仅本次运行内存）。
+ *
+ * 切 tab 时编辑器会先进入 loading 早返回，整个滚动容器被卸载再重建，
+ * scrollTop 自然归零。这里在滚动/卸载时把位置记下来，重新挂载后恢复。
+ */
+const NOTE_SCROLL_MEMORY = new Map<number, number>();
+
+/**
+ * 文档加载结果的内存缓存（按 noteId 索引，仅本次运行）。
+ *
+ * 目的：切 tab 时不必每次重新发起 5 个 IPC 请求 + 全屏 loading 重建编辑器。
+ * 命中缓存时先同步套用快照（编辑器不卸载），再后台拉一次数据库校验/刷新元数据。
+ * 注意缓存里的 note 始终是「已落库」基线，未保存改动仍走 drafts。
+ */
+interface EditorNoteSnapshot {
+  note: Note;
+  allTags: Tag[];
+  noteTags: Tag[];
+  folders: Folder[];
+  backlinks: NoteLink[];
+  encLocked: boolean;
+}
+const NOTE_DATA_CACHE = new Map<number, EditorNoteSnapshot>();
+const NOTE_DATA_CACHE_MAX = 24;
+function cacheNoteSnapshot(id: number, snapshot: EditorNoteSnapshot): void {
+  if (NOTE_DATA_CACHE.has(id)) NOTE_DATA_CACHE.delete(id);
+  NOTE_DATA_CACHE.set(id, snapshot);
+  while (NOTE_DATA_CACHE.size > NOTE_DATA_CACHE_MAX) {
+    const oldest = NOTE_DATA_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    NOTE_DATA_CACHE.delete(oldest);
+  }
+}
+/** 落库/同步后同步更新缓存里的已保存基线，避免再切回来先闪一下旧内容 */
+function patchCachedNote(id: number, patch: Partial<Note>): void {
+  const entry = NOTE_DATA_CACHE.get(id);
+  if (!entry) return;
+  NOTE_DATA_CACHE.set(id, { ...entry, note: { ...entry.note, ...patch } });
+}
 
 /**
  * 直接读编辑器里"此刻"的 Markdown。
@@ -650,7 +692,15 @@ function MetaBar({
   );
 }
 
-function DesktopNoteEditorPage() {
+function DesktopNoteEditorPage({
+  noteIdOverride,
+  active = true,
+}: {
+  /** keep-alive 宿主传入的固定文档 ID（未传时取路由参数） */
+  noteIdOverride?: number;
+  /** 是否为当前激活可见的 tab；后台实例保留状态但不响应全局快捷键 */
+  active?: boolean;
+}) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const location = useLocation();
@@ -708,9 +758,7 @@ function DesktopNoteEditorPage() {
     auto_save_delay: 1.2,
     show_word_count: true,
   });
-  /** 思维导图视图：在编辑器右侧以 flex 分栏方式渲染（不是浮层） */
-  const [mindMapOpen, setMindMapOpen] = useState(false);
-  /** 思维导图分栏宽度（像素，持久化到 localStorage 跨文档记忆） */
+  /** 右侧面板宽度（像素，文档图谱分栏使用；沿用旧 localStorage key 保持兼容） */
   const [mindMapWidth, setMindMapWidth] = useState<number>(() => {
     const saved = Number(localStorage.getItem("editor.mindMapWidth"));
     return Number.isFinite(saved) && saved >= 320 ? saved : 480;
@@ -718,7 +766,7 @@ function DesktopNoteEditorPage() {
   // latest 字段：handleMove 写入最新宽度，handleUp 关闭时读出落库（避免闭包陷阱）
   const splitterDragRef = useRef<{ startX: number; startWidth: number; latest: number } | null>(null);
 
-  /** 单文档 LLM 图谱：编辑器右侧分栏（与思维导图互斥，宽度共用） */
+  /** 单文档 LLM 图谱：编辑器右侧分栏（思维导图已改为独立全图页面） */
   const [graphPanelOpen, setGraphPanelOpen] = useState(false);
 
   /** 右侧大纲宽度（像素，持久化到 localStorage；双击分隔条还原到默认） */
@@ -753,9 +801,17 @@ function DesktopNoteEditorPage() {
   // 真正的滚动容器（正文主列）：大纲打开时滚动条应停在大纲左侧，
   // 而不是整页最右缘。大纲的 scrollspy / 跳转都以它为 root。
   const [editorScrollEl, setEditorScrollEl] = useState<HTMLDivElement | null>(null);
+  const editorScrollElRef = useRef<HTMLDivElement | null>(null);
   const bindEditorScroll = useCallback((el: HTMLDivElement | null) => {
+    editorScrollElRef.current = el;
     setEditorScrollEl(el);
   }, []);
+  /** 当前编辑器内容真正属于哪篇文档（渲染态，驱动滚动位置恢复） */
+  const [appliedNoteId, setAppliedNoteId] = useState<number | null>(null);
+  /** 每次套用文档内容都自增，保证同一篇重载也能重新触发滚动恢复 */
+  const [scrollRestoreTick, setScrollRestoreTick] = useState(0);
+  /** loadData 请求序号：快速连续切 tab 时丢弃过期响应 */
+  const loadSeqRef = useRef(0);
 
   // 工具栏独立吸顶槽位：TiptapEditor 通过 portal 把工具栏渲染到这里，
   // 让「工具栏」贴在页面上方，标题 + 正文保持在同一张完整页面里一起滚动。
@@ -807,6 +863,7 @@ function DesktopNoteEditorPage() {
   useEffect(() => {
     if (!editorInstance) return;
     function handleKeyDown(e: KeyboardEvent) {
+      if (!activeRef.current) return;
       if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
       if (e.key !== "a" && e.key !== "A") return;
 
@@ -830,11 +887,11 @@ function DesktopNoteEditorPage() {
   const toggleOutline = useAppStore((s) => s.toggleOutline);
   const outlinePosition = useAppStore((s) => s.outlinePosition);
   /**
-   * 思维导图打开时自动暂时隐藏大纲——三栏（编辑器+大纲+导图）会挤压编辑可读宽度。
-   * 不动用户在 store 里的偏好；mindMapOpen 切回 false 后大纲自动恢复。
+   * 右侧图谱面板打开时自动暂时隐藏大纲——避免三栏挤压编辑可读宽度。
+   * 不动用户在 store 里的偏好；面板关闭后大纲自动恢复。
    */
   const effectiveOutlineVisible =
-    outlineVisible && !mindMapOpen && !graphPanelOpen && viewMode !== "source";
+    outlineVisible && !graphPanelOpen && viewMode !== "source";
   // 源码模式没有 Editor 实例，统计直接按 Markdown 原文算
   const sourceStats = useMemo(
     () => (viewMode === "source" ? calcTextStats(content) : null),
@@ -859,25 +916,18 @@ function DesktopNoteEditorPage() {
   /** PDF 预览 Modal 是否最大化（全屏铺满） */
   const [pdfPreviewMaximized, setPdfPreviewMaximized] = useState(false);
 
-  const noteId = Number(id);
+  const routeNoteId = Number(id);
+  const noteId = noteIdOverride ?? routeNoteId;
+  /** 当前实例是否处于激活态（后台 keep-alive 实例不抢快捷键、不主动跳路由） */
+  const activeRef = useRef(active);
+  activeRef.current = active;
 
-  /** 本次打开导图是否直接进编辑模式（「新建思维导图」跳过来时为 true） */
-  const [mindMapEditDefault, setMindMapEditDefault] = useState(false);
-
-  // 「新建思维导图」跳过来：直接打开导图并进编辑模式。
-  // 用完把路由 state 清掉，否则在历史里前进后退回到这篇会再次自动弹出；
-  // 其它入口打开的文档导图默认只读。
+  // 兼容旧入口（「新建思维导图」/列表旧状态）：落到编辑页后直接跳转独立全图思维导图页
   useEffect(() => {
     const st = location.state as { openMindMap?: string } | null;
-    if (st?.openMindMap === "edit") {
-      // 上一篇可能停在阅读 / 源码模式，导图要写正文就必须切回编辑
-      setViewMode("edit");
-      localStorage.setItem("editor.viewMode", "edit");
-      setMindMapEditDefault(true);
-      setMindMapOpen(true);
-      navigate(location.pathname + location.search, { replace: true, state: null });
-    } else {
-      setMindMapEditDefault(false);
+    if (st?.openMindMap === "edit" || st?.openMindMap === "view") {
+      const editQuery = st.openMindMap === "edit" ? "&edit=1" : "";
+      navigate(`/mindmap?note=${noteId}${editQuery}`, { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteId]);
@@ -906,8 +956,148 @@ function DesktopNoteEditorPage() {
    */
   const ownedNoteIdRef = useRef<number | null>(null);
 
+  // 阅读位置记忆：滚动中持续记录到当前所属文档名下（编辑器保持挂载后，
+  // 容器不再随切文档重建，归属由 ownedNoteIdRef 决定）。
+  useEffect(() => {
+    const el = editorScrollEl;
+    if (!el) return;
+    let raf = 0;
+    const onScroll = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        // 后台隐藏实例的容器可能被 display:none 清零 scrollTop，不能覆盖记忆值
+        if (!activeRef.current) return;
+        const owner = ownedNoteIdRef.current;
+        if (owner != null) NOTE_SCROLL_MEMORY.set(owner, el.scrollTop);
+      });
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (activeRef.current) {
+        const owner = ownedNoteIdRef.current;
+        if (owner != null) NOTE_SCROLL_MEMORY.set(owner, el.scrollTop);
+      }
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, [editorScrollEl]);
+
+  // 阅读位置恢复：每次套用新文档内容（含同一篇重载）后，把 scrollTop 设回
+  // 该文档上次的位置；没有记录则归零，避免沿用上一篇的滚动位置。
+  // 图片 / 异步块会继续撑高内容，第一帧可能被 clamp，所以逐帧重试直到
+  // 真正落到目标位置（最多约 1s）；用户一旦自己操作滚动条立即放弃。
+  useEffect(() => {
+    if (!active) return;
+    const el = editorScrollEl;
+    if (!el) return;
+    if (appliedNoteId == null || ownedNoteIdRef.current !== appliedNoteId) return;
+    const target = NOTE_SCROLL_MEMORY.get(appliedNoteId) ?? 0;
+    if (target <= 0) {
+      el.scrollTop = 0;
+      return;
+    }
+
+    let cancelled = false;
+    let raf = 0;
+    let frames = 0;
+    const stop = () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      el.removeEventListener("wheel", stop);
+      el.removeEventListener("touchstart", stop);
+      el.removeEventListener("pointerdown", stop);
+      window.removeEventListener("keydown", stop);
+    };
+    el.addEventListener("wheel", stop, { passive: true });
+    el.addEventListener("touchstart", stop, { passive: true });
+    el.addEventListener("pointerdown", stop);
+    window.addEventListener("keydown", stop);
+
+    const apply = () => {
+      if (cancelled) return;
+      el.scrollTop = target;
+      frames += 1;
+      const reached = Math.abs(el.scrollTop - target) <= 1;
+      if (reached || frames >= 60) {
+        stop();
+        return;
+      }
+      raf = requestAnimationFrame(apply);
+    };
+    raf = requestAnimationFrame(apply);
+    return stop;
+  }, [active, editorScrollEl, appliedNoteId, scrollRestoreTick]);
+
+  /** 把一份已加载快照套用到编辑器状态（同步，不触发 loading 卸载） */
+  const applyLoadedNote = useCallback(
+    (snapshot: EditorNoteSnapshot) => {
+      const noteData = snapshot.note;
+      // 先把正在看的上一篇的滚动位置落账，再切换归属
+      const leavingId = ownedNoteIdRef.current;
+      const scrollEl = editorScrollElRef.current;
+      if (leavingId != null && leavingId !== noteData.id && scrollEl) {
+        NOTE_SCROLL_MEMORY.set(leavingId, scrollEl.scrollTop);
+      }
+      setEncLocked(snapshot.encLocked);
+      ownedNoteIdRef.current = noteData.id;
+      setNote(noteData);
+      setAllTags(snapshot.allTags);
+      setNoteTags(snapshot.noteTags);
+      setFolders(snapshot.folders);
+      setBacklinks(snapshot.backlinks);
+      openTab(
+        {
+          id: noteData.id,
+          title: noteData.title,
+          sourceFileType: noteData.source_file_type,
+          noteType: noteData.note_type,
+        },
+        // 后台 keep-alive 实例加载时不要抢 activeId
+        { background: !activeRef.current },
+      );
+
+      // 如果 store 里有未保存的草稿（上次切 tab/跳转 wiki 时缓存），优先恢复
+      const draft = getDraft(noteData.id);
+      // 数据库里的版本始终是"已保存"基准，用于判断草稿/编辑是否真的偏离
+      savedRef.current = {
+        title: noteData.title,
+        content: noteData.content,
+      };
+      if (
+        !snapshot.encLocked &&
+        draft &&
+        (draft.title !== noteData.title || draft.content !== noteData.content)
+      ) {
+        setTitle(draft.title);
+        setContent(draft.content);
+        setDirty(true);
+        // store dirty 保持 true（关闭 tab / 退出时确认提示能命中）
+        setTabDirty(noteData.id, true);
+      } else {
+        setTitle(noteData.title);
+        setContent(noteData.content);
+        setDirty(false);
+        // 干净加载：同时复位标签脏标记，避免标签残留 true 导致"打开未改却提示未保存"
+        setTabDirty(noteData.id, false);
+        // 草稿已和 DB 一致（其他场景 clear 漏了），主动清掉
+        if (draft) clearDraft(noteData.id);
+      }
+      setAppliedNoteId(noteData.id);
+      setScrollRestoreTick((n) => n + 1);
+    },
+    [openTab, getDraft, clearDraft, setTabDirty],
+  );
+
   const loadData = useCallback(async () => {
-    setLoading(true);
+    const seq = ++loadSeqRef.current;
+    const cached = NOTE_DATA_CACHE.get(noteId);
+    if (cached) {
+      // 命中快照：立即可见，不进入全屏 loading、编辑器不卸载
+      applyLoadedNote(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
       const [rawNote, tags, folderTree, existingTags, links] = await Promise.all([
         noteApi.get(noteId),
@@ -916,12 +1106,21 @@ function DesktopNoteEditorPage() {
         tagApi.getNoteTags(noteId),
         linkApi.getBacklinks(noteId),
       ]);
+      if (seq !== loadSeqRef.current) return;
       let noteData = rawNote;
       // 白板本质是 note_type='whiteboard' 的文档：直接替换到画布页，
       // 否则会把 Excalidraw 场景 JSON 当 Markdown 正文渲染出来。
       // 必须发生在 openTab 之前，避免给白板留下一个"文档编辑器"标签页。
       if (noteData.note_type === "whiteboard") {
-        navigate(`/whiteboard/${noteData.id}`, { replace: true });
+        if (activeRef.current) navigate(`/whiteboard/${noteData.id}`, { replace: true });
+        return;
+      }
+      // Office / PDF 文档（含挂载索引的影子文档、导入时附带的原文件）不进编辑器显示抽取文本，
+      // 统一转到 Office 工作台以只读方式打开原文件（与文档列表点击行为一致）。
+      const officeTarget = await officePathForNote(noteData);
+      if (seq !== loadSeqRef.current) return;
+      if (officeTarget) {
+        if (activeRef.current) navigate(officeTarget, { replace: true });
         return;
       }
       // 加密文档：解锁状态下直接解密显示、照常编辑（保存时后端自动重新加密）；
@@ -933,58 +1132,47 @@ function DesktopNoteEditorPage() {
         } catch {
           locked = true;
         }
+        if (seq !== loadSeqRef.current) return;
       }
-      setEncLocked(locked);
-      ownedNoteIdRef.current = noteData.id;
-      setNote(noteData);
-      setAllTags(tags);
-      setNoteTags(existingTags);
-      setFolders(folderTree);
-      setBacklinks(links);
-      openTab({
-        id: noteData.id,
-        title: noteData.title,
-        sourceFileType: noteData.source_file_type,
-        noteType: noteData.note_type,
-      });
-
-      // 如果 store 里有未保存的草稿（上次切 tab/跳转 wiki 时缓存），优先恢复
-      const draft = getDraft(noteId);
-      // 数据库里的版本始终是"已保存"基准，用于判断草稿/编辑是否真的偏离
-      savedRef.current = {
-        title: noteData.title,
-        content: noteData.content,
+      const fresh: EditorNoteSnapshot = {
+        note: noteData,
+        allTags: tags,
+        noteTags: existingTags,
+        folders: folderTree,
+        backlinks: links,
+        encLocked: locked,
       };
-      if (
-        !locked &&
-        draft &&
-        (draft.title !== noteData.title || draft.content !== noteData.content)
-      ) {
-        setTitle(draft.title);
-        setContent(draft.content);
-        setDirty(true);
-        // store dirty 保持 true（关闭 tab / 退出时确认提示能命中）
-        setTabDirty(noteId, true);
-      } else {
-        setTitle(noteData.title);
-        setContent(noteData.content);
-        setDirty(false);
-        // 干净加载：同时复位标签脏标记，避免标签残留 true 导致"打开未改却提示未保存"
-        setTabDirty(noteId, false);
-        // 草稿已和 DB 一致（其他场景 clear 漏了），主动清掉
-        if (draft) clearDraft(noteId);
+      cacheNoteSnapshot(noteId, fresh);
+      if (!cached) {
+        applyLoadedNote(fresh);
+      } else if (ownedNoteIdRef.current === noteId) {
+        // 命中缓存后的后台校验：正文基线没变（或本地正在编辑）时只刷
+        // 元数据/标签/链接，不打断阅读和输入；确实变了才整体换新。
+        const baselineChanged =
+          noteData.title !== savedRef.current.title ||
+          noteData.content !== savedRef.current.content;
+        if (baselineChanged && !dirtyRef.current) {
+          applyLoadedNote(fresh);
+        } else {
+          setNote(noteData);
+          setAllTags(tags);
+          setNoteTags(existingTags);
+          setFolders(folderTree);
+          setBacklinks(links);
+        }
       }
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       message.error(String(e));
-      navigate("/notes");
+      if (activeRef.current) navigate("/notes");
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [noteId, navigate, openTab, getDraft, clearDraft, setTabDirty]);
+  }, [noteId, navigate, applyLoadedNote, message]);
 
   useEffect(() => {
-    if (id) loadData();
-  }, [id, loadData]);
+    if (Number.isFinite(noteId)) loadData();
+  }, [noteId, loadData]);
 
   // 外部挂载的 PDF / Word / Excel 影子文档：检测原文件是否已更新。
   // 未编辑时可安全重抽；已编辑时提示会覆盖本地修改。
@@ -1131,6 +1319,7 @@ function DesktopNoteEditorPage() {
           setDirty(false);
           setTabDirty(noteId, false);
           clearDraft(noteId);
+          patchCachedNote(noteId, fresh);
         } catch {
           // 拉失败就不动 buffer
         }
@@ -1179,6 +1368,7 @@ function DesktopNoteEditorPage() {
       .then((fresh) => {
         if (cancelled) return;
         setNote(fresh);
+        patchCachedNote(noteId, fresh);
         if (!dirtyRef.current) {
           savedRef.current = {
             title: fresh.title,
@@ -1239,6 +1429,7 @@ function DesktopNoteEditorPage() {
       });
       savedRef.current = { title: updated.title, content: latestContent };
       setNote(updated);
+      patchCachedNote(noteId, updated);
       // 保存期间用户可能继续输入：只有编辑器内容仍等于刚落库的版本才算"已保存"，
       // 否则保留脏标记，交给防抖/自动保存继续把新内容写下去。
       const afterSaveMd = readEditorMarkdown(editorInstance) ?? latestContent;
@@ -1457,6 +1648,7 @@ function DesktopNoteEditorPage() {
   saveRef.current = handleSave;
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (!activeRef.current) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "s") {
         e.preventDefault();
         saveRef.current();
@@ -1469,6 +1661,7 @@ function DesktopNoteEditorPage() {
   async function handleDelete() {
     try {
       await noteApi.delete(noteId);
+      NOTE_DATA_CACHE.delete(noteId);
       message.success("删除成功");
       useTabsStore.getState().closeTab(noteId);
       useAppStore.getState().bumpNotesRefresh();
@@ -1491,8 +1684,12 @@ function DesktopNoteEditorPage() {
     (restored: string) => {
       setContent(restored);
       setDirty(false);
+      patchCachedNote(noteId, { content: restored });
       // updated_at 等元信息也变了，顺手刷一次；失败不影响正文已恢复
-      void noteApi.get(noteId).then(setNote).catch(() => {});
+      void noteApi.get(noteId).then((fresh) => {
+        setNote(fresh);
+        patchCachedNote(noteId, fresh);
+      }).catch(() => {});
     },
     [noteId],
   );
@@ -1501,6 +1698,7 @@ function DesktopNoteEditorPage() {
     try {
       const isPinned = await noteApi.togglePin(noteId);
       setNote((prev) => (prev ? { ...prev, is_pinned: isPinned } : prev));
+      patchCachedNote(noteId, { is_pinned: isPinned });
       message.success(isPinned ? "已置顶" : "已取消置顶");
     } catch (e) {
       message.error(String(e));
@@ -1518,6 +1716,7 @@ function DesktopNoteEditorPage() {
     try {
       await noteApi.setHidden(noteId, next);
       setNote((prev) => (prev ? { ...prev, is_hidden: next } : prev));
+      patchCachedNote(noteId, { is_hidden: next });
       message.success(next ? "已隐藏（主界面不可见）" : "已取消隐藏");
     } catch (e) {
       message.error(String(e));
@@ -1537,6 +1736,23 @@ function DesktopNoteEditorPage() {
     open: boolean;
     mode: "setup" | "unlock";
   }>({ open: false, mode: "unlock" });
+
+  // keep-alive 后台 tab：切走后收起仅属于本页的浮层。
+  // Antd Modal/Drawer/附件预览都会 portal 到 document.body，不跟随 display:none 隐藏，
+  // 不收起就会悬浮在激活文档之上。
+  useEffect(() => {
+    if (active) return;
+    setHistoryOpen(false);
+    setSlideshowOpen(false);
+    setAiDrawerOpen(false);
+    setPdfPreviewOpen(false);
+    setDisambigOpen(false);
+    setVaultModal((s) => (s.open ? { ...s, open: false } : s));
+    useAttachmentPreviewStore.getState().close();
+    // 隐藏容器里的 contenteditable 若仍持有焦点，键盘输入会落到看不见的编辑器上
+    const ae = document.activeElement as HTMLElement | null;
+    if (ae && editorScrollElRef.current?.contains(ae)) ae.blur();
+  }, [active]);
   /** 加密文档在保险库锁着时只显示解锁面板，不把占位符交给编辑器 */
   const [encLocked, setEncLocked] = useState(false);
   /** 本次打开保险库弹窗是否为了继续切换加密态（解锁成功后自动继续） */
@@ -1569,6 +1785,7 @@ function DesktopNoteEditorPage() {
       setEncLocked(locked);
       savedRef.current = { title: fresh.title, content: fresh.content };
       setNote(fresh);
+      patchCachedNote(noteId, fresh);
       setContent(fresh.content);
       setTitle(fresh.title);
       setDirty(false);
@@ -2073,6 +2290,7 @@ function DesktopNoteEditorPage() {
     try {
       await noteApi.moveToFolder(noteId, folderId);
       setNote((prev) => (prev ? { ...prev, folder_id: folderId } : prev));
+      patchCachedNote(noteId, { folder_id: folderId });
       // 通知侧边栏 NotesPanel 重拉「未分类」+「目标文件夹」文档列表，
       // 否则在编辑器里改完目录，左侧侧边栏对应位置不会出现这条文档
       useAppStore.getState().bumpNotesRefresh();
@@ -2084,6 +2302,8 @@ function DesktopNoteEditorPage() {
   }
 
   function handleTitleChange(val: string) {
+    // 切文档过渡期（编辑器仍显示上一篇）不接受写入，避免把旧内容记到新 id
+    if (ownedNoteIdRef.current !== noteId) return;
     setTitle(val);
     // 只和"已落库版本"比较：blur / 打开思维导图时的无改动回传不应点亮"未保存"
     const nextDirty = val.trim() !== savedRef.current.title;
@@ -2093,13 +2313,16 @@ function DesktopNoteEditorPage() {
   }
 
   function handleContentChange(val: string) {
+    if (ownedNoteIdRef.current !== noteId) return;
     setContent(val);
     const nextDirty = val !== savedRef.current.content;
     setDirty(nextDirty);
     setTabDirty(noteId, nextDirty);
   }
 
-  if (loading) {
+  // 只有「还没显示过任何文档」时才整页 Spin；切 tab 时保持编辑器挂载，
+  // 避免卸载重建（Markdown 重新解析、NodeView/archify 重挂、滚动位置丢失）。
+  if (loading && !note) {
     return (
       <div className="editor-page">
         <div className="flex items-center justify-center flex-1">
@@ -2115,22 +2338,11 @@ function DesktopNoteEditorPage() {
       <div className="editor-topbar">
         {/* 用普通 flex 容器而非 Space：Space 的 .ant-space-item 默认可收缩，
             窗口变窄时「更新于 20 分钟前」会被压成一字一行的竖排。
-            这里让返回按钮 / 保存胶囊不收缩，只有时间文本可截断。 */}
+            这里让保存胶囊不收缩，只有时间文本可截断。 */}
         <div className="editor-topbar__left">
-          <Button
-            icon={<ArrowLeft size={16} />}
-            onClick={() => {
-              // 有历史栈（从 /tasks、/search、/daily 等跳进来）就 back
-              // 否则回文档列表作为默认目的地
-              if (window.history.length > 1) {
-                navigate(-1);
-              } else {
-                navigate("/notes");
-              }
-            }}
-          >
-            返回
-          </Button>
+          {loading && note && (
+            <Spin size="small" style={{ marginRight: 8 }} />
+          )}
           {note && (
             <Text
               type="secondary"
@@ -2258,7 +2470,7 @@ function DesktopNoteEditorPage() {
           </Tooltip>
           <Tooltip
             title={
-              mindMapOpen || graphPanelOpen
+              graphPanelOpen
                 ? "右侧面板打开期间大纲已暂时隐藏（关闭面板后恢复）"
                 : outlineVisible
                   ? "隐藏大纲"
@@ -2269,15 +2481,16 @@ function DesktopNoteEditorPage() {
               type={effectiveOutlineVisible ? "primary" : "default"}
               icon={<ListTree size={16} />}
               onClick={toggleOutline}
-              disabled={mindMapOpen || graphPanelOpen}
+              disabled={graphPanelOpen}
             />
           </Tooltip>
-          <Tooltip title="思维导图（可直接编辑）">
+          <Tooltip title="思维导图（全图页面）">
             <Button
-              icon={<Network size={16} />}
-              onClick={() => {
-                setGraphPanelOpen(false);
-                setMindMapOpen(true);
+              icon={<Sparkles size={16} />}
+              onClick={async () => {
+                if (!Number.isFinite(noteId)) return;
+                if (dirty) await handleSave(true);
+                navigate(`/mindmap?note=${noteId}`);
               }}
             />
           </Tooltip>
@@ -2285,11 +2498,19 @@ function DesktopNoteEditorPage() {
             <Button
               type={graphPanelOpen ? "primary" : "default"}
               icon={<GitBranch size={16} />}
-              title="查看文档图谱"
               onClick={() => {
                 if (!Number.isFinite(noteId)) return;
-                setMindMapOpen(false);
                 setGraphPanelOpen((v) => !v);
+              }}
+            />
+          </Tooltip>
+          <Tooltip title="Archify 框图（独立页面）">
+            <Button
+              icon={<Network size={16} />}
+              onClick={async () => {
+                if (!Number.isFinite(noteId)) return;
+                if (dirty) await handleSave(true);
+                navigate(`/archify?note=${noteId}`);
               }}
             />
           </Tooltip>
@@ -2449,7 +2670,7 @@ function DesktopNoteEditorPage() {
         </Space>
       </div>
 
-      {/* 编辑器 + 思维导图 横向分栏容器（mindMapOpen=true 时变两栏，否则编辑器独占） */}
+      {/* 编辑器 + 右侧图谱横向分栏容器（graphPanelOpen=true 时变两栏，否则编辑器独占） */}
       <div
         style={{
           flex: 1,
@@ -2489,6 +2710,7 @@ function DesktopNoteEditorPage() {
             <Input.TextArea
               value={title}
               onChange={(e) => handleTitleChange(e.target.value)}
+              readOnly={loading}
               placeholder="文档标题"
               variant="borderless"
               className="editor-title"
@@ -2579,7 +2801,7 @@ function DesktopNoteEditorPage() {
               onChange={handleContentChange}
               placeholder="开始写点什么..."
               noteId={noteId}
-              readOnly={viewMode === "read"}
+              readOnly={viewMode === "read" || loading}
               toolbarSlot={toolbarSlotEl}
               onWikiLinkClick={handleWikiLinkClick}
               onAskAi={(selected) => {
@@ -2667,86 +2889,6 @@ function DesktopNoteEditorPage() {
           </aside>
         )}
       </div>
-
-      {/* 思维导图分栏拖拽手柄：6px 宽，col-resize；onMouseDown 进入拖拽态，
-          全局 mousemove 调宽度，mouseup 解绑并落库 */}
-      {mindMapOpen && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="拖动调整思维导图宽度"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            splitterDragRef.current = {
-              startX: e.clientX,
-              startWidth: mindMapWidth,
-              latest: mindMapWidth,
-            };
-            const handleMove = (ev: MouseEvent) => {
-              const ref = splitterDragRef.current;
-              if (!ref) return;
-              // 向左拖 → 导图变宽（鼠标 X 减小）；反之变窄
-              const delta = ref.startX - ev.clientX;
-              const next = Math.max(320, Math.min(1200, ref.startWidth + delta));
-              ref.latest = next;
-              setMindMapWidth(next);
-            };
-            const handleUp = () => {
-              window.removeEventListener("mousemove", handleMove);
-              window.removeEventListener("mouseup", handleUp);
-              const ref = splitterDragRef.current;
-              if (ref) {
-                localStorage.setItem("editor.mindMapWidth", String(ref.latest));
-                splitterDragRef.current = null;
-              }
-            };
-            window.addEventListener("mousemove", handleMove);
-            window.addEventListener("mouseup", handleUp);
-          }}
-          style={{
-            width: 6,
-            cursor: "col-resize",
-            background: "transparent",
-            flexShrink: 0,
-          }}
-          className="hover:bg-blue-500/30 active:bg-blue-500/50 transition-colors"
-        />
-      )}
-
-      {/* 思维导图分栏：仅 mindMapOpen 时挂载 */}
-      {mindMapOpen && (
-        <div
-          style={{
-            width: mindMapWidth,
-            flexShrink: 0,
-            minWidth: 320,
-            height: "100%",
-          }}
-        >
-          <MindMapView
-            open={mindMapOpen}
-            onClose={() => setMindMapOpen(false)}
-            markdown={content}
-            title={title}
-            noteId={Number.isFinite(noteId) ? noteId : null}
-            variant="embed"
-            // 导图里的改动按正常编辑处理：写进编辑器 + 标脏，由自动保存落盘
-            onMarkdownChange={handleContentChange}
-            onTitleChange={handleTitleChange}
-            // 阅读 / 源码 / 加密文档不让导图改正文（和编辑器本身一致），按钮置灰并说明
-            editBlockedReason={
-              note?.is_encrypted
-                ? "加密文档不能编辑导图，先解锁"
-                : viewMode === "read"
-                  ? "阅读模式下不能编辑，先切到「编辑」"
-                  : viewMode === "source"
-                    ? "源码模式下不能在导图里编辑，先切回「编辑」"
-                    : undefined
-            }
-            defaultEditing={mindMapEditDefault}
-          />
-        </div>
-      )}
 
       {/* 文档图谱分栏拖拽手柄 */}
       {graphPanelOpen && (
@@ -3030,8 +3172,8 @@ function DesktopNoteEditorPage() {
         }}
       />
 
-      {/* 文档内附件/三维模型预览：挂在编辑页根部，路由切换时自动卸载 */}
-      <AttachmentPreviewModal />
+      {/* 文档内附件/三维模型预览：仅激活 tab 挂载，避免多份 keep-alive 实例重复弹层 */}
+      {active && <AttachmentPreviewModal />}
     </div>
   );
 }
@@ -3039,7 +3181,64 @@ function DesktopNoteEditorPage() {
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { MobileNoteEditor } from "./MobileNoteEditor";
 
+/**
+ * 桌面端文档 tab 宿主（keep-alive）。
+ *
+ * 每个打开过的 markdown 文档 tab 常驻一个独立的 DesktopNoteEditorPage 实例：
+ * 切 tab 只改路由与显隐（display:none），不重新走 loadData / 不重新解析 Markdown，
+ * TiptapEditor、NodeView、archify 编译结果、撤销历史与滚动位置都保留在各自实例里。
+ * 宿主挂在 AppLayout 层常驻，切到文档列表/其他页面也只隐藏不卸载；
+ * 关闭 tab 时对应实例才卸载（原有卸载兜底保存逻辑继续生效）。
+ */
+export function DesktopEditorTabsHost() {
+  // 由 AppLayout 常驻挂载，不在 notes/:id 路由子树内，故直接从 pathname 解析当前文档
+  const location = useLocation();
+  const routeMatch = /^\/notes\/(\d+)\/?$/.exec(location.pathname);
+  const routeNoteId = routeMatch ? Number(routeMatch[1]) : NaN;
+  const tabs = useTabsStore((s) => s.tabs);
+
+  // 切到已存在的 tab 时同步 tabs store 的 activeId（keep-alive 下不再由 loadData 触发）
+  useEffect(() => {
+    if (!Number.isFinite(routeNoteId)) return;
+    const { tabs: current, activateTab } = useTabsStore.getState();
+    if (current.some((t) => t.id === routeNoteId)) activateTab(routeNoteId);
+  }, [routeNoteId]);
+
+  const mountedIds: number[] = [];
+  const seen = new Set<number>();
+  for (const t of tabs) {
+    if (t.noteType === "whiteboard") continue;
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    mountedIds.push(t.id);
+  }
+  const routeTab = tabs.find((t) => t.id === routeNoteId);
+  if (
+    Number.isFinite(routeNoteId) &&
+    routeTab?.noteType !== "whiteboard" &&
+    !seen.has(routeNoteId)
+  ) {
+    mountedIds.push(routeNoteId);
+  }
+
+  return (
+    <>
+      {mountedIds.map((tid) => {
+        const isActive = tid === routeNoteId;
+        return (
+          <div key={tid} style={{ display: isActive ? undefined : "none" }}>
+            <DesktopNoteEditorPage noteIdOverride={tid} active={isActive} />
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 export default function NoteEditorPage() {
   const isMobile = useIsMobile();
-  return isMobile ? <MobileNoteEditor /> : <DesktopNoteEditorPage />;
+  if (isMobile) return <MobileNoteEditor />;
+  // 桌面端编辑器由 AppLayout 中常驻的 DesktopEditorTabsHost 渲染；
+  // 路由组件本身返回空，避免切到文档列表时整棵编辑器树被卸载。
+  return null;
 }

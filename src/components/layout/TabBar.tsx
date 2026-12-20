@@ -54,6 +54,15 @@ export function TabBar() {
     return tab?.noteType === "whiteboard" ? `/whiteboard/${id}` : `/notes/${id}`;
   }, []);
 
+  /** 返回文档列表时还原上次的查询串（选中的文件夹等），列表状态与 URL 保持一致 */
+  const openNotesList = useCallback(
+    (opts?: { replace?: boolean }) => {
+      const search = useAppStore.getState().notesListLastSearch || "";
+      navigate(`/notes${search}`, opts);
+    },
+    [navigate],
+  );
+
   const handleSelect = useCallback(
     (id: number) => {
       navigate(routeForTab(id));
@@ -73,10 +82,10 @@ export function TabBar() {
       tabRefs.current.delete(id);
       if (isViewing) {
         if (nextActive !== null) navigate(routeForTab(nextActive));
-        else navigate("/notes");
+        else openNotesList();
       }
     },
-    [activeId, closeTab, navigate, location.pathname, routeForTab],
+    [activeId, closeTab, navigate, openNotesList, location.pathname, routeForTab],
   );
 
   const handleClose = useCallback(
@@ -112,10 +121,10 @@ export function TabBar() {
           .getState()
           .sessions.find((item) => item.id === useOfficeStore.getState().activeId);
         if (next) navigate(officePathForFile(next.path, !!next.readOnly));
-        else navigate("/notes");
+        else openNotesList();
       }
     },
-    [currentOfficePath, navigate, onOfficeRoute, removeOfficeSession],
+    [currentOfficePath, navigate, onOfficeRoute, openNotesList, removeOfficeSession],
   );
 
   /** 用户选择"保存并关闭" */
@@ -181,7 +190,7 @@ export function TabBar() {
         location.pathname.startsWith("/whiteboard/");
       closeAllTabs();
       tabRefs.current.clear();
-      if (viewingNote) navigate("/notes");
+      if (viewingNote) openNotesList();
     };
     const hasDirty = tabs.some((t) => t.dirty);
     if (hasDirty) {
@@ -196,7 +205,7 @@ export function TabBar() {
     } else {
       doIt();
     }
-  }, [tabs, closeAllTabs, navigate, location.pathname]);
+  }, [tabs, closeAllTabs, openNotesList, location.pathname]);
 
   if (tabs.length === 0 && officeSessions.length === 0) return null;
 
@@ -236,7 +245,7 @@ export function TabBar() {
       <Tooltip title="文档列表">
         <button
           type="button"
-          onClick={() => navigate("/notes")}
+          onClick={() => openNotesList()}
           style={{
             display: "flex",
             alignItems: "center",

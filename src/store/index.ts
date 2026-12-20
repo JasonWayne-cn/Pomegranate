@@ -576,6 +576,12 @@ interface AppStore {
   /** 笔记列表每页条数（持久化，默认 30，上限 100） */
   notesPageSize: number;
   /**
+   * 会话级：上次停留在文档列表页时的 URL 查询串（形如 `?folder=3`）。
+   * 文档列表已常驻，切到编辑器后 URL 查询被清空；从「文档列表」入口返回时
+   * 用它还原选中的文件夹/查询等状态。不持久化，重启后从空开始。
+   */
+  notesListLastSearch: string;
+  /**
    * 会话级标志（不持久化、不参与 loadFromStore）：本次应用启动是否已执行过"启动收起"。
    * 应用重启（页面重载）后随 store 重建自动归 false，从而每次启动都收起一次。
    * 仅在 notesCollapseFoldersOnStartup 开启时有意义。
@@ -844,6 +850,8 @@ interface AppStore {
   setNotesRowSpacing: (spacing: NotesRowSpacing) => void;
   /** 设置笔记列表每页条数（持久化，自动夹到 1–100） */
   setNotesPageSize: (size: number) => void;
+  /** 记录文档列表页最后的 URL 查询串（会话级） */
+  setNotesListLastSearch: (search: string) => void;
   /** 标记本次会话已执行过"启动收起"（会话级，一次性） */
   markNotesStartupCollapseApplied: () => void;
   /** 启动时从 app_config 拉默认文件夹 / 标签到 store（失败静默） */
@@ -1028,6 +1036,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   notesTreeGuideLines: false,
   notesRowSpacing: NOTES_ROW_SPACING_DEFAULT,
   notesPageSize: NOTES_PAGE_SIZE_DEFAULT,
+  notesListLastSearch: "",
   notesStartupCollapseApplied: false,
   defaultFolderId: null,
   defaultTagIds: [],
@@ -1502,6 +1511,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       notesPageSize: Math.max(1, Math.min(NOTES_PAGE_SIZE_MAX, n)),
     });
   },
+  setNotesListLastSearch: (search) =>
+    set({
+      notesListLastSearch: search
+        ? search.startsWith("?")
+          ? search
+          : `?${search}`
+        : "",
+    }),
   markNotesStartupCollapseApplied: () =>
     set({ notesStartupCollapseApplied: true }),
   loadNoteDefaults: async () => {
