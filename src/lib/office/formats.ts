@@ -48,11 +48,18 @@ export function isEditable(format: OfficeFormat): boolean {
 }
 
 /** 打开某个已会话的 Office 文件对应的路由（供标签栏切换使用）。 */
-export function officePathForFile(path: string, readOnly: boolean): string {
+export function officePathForFile(
+  path: string,
+  readOnly: boolean,
+  noteId?: number,
+): string {
   const params = new URLSearchParams({
     path,
     readonly: readOnly ? "1" : "0",
   });
+  if (noteId != null && Number.isFinite(noteId)) {
+    params.set("note", String(noteId));
+  }
   return `/office?${params.toString()}`;
 }
 
@@ -61,7 +68,10 @@ export function officePathForFile(path: string, readOnly: boolean): string {
  *
  * 外部 PDF/Word/Excel 以只读方式打开，避免误写回源文件。
  */
-export function officePathForSource(sourcePath: string | null | undefined): string | null {
+export function officePathForSource(
+  sourcePath: string | null | undefined,
+  noteId?: number,
+): string | null {
   if (!sourcePath) return null;
   const format = formatOf(sourcePath);
   if (!format) return null;
@@ -71,5 +81,8 @@ export function officePathForSource(sourcePath: string | null | undefined): stri
     readonly: "1",
     t: String(Date.now()),
   });
+  if (noteId != null && Number.isFinite(noteId)) {
+    params.set("note", String(noteId));
+  }
   return `/office?${params.toString()}`;
 }

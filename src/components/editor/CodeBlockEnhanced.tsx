@@ -52,7 +52,7 @@ function isInDiagramPreview(target: EventTarget | Node | null): boolean {
 /** 不属于 lowlight 高亮语言、但在编辑器中有特殊 NodeView 行为的"伪语言" */
 const PSEUDO_LANGUAGES: { value: string; label: string }[] = [
   { value: "mermaid", label: "Mermaid 流程图" },
-  { value: "archify", label: "Archify 框图" },
+  { value: "archify", label: "框图" },
 ];
 
 /** 推荐的常用语言（下拉前 N 项），其余按字母序排在后面 */

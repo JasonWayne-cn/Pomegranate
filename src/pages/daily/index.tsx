@@ -887,15 +887,12 @@ function DesktopDailyPage() {
         </aside>
       </div>
 
-      {/* 链接状态条：与文档编辑器同款，常驻底部不随正文滚动。
-          日记同样支持 [[双链]]，之前只有文档编辑器能看到链接情况，这里补齐。
-          note 为空（当天还没落库）时组件自己返回 null，不占位。 */}
+      {/* 链接状态条：与文档编辑器同款（底部通栏状态栏），常驻页面底部不随正文滚动。
+          note 为空（当天还没落库）时组件仍渲染状态栏但链接计数为空。 */}
       <LinkStatusBar
+        variant="statusbar"
         noteId={note?.id}
         refreshKey={linkRefreshTick}
-        /* 大纲列宽 + 6px 分隔条：状态条据此让出同样的空间，左右沿才对得上卡片 */
-        outlineSpace={outlineVisible ? outlineWidth + 6 : 0}
-        outlinePos={outlineVisible ? outlinePosition : undefined}
         onNavigate={async (id) => {
           await autoSave.flush();
           navigate(`/notes/${id}`);

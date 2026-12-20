@@ -66,7 +66,7 @@ export function ArchifyPreview({
         }}
       >
         <div style={{ fontWeight: 600, color: "#cf1322", marginBottom: 4 }}>
-          Archify 框图解析失败（点击编辑源码）
+          框图解析失败（点击编辑源码）
         </div>
         <pre
           style={{

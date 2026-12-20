@@ -109,10 +109,7 @@ import { officePathForNote } from "@/lib/office/resolveOffice";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
 import { parseMindMap } from "@/components/mindmap/tree";
 import { ArchifyAnalysisBadge } from "@/components/notes/ArchifyAnalysisBadge";
-import {
-  detectArchifyBlocks,
-  summarizeArchifyStatuses,
-} from "@/lib/archifyAnalysis";
+import { detectArchifyBlocks } from "@/lib/archifyAnalysis";
 // AntD 已有 Tag 组件同名，这里给类型起个别名避免冲突
 import type {
   Note,
@@ -795,7 +792,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   const [savedDiagramCountMap, setSavedDiagramCountMap] = useState<
     Record<number, number>
   >({});
-  const [analyzingArchify, setAnalyzingArchify] = useState(false);
   const [keyword, setKeyword] = useState(searchParams.get("keyword") || "");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   /** 列表视图每页条数：持久化在 store（默认 30，上限 100） */
@@ -1494,29 +1490,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     }
   }, []);
 
-  /** 一键分析 Archify 适用性：传入选中文档或当前页 ids */
-  const handleAnalyzeArchify = useCallback(async (ids: number[]) => {
-    const uniq = Array.from(new Set(ids));
-    if (uniq.length === 0) {
-      message.info("当前没有可分析的文档");
-      return;
-    }
-    setAnalyzingArchify(true);
-    try {
-      const statuses = await archifyAnalysisApi.analyze(uniq);
-      setArchifyStatusMap((prev) => {
-        const next = { ...prev };
-        for (const s of statuses) next[s.note_id] = s;
-        return next;
-      });
-      message.success(summarizeArchifyStatuses(statuses));
-    } catch (e) {
-      message.error(`Archify 分析失败: ${e}`);
-    } finally {
-      setAnalyzingArchify(false);
-    }
-  }, []);
-
   /** 批量导出：循环调单条 export，每篇文档会在父目录下生成 `{标题}/` 子目录 */
   const handleExportBatch = useCallback(async (ids: number[]) => {
     if (ids.length === 0) return;
@@ -2054,8 +2027,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           );
           const tip =
             blockCount > 0
-              ? `已有框图（${blockCount} 个）；点击查看该文档的 Archify 框图`
-              : "暂无框图；点击查看该文档的 Archify 框图";
+              ? `已有框图（${blockCount} 个）；点击查看该文档的框图`
+              : "暂无框图；点击查看该文档的框图";
           return (
             <StatusCellButton title={tip} onClick={() => navigate(`/archify?note=${record.id}`)}>
               <Network
@@ -2221,7 +2194,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   );
 
   return (
-    <div className="h-full flex flex-col min-h-0 px-4">
+    <div className="flex-1 flex flex-col min-h-0 px-4">
       {/* 顶部标题栏：文档标题 + 文档图谱 + 子文件夹入口（单行不折行） */}
       <div
         className="flex items-center mb-2 flex-shrink-0 gap-1.5 min-w-0"
@@ -2524,14 +2497,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           >
             发到 AI
           </Button>
-          <Button
-            size="small"
-            icon={<Network size={14} />}
-            loading={analyzingArchify}
-            onClick={() => void handleAnalyzeArchify(selectedIds)}
-          >
-            分析框图
-          </Button>
           <Button size="small" onClick={() => setSelectedIds([])}>
             取消选择
           </Button>
@@ -2557,6 +2522,27 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
           >
             <div className="flex min-w-0 items-center gap-2">
+              <Checkbox
+                checked={
+                  data.items.length > 0 &&
+                  data.items.every((n) => selectedIds.includes(n.id))
+                }
+                indeterminate={
+                  selectedIds.length > 0 &&
+                  !(
+                    data.items.length > 0 &&
+                    data.items.every((n) => selectedIds.includes(n.id))
+                  )
+                }
+                onChange={(e) =>
+                  setSelectedIds(
+                    e.target.checked ? data.items.map((n) => n.id) : [],
+                  )
+                }
+                style={{ fontSize: 12, whiteSpace: "nowrap" }}
+              >
+                全选
+              </Checkbox>
               <span style={{ fontSize: 12, color: token.colorTextSecondary }}>
                 显示
               </span>
@@ -2810,7 +2796,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                     loading={loading}
                     size="small"
                     pagination={false}
-                    sticky
+                    showHeader={false}
                     rowSelection={{
                       selectedRowKeys: selectedIds,
                       onChange: (keys) =>
@@ -2839,7 +2825,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                 loading={loading}
                 size="small"
                 pagination={false}
-                sticky
+                showHeader={false}
                 rowSelection={{
                   selectedRowKeys: selectedIds,
                   onChange: (keys) => setSelectedIds(keys.map((k) => Number(k))),
@@ -2857,8 +2843,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
               />
             )}
           </div>
+          {!searchActive && pagerBar}
         </div>
-        {!searchActive && pagerBar}
         </>
       )}
 
@@ -3194,9 +3180,11 @@ export function DesktopNotesListHost({ active }: { active: boolean }) {
   return (
     <div
       style={{
-        display: active ? undefined : "none",
-        // 撑满 Content 高度，让列表页内部的 flex-1 + overflow-auto 成为唯一滚动容器
-        height: "100%",
+        display: active ? "flex" : "none",
+        flexDirection: "column",
+        // 作为 Content（flex 列）的唯一弹性子项撑满剩余高度，
+        // 让列表页内部滚动区有界、底部统计/分页条贴底
+        flex: active ? 1 : undefined,
         minHeight: 0,
         overflow: "hidden",
       }}

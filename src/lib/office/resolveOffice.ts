@@ -28,5 +28,5 @@ export async function officePathForNote(
       /* 解析失败则按原值尝试 */
     }
   }
-  return officePathForSource(abs);
+  return officePathForSource(abs, note.id);
 }

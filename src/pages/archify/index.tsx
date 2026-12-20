@@ -442,7 +442,7 @@ export default function ArchifyPage() {
             style={{ color: token.colorText }}
           >
             <Network size={15} />
-            Archify 框图
+            框图
             {note ? ` · ${note.title}` : ""}
           </span>
           {blockSources.length > 0 && (
@@ -678,7 +678,7 @@ export default function ArchifyPage() {
                     flexShrink: 0,
                   }}
                 >
-                  Archify 框图 #{block.index}
+                  框图 #{block.index}
                 </div>
                 {block.ir ? (
                   <ArchifySvg ir={block.ir} interactive />
@@ -841,7 +841,7 @@ export default function ArchifyPage() {
           <div className="absolute inset-0 flex items-center justify-center">
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description="该文档暂无 Archify 框图"
+              description="该文档暂无框图"
             >
               <div
                 style={{

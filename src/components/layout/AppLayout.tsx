@@ -689,12 +689,23 @@ export function AppLayout() {
             // popout 窗口用 OS 原生标题栏（decorations:true），顶部 ~32px 被系统占用，
             // 给内容让位，否则编辑器 topbar 会被系统标题栏盖住
             paddingTop: isPluginViewRoute ? 0 : (isPopoutWindow ? 32 : (focusMode ? 0 : 24)),
+            // 文档列表底部（分页条）贴近窗口下边框，对齐 KB 底部风格
+            // 文档列表页白色卡片直接贴近窗口底边，不留缝隙
+            paddingBottom: isPluginViewRoute ? 0 : (focusMode ? 0 : (isNotesListRoute ? 0 : 24)),
             // popout 模式下两侧给一点透气 padding，主窗有 SidePanel/Sider 视觉分隔，
             // popout 内容直接贴窗框看着挤
             paddingLeft: isPopoutWindow ? 16 : undefined,
             paddingRight: isPopoutWindow ? 16 : undefined,
             overflow:
-              isPluginViewRoute || isEditorRoute ? "hidden" : "auto",
+              isPluginViewRoute || isEditorRoute || isNotesListRoute
+                ? "hidden"
+                : "auto",
+            // 文档列表页：Content 作为纵向 flex 容器，让列表页根节点 flex-1 真正撑满剩余高度，
+            // 分页条才能贴底（否则百分比高度链在 flex 项上不可靠）
+            ...(isNotesListRoute && {
+              display: "flex",
+              flexDirection: "column" as const,
+            }),
           }}
         >
           {(isEditorRoute || editorHostActivated) && (

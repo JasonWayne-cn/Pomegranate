@@ -2478,7 +2478,7 @@ function DesktopNoteEditorPage({
               }}
             />
           </Tooltip>
-          <Tooltip title="Archify 框图（独立页面）">
+          <Tooltip title="框图（独立页面）">
             <Button
               icon={<Network size={16} />}
               onClick={async () => {

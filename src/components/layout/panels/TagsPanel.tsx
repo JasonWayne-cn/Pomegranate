@@ -595,7 +595,7 @@ export function TagsPanel() {
 
   return (
     <div
-      className="tags-tree-panel flex flex-col h-full"
+      className="tags-tree-panel flex flex-1 flex-col min-h-0"
       style={{ overflow: "hidden" }}
       onContextMenu={(e) => {
         const t = e.target as HTMLElement;

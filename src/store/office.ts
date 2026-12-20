@@ -19,6 +19,8 @@ export interface OfficeSessionMeta {
   pageCount?: number;
   /** 来自只读挂载：允许编辑但不能保存回原文件 */
   readOnly?: boolean;
+  /** 对应的文档库 note id（从文档库打开时携带），用于跳转思维导图/图谱/框图 */
+  noteId?: number;
 }
 
 export interface RecentFile {

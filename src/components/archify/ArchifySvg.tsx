@@ -313,7 +313,7 @@ export function ArchifySvg({
           wordBreak: "break-word",
         }}
       >
-        <div style={{ fontWeight: 600, marginBottom: 4 }}>Archify 框图渲染失败</div>
+        <div style={{ fontWeight: 600, marginBottom: 4 }}>框图渲染失败</div>
         <div>{error}</div>
       </div>
     );

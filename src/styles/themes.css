@@ -692,6 +692,9 @@ html[data-theme-engine="v4"] .side-panel-enter {
   border-right: 1px solid var(--kb-border-sidebar) !important;
   border-radius: 0 var(--kb-radius-card) var(--kb-radius-card) 0;
   box-shadow: var(--kb-shadow-md);
+  /* 滚动内容（文件树等）必须裁剪在圆角面板内，不能越过右下圆角 */
+  overflow: hidden !important;
+  clip-path: inset(0 round 0 var(--kb-radius-card) var(--kb-radius-card) 0);
 }
 
 /* 卡片：14px 圆角 + 细描边，动效只保留 hover 阴影 */

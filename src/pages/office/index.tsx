@@ -330,7 +330,7 @@ export default function OfficeWorkspacePage() {
     [bump, editor, setActive],
   );
 
-  async function openDocument(pathArg?: string, readOnly = false) {
+  async function openDocument(pathArg?: string, readOnly = false, noteId?: number) {
     let path = pathArg;
     if (!path) {
       const selected = await openDialog({ multiple: false, filters: OFFICE_OPEN_FILTERS });
@@ -399,6 +399,9 @@ export default function OfficeWorkspacePage() {
         existing.status === "ready" &&
         (!live?.pdf || live.pdf.length === 0);
       if (live && existing.status !== "error") {
+        if (noteId != null && existing.noteId !== noteId) {
+          updateSession(existing.id, { noteId });
+        }
         if (useOfficeStore.getState().activeId !== existing.id) {
           activateSession(existing.id);
         }
@@ -423,6 +426,7 @@ export default function OfficeWorkspacePage() {
       dirty: false,
       saving: false,
       readOnly,
+      noteId,
     });
 
     const rt: SessionRuntime = {
@@ -531,6 +535,10 @@ export default function OfficeWorkspacePage() {
   useEffect(() => {
     const path = searchParams.get("path");
     if (!path) return;
+    const rawNote = searchParams.get("note");
+    const parsedNote = rawNote ? Number(rawNote) : NaN;
+    const noteId =
+      Number.isFinite(parsedNote) && parsedNote > 0 ? parsedNote : undefined;
     const state = useOfficeStore.getState();
     const existing = state.sessions.find((item) => item.path === path);
     // 只有 runtime 仍然存活时才能直接激活；离开页面 / HMR 后 runtime 已清空，
@@ -540,10 +548,13 @@ export default function OfficeWorkspacePage() {
       existing.status !== "error" &&
       runtimesRef.current.has(existing.id)
     ) {
+      if (noteId != null && existing.noteId !== noteId) {
+        updateSession(existing.id, { noteId });
+      }
       if (state.activeId !== existing.id) activateSession(existing.id);
       return;
     }
-    void openDocument(path, searchParams.get("readonly") === "1");
+    void openDocument(path, searchParams.get("readonly") === "1", noteId);
     // openDocument / activateSession 每次渲染重建，这里只响应 query 变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
@@ -826,7 +837,7 @@ export default function OfficeWorkspacePage() {
         const state = useOfficeStore.getState();
         const next = state.sessions.find((item) => item.id === state.activeId);
         if (next) {
-          navigate(officePathForFile(next.path, !!next.readOnly), {
+          navigate(officePathForFile(next.path, !!next.readOnly, next.noteId), {
             replace: true,
           });
         } else {
@@ -1910,6 +1921,22 @@ export default function OfficeWorkspacePage() {
           else void editor.redo();
         }}
         onExternal={() => activeMeta && externalOpen(activeMeta)}
+        noteId={activeMeta?.noteId}
+        onOpenMindMap={() => {
+          if (activeMeta?.noteId != null) {
+            navigate(`/mindmap?note=${activeMeta.noteId}`);
+          }
+        }}
+        onOpenGraph={() => {
+          if (activeMeta?.noteId != null) {
+            navigate(`/graph?note=${activeMeta.noteId}`);
+          }
+        }}
+        onOpenArchify={() => {
+          if (activeMeta?.noteId != null) {
+            navigate(`/archify?note=${activeMeta.noteId}`);
+          }
+        }}
       />
 
       {activeMeta?.format === "pptx" && activeMeta.status === "ready" && (

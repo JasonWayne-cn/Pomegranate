@@ -2038,7 +2038,7 @@ export function NotesPanel() {
 
   return (
     <div
-      className="flex flex-col h-full"
+      className="flex flex-1 flex-col min-h-0"
       style={{ overflow: "hidden" }}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -2141,6 +2141,8 @@ export function NotesPanel() {
         className="flex-1 overflow-auto"
         style={{
           minHeight: 0,
+          // 显示区域向上收 5mm，避免文件树滚动内容顶到面板底部圆角
+          marginBottom: "5mm",
           paddingTop: 4,
           // 始终预留滚动条空间——展开未分类后内容超长出现滚动条时，
           // 不会让上方文件夹/标题区的可用宽度突然收缩。WebView2 / Chromium 94+ 原生支持
@@ -2190,7 +2192,7 @@ export function NotesPanel() {
       >
         <div
           data-tour="notes-tree"
-          style={{ padding: "4px 12px 0" }}
+          style={{ padding: "4px 12px 16px" }}
           tabIndex={0}
           onKeyDown={handleTreeKeyDown}
         >

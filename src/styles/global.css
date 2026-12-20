@@ -1374,7 +1374,7 @@ html[data-os="mac"] .app-focus-mode .editor-topbar {
   min-height: 44px;
   padding: 4px 12px;
   border-top: 1px solid var(--kb-border);
-  background: var(--kb-bg-header);
+  background: var(--kb-bg-card);
   border-radius: 0 0 var(--kb-radius-card) var(--kb-radius-card);
 }
 .kb-pager-total {

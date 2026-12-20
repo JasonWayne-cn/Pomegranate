@@ -120,7 +120,7 @@ export function TabBar() {
         const next = useOfficeStore
           .getState()
           .sessions.find((item) => item.id === useOfficeStore.getState().activeId);
-        if (next) navigate(officePathForFile(next.path, !!next.readOnly));
+        if (next) navigate(officePathForFile(next.path, !!next.readOnly, next.noteId));
         else openNotesList();
       }
     },
@@ -422,7 +422,7 @@ export function TabBar() {
             <div
               key={`office-${session.id}`}
               onClick={() =>
-                navigate(officePathForFile(session.path, !!session.readOnly))
+                navigate(officePathForFile(session.path, !!session.readOnly, session.noteId))
               }
               title={session.path}
               style={{
