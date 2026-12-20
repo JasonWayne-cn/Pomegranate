@@ -1515,6 +1515,7 @@ pub fn run() {
             commands::archify_diagram::promote_archify_diagram,
             commands::archify_diagram::rename_archify_diagram,
             commands::archify_diagram::delete_archify_diagram,
+            commands::archify_diagram::count_saved_archify_diagrams,
             // AI Provider 注册表
             commands::ai_provider::list_ai_providers,
             commands::ai_provider::get_active_provider,

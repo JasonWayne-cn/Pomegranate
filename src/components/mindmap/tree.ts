@@ -2,8 +2,9 @@
  * 思维导图的数据层：笔记 Markdown ↔ 节点树，以及编辑操作。全部是纯函数，不碰 DOM。
  *
  * 约定（见 docs/tasks/mindmap-editor-tasks.md）：
- * - 导图就是笔记正文里的「标题 + 嵌套列表」，中心主题 = 笔记标题（不在正文里）
- * - 只有纯大纲（只含标题 / 列表项 / 空行）才允许编辑；其余内容写回会丢，只读
+ * - 导图节点来自笔记正文里的「标题 + 嵌套列表」，中心主题 = 笔记标题（不在正文里）
+ * - 引用 / 段落 / 表格 / 代码块等非大纲块不进入导图，但会原样记录其锚点位置；
+ *   编辑写回时插回原大纲节点之后，不丢内容、也不打乱前后顺序
  * - 写回格式对齐编辑器 tiptap-markdown 的序列化：`-` 无序、紧凑列表、
  *   嵌套缩进 = 父列表标记宽度 + 1（`- ` → 2 空格，`1. ` → 3 空格）。
  *   对齐它是为了写回后编辑器再序列化不产生差异，避免导图 ↔ 编辑器来回改出脏标记
@@ -31,6 +32,17 @@ export interface ParseResult {
   /** 能否在导图里编辑：false 时 reason 说明是哪一行挡住了 */
   editable: boolean;
   reason?: string;
+  /**
+   * 解析时跳过的非大纲块（引用 / 段落 / 表格 / 代码块等），原文保留。
+   * 与 preservedAnchors 一一对应，写回时按锚点插回原位。
+   */
+  preservedBlocks: string[];
+  /**
+   * 每个 preservedBlocks 的锚点节点 id：
+   * - 节点 id：该块原本紧跟在对应大纲节点之后
+   * - null：该块位于大纲最前面
+   */
+  preservedAnchors: (string | null)[];
 }
 
 let idSeq = 0;
@@ -72,12 +84,65 @@ function indentWidth(s: string): number {
 export function parseMindMap(markdown: string, title: string): ParseResult {
   const root: MindNode = { id: newNodeId(), text: title, kind: { type: "root" }, children: [] };
   const stack: { node: MindNode; key: number }[] = [];
-  let editable = true;
-  let reason: string | undefined;
+  const preservedBlocks: string[] = [];
+  const preservedAnchors: (string | null)[] = [];
+  /** 最近解析的大纲节点 id；非大纲块挂到它后面，null = 大纲最前面 */
+  let lastNodeId: string | null = null;
+  let rawLines: string[] = [];
+  let rawAnchor: string | null = null;
+  let rawActive = false;
+
+  const pushBlock = (lines: string[], anchor: string | null) => {
+    const text = lines.join("\n").replace(/\s+$/, "");
+    if (!text.trim()) return;
+    preservedBlocks.push(text);
+    preservedAnchors.push(anchor);
+  };
+  const flushRaw = () => {
+    if (!rawActive) return;
+    pushBlock(rawLines, rawAnchor);
+    rawLines = [];
+    rawActive = false;
+  };
+
+  /** 任意围栏代码块起始行（三个反引号 / 三个波浪号，≤3 前导空格，反引号 info 里不能有反引号） */
+  const fenceOpen = (line: string): { char: string; len: number } | null => {
+    const m = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) return null;
+    const marks = m[2];
+    const info = m[3].trim();
+    if (marks[0] === "`" && info.includes("`")) return null;
+    return { char: marks[0], len: marks.length };
+  };
 
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
-  for (const line of lines) {
-    if (!line.trim() || BLANK_HTML_RE.test(line)) continue;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || BLANK_HTML_RE.test(line)) {
+      flushRaw();
+      continue;
+    }
+
+    // 代码块（含 archify 框图块）：整块按原文保留，不解析里面的标题/列表
+    const fence = fenceOpen(line);
+    if (fence) {
+      flushRaw();
+      const blockLines = [line];
+      let closed = false;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const l = lines[j];
+        blockLines.push(l);
+        const close = /^( {0,3})(`{3,}|~{3,})\s*$/.exec(l);
+        if (close && close[2][0] === fence.char && close[2].length >= fence.len) {
+          i = j;
+          closed = true;
+          break;
+        }
+      }
+      if (!closed) i = lines.length - 1;
+      pushBlock(blockLines, lastNodeId);
+      continue;
+    }
 
     let node: MindNode | null = null;
     let key = 0;
@@ -100,22 +165,31 @@ export function parseMindMap(markdown: string, title: string): ParseResult {
         children: [],
       };
     } else {
-      // 段落、表格、引用、代码块……导图里放不下，标记只读但继续解析，让只读视图仍能看大纲
-      if (editable) {
-        editable = false;
-        const preview = line.trim();
-        reason = `正文里有不是标题或列表的内容（如「${preview.length > 20 ? `${preview.slice(0, 20)}…` : preview}」），在导图里编辑会丢掉这些内容`;
+      // 段落、表格、引用、HTML 等非大纲内容：先攒成原文块，遇到空行 / 大纲行时落块
+      if (!rawActive) {
+        rawActive = true;
+        rawAnchor = lastNodeId;
+        rawLines = [];
       }
+      rawLines.push(line);
       continue;
     }
 
+    flushRaw();
     while (stack.length && stack[stack.length - 1].key >= key) stack.pop();
     const parent = stack.length ? stack[stack.length - 1].node : root;
     parent.children.push(node);
     stack.push({ node, key });
+    lastNodeId = node.id;
   }
+  flushRaw();
 
-  return { root, editable, reason };
+  return {
+    root,
+    editable: true,
+    preservedBlocks,
+    preservedAnchors,
+  };
 }
 
 /** 同级里先输出列表项、再输出子标题：Markdown 里标题之后的列表会归到那个标题下，顺序反了重新解析会挂错父节点 */
@@ -130,49 +204,118 @@ function oneLine(text: string): string {
   return text.replace(/\s*\n\s*/g, " ");
 }
 
-/** 输出一组同级列表项（含其子孙），indent 为本组的缩进前缀 */
-function emitItems(items: MindNode[], indent: string, out: string[]) {
-  let ordinal = 0;
-  for (const n of items) {
-    if (n.kind.type !== "item") continue;
-    ordinal = n.kind.ordered ? ordinal + 1 : 0;
-    const marker = n.kind.ordered ? `${ordinal}.` : "-";
-    const task = n.kind.task === null ? "" : n.kind.task ? "[x] " : "[ ] ";
-    out.push(`${indent}${marker} ${task}${oneLine(n.text)}`.trimEnd());
-    const childIndent = indent + " ".repeat(marker.length + 1);
-    // 列表项下只会有列表项（adaptKind 保证），标题混进来也按列表项输出
-    emitItems(
-      n.children.map((c) => (c.kind.type === "item" ? c : { ...c, kind: { type: "item", ordered: false, task: null } })),
-      childIndent,
-      out,
-    );
-  }
-}
-
 /**
  * 节点树 → 笔记 Markdown（中心主题不输出，它是笔记标题）。
  * 块之间空一行：标题、整段列表各算一块。
+ *
+ * preservedBlocks 配合 preservedAnchors 插回原位置：
+ * - 锚点 null → 放在大纲最前面
+ * - 锚点节点 id → 紧跟该节点所在的块之后（若节点已被删除，则兜底追加到文末，内容不丢）
+ * - 未传 preservedAnchors 时保持旧行为：全部追加到文末
  */
-export function serializeMindMap(root: MindNode): string {
+export function serializeMindMap(
+  root: MindNode,
+  preservedBlocks: string[] = [],
+  preservedAnchors?: (string | null)[],
+): string {
+  const leading: string[] = [];
+  const trailing: string[] = [];
+  const rawItems: { text: string; anchor: string | null; idx: number }[] = [];
+  preservedBlocks.forEach((b, idx) => {
+    const text = b.replace(/\r\n?/g, "\n").replace(/\s+$/, "");
+    if (!text) return;
+    if (!preservedAnchors) {
+      rawItems.push({ text, anchor: "__END__", idx });
+      return;
+    }
+    const anchor = preservedAnchors[idx] ?? null;
+    if (anchor == null) leading.push(text);
+    else rawItems.push({ text, anchor, idx });
+  });
+  // 保留原出现顺序
+  rawItems.sort((a, b) => a.idx - b.idx);
+  const consumed = new Set<number>();
+
+  const takeRawFor = (ids: Set<string>): string[] => {
+    const out: string[] = [];
+    for (const item of rawItems) {
+      if (item.anchor && item.anchor !== "__END__" && ids.has(item.anchor) && !consumed.has(item.idx)) {
+        consumed.add(item.idx);
+        out.push(item.text);
+      }
+    }
+    return out;
+  };
+  const subtreeIds = (node: MindNode): Set<string> => {
+    const ids = new Set<string>();
+    const walkIds = (n: MindNode) => {
+      ids.add(n.id);
+      n.children.forEach(walkIds);
+    };
+    walkIds(node);
+    return ids;
+  };
+
   const blocks: string[] = [];
+
+  function emitItems(items: MindNode[], indent: string, out: string[], ordinalState: { n: number }) {
+    for (const n of items) {
+      if (n.kind.type !== "item") continue;
+      ordinalState.n = n.kind.ordered ? ordinalState.n + 1 : 0;
+      const marker = n.kind.ordered ? `${ordinalState.n}.` : "-";
+      const task = n.kind.task === null ? "" : n.kind.task ? "[x] " : "[ ] ";
+      out.push(`${indent}${marker} ${task}${oneLine(n.text)}`.trimEnd());
+      const childIndent = indent + " ".repeat(marker.length + 1);
+      emitItems(
+        n.children.map((c) => (c.kind.type === "item" ? c : { ...c, kind: { type: "item", ordered: false, task: null } })),
+        childIndent,
+        out,
+        { n: 0 },
+      );
+    }
+  }
 
   function walk(children: MindNode[]) {
     const ordered = orderedForOutput(children);
     const items = ordered.filter((c) => c.kind.type === "item");
     if (items.length) {
-      const out: string[] = [];
-      emitItems(items, "", out);
-      blocks.push(out.join("\n"));
+      // 按原始顺序逐项输出；若某项子树挂着非大纲块，在该项后断开列表块插回原文块
+      let current: string[] = [];
+      const ordinalState = { n: 0 };
+      const flushItems = () => {
+        if (current.length) {
+          blocks.push(current.join("\n"));
+          current = [];
+        }
+      };
+      for (const item of items) {
+        emitItems([item], "", current, ordinalState);
+        const raw = takeRawFor(subtreeIds(item));
+        if (raw.length) {
+          flushItems();
+          blocks.push(...raw);
+        }
+      }
+      flushItems();
     }
     for (const c of ordered) {
       if (c.kind.type !== "heading") continue;
       blocks.push(`${"#".repeat(c.kind.level)} ${oneLine(c.text)}`.trimEnd());
+      const direct = takeRawFor(new Set([c.id]));
+      if (direct.length) blocks.push(...direct);
       walk(c.children);
     }
   }
 
   walk(root.children);
-  return blocks.length ? `${blocks.join("\n\n")}\n` : "";
+  // 被删除节点 / __END__ 兜底：追加到文末，保证内容不丢
+  for (const item of rawItems) {
+    if (!consumed.has(item.idx)) trailing.push(item.text);
+  }
+
+  const all = [...leading, ...blocks, ...trailing];
+  if (all.length === 0) return "";
+  return `${all.join("\n\n")}\n`;
 }
 
 // ─── 查找 ───────────────────────────────────────

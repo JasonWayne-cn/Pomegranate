@@ -68,6 +68,7 @@ import {
   moduleConfigApi,
   llmGraphApi,
   archifyAnalysisApi,
+  archifyDiagramApi,
   mountApi,
   pdfApi,
   searchApi,
@@ -106,9 +107,9 @@ import { createBlankAndOpen } from "@/lib/noteCreator";
 import { startAiChatWithNotes } from "@/lib/aiAttach";
 import { officePathForNote } from "@/lib/office/resolveOffice";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
+import { parseMindMap } from "@/components/mindmap/tree";
 import { ArchifyAnalysisBadge } from "@/components/notes/ArchifyAnalysisBadge";
 import {
-  archifyDiagramLabel,
   detectArchifyBlocks,
   summarizeArchifyStatuses,
 } from "@/lib/archifyAnalysis";
@@ -790,6 +791,10 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   const [archifyStatusMap, setArchifyStatusMap] = useState<
     Record<number, ArchifyAnalysisStatus>
   >({});
+  /** 当前页文档已保存的独立框图数量（note_id -> count） */
+  const [savedDiagramCountMap, setSavedDiagramCountMap] = useState<
+    Record<number, number>
+  >({});
   const [analyzingArchify, setAnalyzingArchify] = useState(false);
   const [keyword, setKeyword] = useState(searchParams.get("keyword") || "");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
@@ -1361,6 +1366,11 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             setArchifyStatusMap(map);
           } catch {
             setArchifyStatusMap({});
+          }
+          try {
+            setSavedDiagramCountMap(await archifyDiagramApi.counts(ids));
+          } catch {
+            setSavedDiagramCountMap({});
           }
         }
       } catch (e) {
@@ -2001,9 +2011,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         },
       },
       {
-        title: "LLM",
+        title: "图谱",
         key: "llm_graph",
-        width: 86,
+        width: 76,
         render: (_: unknown, record: Note) => {
           const st = llmStatusMap[record.id];
           const failed = st?.status === "failed";
@@ -2031,75 +2041,65 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       {
         title: "框图",
         key: "archify_block",
-        width: 126,
+        width: 44,
+        align: "center" as const,
         render: (_: unknown, record: Note) => {
           const st = archifyStatusMap[record.id];
           const liveBlocks = detectArchifyBlocks(record.content);
+          // 正文内嵌 archify 代码块 / 分析缓存 / 独立保存的框图 任一存在即算「有框图」
           const blockCount = Math.max(
             liveBlocks,
             st?.has_archify ? st.archify_block_count : 0,
+            savedDiagramCountMap[record.id] ?? 0,
           );
-          const stale = !!st?.is_stale;
-          const recommended = st?.suitability === "recommended";
-          const maybe = st?.suitability === "maybe";
-          const firstType = st?.suggested_types?.[0]?.diagram_type;
-          const typeLabel = firstType ? archifyDiagramLabel(firstType) : "";
-          const tagText =
-            blockCount > 0
-              ? stale
-                ? "框图·旧"
-                : blockCount > 1
-                  ? `框图×${blockCount}`
-                  : "有框图"
-              : recommended
-                ? `可做图${typeLabel ? `·${typeLabel}` : ""}`
-                : maybe
-                  ? `可试${typeLabel ? `·${typeLabel}` : ""}`
-                  : "框图";
           const tip =
             blockCount > 0
-              ? `已包含 ${blockCount} 个 archify 代码块；点击查看该文档的 Archify 框图`
-              : recommended || maybe
-                ? `建议图型：${(st?.suggested_types ?? [])
-                    .map((t) => `${archifyDiagramLabel(t.diagram_type)}(${t.score})`)
-                    .join("、")}；点击查看该文档的 Archify 框图`
-                : "点击查看该文档的 Archify 框图（无内嵌框图时会给出空态引导）";
+              ? `已有框图（${blockCount} 个）；点击查看该文档的 Archify 框图`
+              : "暂无框图；点击查看该文档的 Archify 框图";
           return (
             <StatusCellButton title={tip} onClick={() => navigate(`/archify?note=${record.id}`)}>
-              <Network size={12} />
-              <Tag
-                color={
-                  blockCount > 0
-                    ? stale
-                      ? "gold"
-                      : "green"
-                    : recommended
-                      ? "blue"
-                      : maybe
-                        ? "gold"
-                        : "default"
-                }
-                style={STATUS_CELL_TAG_STYLE}
-              >
-                {tagText}
-              </Tag>
+              <Network
+                size={14}
+                style={{
+                  color:
+                    blockCount > 0
+                      ? token.colorSuccess
+                      : token.colorTextQuaternary,
+                }}
+              />
             </StatusCellButton>
           );
         },
       },
       {
-        title: "思维导图",
+        title: "导图",
         key: "mindmap_entry",
-        width: 104,
-        render: (_: unknown, record: Note) => (
-          <StatusCellButton
-            title="查看该文档的思维导图"
-            onClick={() => navigate(`/mindmap?note=${record.id}`)}
-          >
-            <Sparkles size={12} />
-            <Tag style={STATUS_CELL_TAG_STYLE}>思维导图</Tag>
-          </StatusCellButton>
-        ),
+        width: 44,
+        align: "center" as const,
+        render: (_: unknown, record: Note) => {
+          const hasMindMap =
+            parseMindMap(record.content ?? "", record.title ?? "").root.children
+              .length > 0;
+          return (
+            <StatusCellButton
+              title={
+                hasMindMap
+                  ? "查看该文档的思维导图"
+                  : "该文档暂无标题 / 列表结构可生成导图；点击查看"
+              }
+              onClick={() => navigate(`/mindmap?note=${record.id}`)}
+            >
+              <Sparkles
+                size={14}
+                style={{
+                  color: hasMindMap
+                    ? token.colorSuccess
+                    : token.colorTextQuaternary,
+                }}
+              />
+            </StatusCellButton>
+          );
+        },
       },
       {
         title: "目录",
@@ -2141,7 +2141,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         ),
       },
     ],
-    [navigate, token.colorWarning, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, llmStatusMap, archifyStatusMap],
+    [navigate, token.colorWarning, token.colorSuccess, token.colorTextQuaternary, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, llmStatusMap, archifyStatusMap, savedDiagramCountMap],
   );
 
   // 时间线分组（缓存）
@@ -2189,6 +2189,36 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     graphStatus && graphStatusMeta
       ? `文档图谱 · ${graphStatusMeta.label}（共 ${graphStatus.total} 篇：已建 ${graphStatus.built}，部分 ${graphStatus.partial}，待更新 ${graphStatus.stale}，失败 ${graphStatus.failed}）`
       : "文档图谱";
+
+  /** 分页条：三种视图共用，固定在页面底部（参照 KB：列表滚动、分页条不动） */
+  const pagerBar = (
+    <div className="kb-pager">
+      <span className="kb-pager-total">
+        共 <b>{data.total}</b> 篇 · 第 {data.page} /{" "}
+        {Math.max(1, Math.ceil(data.total / data.page_size))} 页
+      </span>
+      <Pagination
+        current={data.page}
+        pageSize={data.page_size}
+        total={data.total}
+        // 时间线固定每页 50 条（按日期分组需要一屏多看几天），不提供条数切换
+        showSizeChanger={viewMode !== "timeline"}
+        pageSizeOptions={["12", "20", "30", "50", "100"]}
+        onChange={(page, size) => {
+          setSelectedIds([]);
+          if (size !== listPageSize) {
+            // 改了每页条数 → 同步 state；loadNotes 用 override 立即生效，
+            // 不依赖 useCallback 重建后才生效（否则会闪一次旧 size）
+            setListPageSize(size);
+            loadNotes(page, undefined, size);
+          } else {
+            loadNotes(page);
+          }
+        }}
+        size="small"
+      />
+    </div>
+  );
 
   return (
     <div className="h-full flex flex-col min-h-0 px-4">
@@ -2510,6 +2540,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
 
       {/* 列表视图：表格 + 分页条共享同一个白色卡片，短列表底下不再露出页面背景 */}
       {viewMode === "list" && (
+        <>
         <div
           className="flex-1 flex flex-col min-h-0 notes-list-flat"
           style={{
@@ -2826,33 +2857,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
               />
             )}
           </div>
-          {!searchActive && (
-          <div
-            className="flex-shrink-0 flex justify-end items-center px-3 py-2"
-          >
-            <Pagination
-              current={data.page}
-              pageSize={data.page_size}
-              total={data.total}
-              showTotal={(total) => `共 ${total} 篇`}
-              showSizeChanger
-              pageSizeOptions={["12", "20", "30", "50", "100"]}
-              onChange={(page, size) => {
-                setSelectedIds([]);
-                if (size !== listPageSize) {
-                  // 改了每页条数 → 同步 state；loadNotes 用 override 立即生效，
-                  // 不依赖 useCallback 重建后才生效（否则会闪一次旧 size）
-                  setListPageSize(size);
-                  loadNotes(page, undefined, size);
-                } else {
-                  loadNotes(page);
-                }
-              }}
-              size="small"
-            />
-          </div>
-          )}
         </div>
+        {!searchActive && pagerBar}
+        </>
       )}
 
       {/* 卡片视图（虚拟滚动） */}
@@ -2871,7 +2878,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
               <div
                 ref={cardContainerRef}
                 style={{
-                  height: Math.min(cardRows.length * 182, 600),
+                  flex: 1,
+                  minHeight: 0,
                   overflow: "auto",
                 }}
               >
@@ -3032,22 +3040,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                 </div>
               </div>
 
-              {data.total > data.page_size && (
-                <div className="flex justify-center mt-4">
-                  <Button disabled={data.page <= 1} onClick={() => loadNotes(data.page - 1)}>
-                    上一页
-                  </Button>
-                  <Text className="mx-4" style={{ lineHeight: "32px" }}>
-                    {data.page} / {Math.ceil(data.total / data.page_size)}
-                  </Text>
-                  <Button
-                    disabled={data.page >= Math.ceil(data.total / data.page_size)}
-                    onClick={() => loadNotes(data.page + 1)}
-                  >
-                    下一页
-                  </Button>
-                </div>
-              )}
+              {pagerBar}
             </>
           ) : (
             <EmptyState
@@ -3071,7 +3064,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           {loading ? (
             <Card loading style={{ height: 200 }} />
           ) : data.items.length > 0 ? (
-            <div className="pl-2">
+            <>
+            <div className="pl-2 flex-1 min-h-0 overflow-auto">
               {Array.from(dateGroups.entries()).map(([date, notes]) => (
                 <div key={date} className="mb-5">
                   <div
@@ -3136,6 +3130,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                 </div>
               ))}
             </div>
+            {pagerBar}
+            </>
           ) : (
             <EmptyState
               description="暂无文档"
@@ -3196,7 +3192,15 @@ import { MobileNotes } from "./MobileNotes";
  */
 export function DesktopNotesListHost({ active }: { active: boolean }) {
   return (
-    <div style={{ display: active ? undefined : "none" }}>
+    <div
+      style={{
+        display: active ? undefined : "none",
+        // 撑满 Content 高度，让列表页内部的 flex-1 + overflow-auto 成为唯一滚动容器
+        height: "100%",
+        minHeight: 0,
+        overflow: "hidden",
+      }}
+    >
       <DesktopNoteListPage active={active} />
     </div>
   );

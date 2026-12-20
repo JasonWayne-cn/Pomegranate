@@ -21,6 +21,8 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 // 编辑器依赖 TipTap（vendor-editor），移动端冷启动不应提前加载
 const NoteEditorPage = lazy(() => import("@/pages/notes/editor"));
 const GraphPage = lazy(() => import("@/pages/graph"));
+const ArchifyPage = lazy(() => import("@/pages/archify"));
+const MindMapPage = lazy(() => import("@/pages/mindmap"));
 const AiChatPage = lazy(() => import("@/pages/ai"));
 const MobileAiChat = lazy(() => import("@/pages/ai/MobileAiChat").then(m => ({ default: m.MobileAiChat })));
 const MobileTaskDetail = lazy(() => import("@/pages/tasks/MobileTaskDetail").then(m => ({ default: m.MobileTaskDetail })));
@@ -168,6 +170,8 @@ const router = createHashRouter([
       { path: "hidden", element: <LazyPage><HiddenPage /></LazyPage> },
       { path: "daily", element: <DailyPage /> },
       { path: "graph", element: <LazyPage><GraphPage /></LazyPage> },
+      { path: "archify", element: <LazyPage><ArchifyPage /></LazyPage> },
+      { path: "mindmap", element: <LazyPage><MindMapPage /></LazyPage> },
       { path: "ai", element: <LazyPage><AiChatPage /></LazyPage> },
       { path: "prompts", element: <LazyPage><PromptsPage /></LazyPage> },
       { path: "push", element: <LazyPage><PushPage /></LazyPage> },

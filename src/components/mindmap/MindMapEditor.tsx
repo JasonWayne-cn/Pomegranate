@@ -129,7 +129,17 @@ export const MindMapEditor = forwardRef<MindMapEditorHandle, Props>(function Min
   const { token } = antdTheme.useToken();
   const keyboardInset = useKeyboardInset();
 
-  const [root, setRoot] = useState<MindNode>(() => parseMindMap(markdown, title).root);
+  const initialParsedRef = useRef<ReturnType<typeof parseMindMap> | null>(null);
+  if (!initialParsedRef.current) {
+    initialParsedRef.current = parseMindMap(markdown, title);
+  }
+  const initialParsed = initialParsedRef.current;
+  const [root, setRoot] = useState<MindNode>(() => initialParsed.root);
+  /** 解析时跳过的非大纲块（引用/段落/表格/代码块等）及锚点：编辑写回时插回原位置 */
+  const preservedRef = useRef({
+    blocks: initialParsed.preservedBlocks,
+    anchors: initialParsed.preservedAnchors,
+  });
   const [selectedId, setSelectedId] = useState<string>(() => root.id);
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [sizes, setSizes] = useState<Map<string, Size>>(() => new Map());
@@ -173,7 +183,11 @@ export const MindMapEditor = forwardRef<MindMapEditorHandle, Props>(function Min
 
   const scheduleEmit = useCallback(
     (next: MindNode) => {
-      const md = serializeMindMap(next);
+      const md = serializeMindMap(
+        next,
+        preservedRef.current.blocks,
+        preservedRef.current.anchors,
+      );
       lastEmitted.current = md;
       pendingEmit.current = md;
       if (emitTimer.current != null) window.clearTimeout(emitTimer.current);
@@ -194,7 +208,12 @@ export const MindMapEditor = forwardRef<MindMapEditorHandle, Props>(function Min
   useEffect(() => {
     if (markdown === lastEmitted.current) return;
     lastEmitted.current = markdown;
-    const next = parseMindMap(markdown, rootRef.current.text).root;
+    const parsed = parseMindMap(markdown, rootRef.current.text);
+    preservedRef.current = {
+      blocks: parsed.preservedBlocks,
+      anchors: parsed.preservedAnchors,
+    };
+    const next = parsed.root;
     undoStack.current = [];
     redoStack.current = [];
     setEditing(null);

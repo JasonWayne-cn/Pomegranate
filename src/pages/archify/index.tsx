@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, Dropdown, Empty, Input, Modal, Popconfirm, Space, Spin, Tag, Tooltip, message, theme as antdTheme } from "antd";
-import { ArrowLeft, ChevronDown, Network, RefreshCw } from "lucide-react";
+import { ArrowLeft, ChevronDown, Lightbulb, Network, RefreshCw } from "lucide-react";
 import { noteApi, archifyAnalysisApi, archifyDiagramApi } from "@/lib/api";
 import type { ArchifyAnalysisStatus, ArchifyDiagram, Note } from "@/types";
 import { ArchifySvg } from "@/components/archify/ArchifySvg";
@@ -59,6 +59,7 @@ export default function ArchifyPage() {
   } | null>(null);
   const [generatedError, setGeneratedError] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
   const [savingDiagram, setSavingDiagram] = useState(false);
 
   /** 已保存的独立框图（note_archify_diagrams，不写入原文档正文） */
@@ -388,6 +389,26 @@ export default function ArchifyPage() {
   const canGenerate =
     note != null && note.note_type !== "whiteboard" && !note.is_encrypted;
 
+  /** 本地规则计算当前文档的框图适用性与建议图型（不调用 AI） */
+  async function handleAnalyzeArchify() {
+    if (noteId == null || analyzing) return;
+    setAnalyzing(true);
+    try {
+      const statuses = await archifyAnalysisApi.analyze([noteId]);
+      const status = statuses[0] ?? null;
+      setAnalysisStatus(status);
+      const top = (status?.suggested_types ?? [])
+        .slice(0, 3)
+        .map((t) => `${archifyDiagramLabel(t.diagram_type)}(${t.score})`)
+        .join("、");
+      message.success(top ? `分析完成：${top}` : "分析完成：未发现明显的框图结构信号");
+    } catch (e) {
+      message.error(`分析框图失败: ${e}`);
+    } finally {
+      setAnalyzing(false);
+    }
+  }
+
   return (
     <div className="flex flex-col h-full">
       <div
@@ -431,6 +452,26 @@ export default function ArchifyPage() {
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {noteId != null && canGenerate && (
+            <Tooltip
+              title={
+                <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                  本地规则计算（不调用 AI）：根据标题层级、代码块、表格、
+                  步骤/接口/实体等关键词信号统计各图型得分，给出最多 3 个建议图型；
+                  结果缓存在本地，正文变化后需重新分析。
+                </div>
+              }
+            >
+              <Button
+                size="small"
+                icon={<Lightbulb size={14} />}
+                loading={analyzing}
+                onClick={() => void handleAnalyzeArchify()}
+              >
+                分析框图
+              </Button>
+            </Tooltip>
+          )}
           {noteId != null && canGenerate && (
             <Space.Compact size="small">
               <Button
@@ -831,6 +872,26 @@ export default function ArchifyPage() {
                 )}
               </div>
               <Space size={8} wrap style={{ justifyContent: "center" }}>
+                {canGenerate && (
+                  <Tooltip
+                    title={
+                      <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                        本地规则计算（不调用 AI）：根据标题层级、代码块、表格、
+                        步骤/接口/实体等关键词信号统计各图型得分，给出最多 3 个建议图型；
+                        结果缓存在本地，正文变化后需重新分析。
+                      </div>
+                    }
+                  >
+                    <Button
+                      size="small"
+                      icon={<Lightbulb size={14} />}
+                      loading={analyzing}
+                      onClick={() => void handleAnalyzeArchify()}
+                    >
+                      分析框图
+                    </Button>
+                  </Tooltip>
+                )}
                 {canGenerate &&
                   (suggestedTypes.length > 0 ? (
                     suggestedTypes.slice(0, 3).map((t, idx) => (

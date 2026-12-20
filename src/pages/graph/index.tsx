@@ -17,12 +17,12 @@ import {
   ExternalLink,
   Crosshair,
   ArrowLeft,
+  Network,
   X as XIcon,
 } from "lucide-react";
 import { Graph } from "@antv/g6";
 import { linkApi, llmGraphApi, noteApi, tagApi, folderApi } from "@/lib/api";
 import { contentToPreview } from "@/lib/utils";
-import { GraphArchifyView } from "@/components/graph/GraphArchifyView";
 import type {
   GraphData,
   LlmGraphData,
@@ -94,10 +94,6 @@ export default function GraphPage() {
   const [extracting, setExtracting] = useState(false);
   const [progress, setProgress] = useState<LlmGraphProgress | null>(null);
   const [layout, setLayout] = useState<string>("d3-force");
-  /** 图谱展示形态：G6 力导向图谱 / Archify 静态框图（补充模式） */
-  const [viewMode, setViewMode] = useState<"graph" | "block">("graph");
-  /** 框图模式「定位」请求：nonce 变化触发 ArchifySvg 居中目标节点 */
-  const [blockFocus, setBlockFocus] = useState<{ nodeId: string; nonce: number } | null>(null);
   /** 单击节点后的卡片（G6 画布右上角浮层） */
   const [selected, setSelected] = useState<SelectedNode | null>(null);
   const [noteExtra, setNoteExtra] = useState<NoteExtra | null>(null);
@@ -328,9 +324,8 @@ export default function GraphPage() {
     }
   }
 
-  // 渲染图谱（仅 G6 模式；框图模式走 GraphArchifyView）
+  // 渲染图谱
   useEffect(() => {
-    if (viewMode !== "graph") return;
     const active = mode === "llm" ? llmData : graphData;
     if (!containerRef.current || !active || active.nodes.length === 0) {
       return;
@@ -645,41 +640,7 @@ export default function GraphPage() {
         graphRef.current = null;
       }
     };
-  }, [graphData, llmData, mode, layout, token, viewMode]);
-
-  /** 框图模式「定位」：把目标节点居中并高亮 */
-  function focusBlockNode(componentId: string) {
-    setBlockFocus({ nodeId: componentId, nonce: Date.now() });
-  }
-
-  /** 框图模式点击节点：复用 G6 单击的卡片逻辑（componentId: e<id> / n<id> / f<id>） */
-  function handleBlockNodeClick(componentId: string) {
-    if (mode === "llm") {
-      const entity = llmData?.nodes.find((n) => `e${n.id}` === componentId);
-      if (!entity) return;
-      setSelected({
-        kind: "entity",
-        gid: componentId,
-        id: entity.id,
-        name: entity.name,
-        entityType: entity.entity_type,
-        description: entity.description,
-        noteIds: entity.note_ids,
-        degree: entity.degree,
-      });
-      return;
-    }
-    const node = graphData?.nodes.find(
-      (n) => (n.node_type === "folder" ? "f" : "n") + n.id === componentId,
-    );
-    if (!node) return;
-    if (node.node_type === "note") {
-      setSelected({ kind: "note", gid: componentId, id: node.id, title: node.title });
-      void loadNoteExtra(node.id);
-    } else {
-      setSelected({ kind: "folder", gid: componentId, id: node.id, title: node.title });
-    }
-  }
+  }, [graphData, llmData, mode, layout, token]);
 
   /** 返回文档：单篇回编辑器，文件夹保持上下文，全库回列表 */
   function backToDocs() {
@@ -729,14 +690,45 @@ export default function GraphPage() {
     return parts.join(" · ");
   }, [nodeCount, edgeCount, mode, llmSourceHint, folderId, noteId]);
 
+  const headerBar = (right?: React.ReactNode) => (
+    <div
+      className="flex items-center justify-between px-4 py-2 shrink-0 kb-surface"
+      style={{
+        borderBottom: `1px solid ${token.colorBorderSecondary}`,
+        background: token.colorBgContainer,
+      }}
+    >
+      <div className="flex items-center gap-3 min-w-0">
+        <Button
+          size="small"
+          icon={<ArrowLeft size={14} />}
+          onClick={backToDocs}
+        >
+          {noteId != null ? "返回文档" : "返回列表"}
+        </Button>
+        <Tooltip title={scopeDetail}>
+          <span
+            className="inline-flex items-center gap-1.5 text-sm font-semibold truncate"
+            style={{ color: token.colorText }}
+          >
+            <Network size={15} />
+            文档图谱
+            {noteId != null
+              ? ` · ${llmData?.note_titles[0] ?? `#${noteId}`}`
+              : folderId != null
+                ? ` · ${scopeLabel}`
+                : ""}
+          </span>
+        </Tooltip>
+      </div>
+      {right && <div className="flex items-center gap-2 shrink-0">{right}</div>}
+    </div>
+  );
+
   if (loading) {
     return (
       <div className="flex flex-col h-full">
-        <div className="px-4 py-2 shrink-0">
-          <Button size="small" icon={<ArrowLeft size={14} />} onClick={backToDocs}>
-            返回文档
-          </Button>
-        </div>
+        {headerBar()}
         <div className="flex-1 flex items-center justify-center">
           <Spin
             size="large"
@@ -750,11 +742,7 @@ export default function GraphPage() {
   if (!activeData || activeData.nodes.length === 0) {
     return (
       <div className="flex flex-col h-full">
-        <div className="px-4 py-2 shrink-0">
-          <Button size="small" icon={<ArrowLeft size={14} />} onClick={backToDocs}>
-            返回文档
-          </Button>
-        </div>
+        {headerBar()}
         <div className="flex-1 flex flex-col items-center justify-center gap-3">
           {noteId == null && (
             <Segmented
@@ -811,45 +799,9 @@ export default function GraphPage() {
       // 工具栏 / 图例）右键不弹 WebView 默认菜单。本页无 input
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 顶部工具栏 */}
-      <div
-        className="flex items-center justify-between px-4 py-2 shrink-0 kb-surface"
-        style={{
-          borderBottom: `1px solid ${token.colorBorderSecondary}`,
-          background: token.colorBgContainer,
-        }}
-      >
-        <div className="flex items-center gap-3">
-          <Button
-            size="small"
-            icon={<ArrowLeft size={14} />}
-            onClick={backToDocs}
-          >
-            返回文档
-          </Button>
-          <Tooltip title={scopeDetail}>
-            <span
-              className="text-xs px-1.5 py-0.5 rounded"
-              style={{
-                color: token.colorTextSecondary,
-                background: token.colorFillQuaternary,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                maxWidth: 260,
-                cursor:
-                  folderId != null && noteId == null ? "pointer" : "default",
-              }}
-              onClick={() => {
-                if (folderId != null && noteId == null) navigate("/graph");
-              }}
-            >
-              {scopeLabel}
-            </span>
-          </Tooltip>
-        </div>
-
-        <div className="flex items-center gap-2">
+      {/* 顶部工具栏（与思维导图 / 框图独立页面同款） */}
+      {headerBar(
+        <>
           {noteId == null && (
             <Segmented
               size="small"
@@ -871,48 +823,33 @@ export default function GraphPage() {
           )}
           <Segmented
             size="small"
-            value={viewMode}
+            value={layout}
             options={[
-              { label: "图谱", value: "graph" },
-              { label: "框图", value: "block" },
+              { label: "力导向", value: "d3-force" },
+              { label: "环形", value: "circular" },
+              { label: "径向", value: "radial" },
+              { label: "网格", value: "grid" },
             ]}
-            onChange={(v) => setViewMode(v as "graph" | "block")}
+            onChange={(v) => setLayout(v as string)}
           />
-          {viewMode === "graph" && (
-            <Segmented
-              size="small"
-              value={layout}
-              options={[
-                { label: "力导向", value: "d3-force" },
-                { label: "环形", value: "circular" },
-                { label: "径向", value: "radial" },
-                { label: "网格", value: "grid" },
-              ]}
-              onChange={(v) => setLayout(v as string)}
-            />
-          )}
 
           <div className="flex items-center gap-1 ml-2">
-            {viewMode === "graph" && (
-              <>
-                <Tooltip title="适应画布">
-                  <button
-                    className="p-1.5 rounded hover:bg-black/5 transition-colors"
-                    onClick={handleFitView}
-                  >
-                    <Maximize2 size={14} />
-                  </button>
-                </Tooltip>
-                <Tooltip title="居中">
-                  <button
-                    className="p-1.5 rounded hover:bg-black/5 transition-colors"
-                    onClick={handleFitCenter}
-                  >
-                    <Minimize2 size={14} />
-                  </button>
-                </Tooltip>
-              </>
-            )}
+            <Tooltip title="适应画布">
+              <button
+                className="p-1.5 rounded hover:bg-black/5 transition-colors"
+                onClick={handleFitView}
+              >
+                <Maximize2 size={14} />
+              </button>
+            </Tooltip>
+            <Tooltip title="居中">
+              <button
+                className="p-1.5 rounded hover:bg-black/5 transition-colors"
+                onClick={handleFitCenter}
+              >
+                <Minimize2 size={14} />
+              </button>
+            </Tooltip>
             <Tooltip title="刷新数据">
               <button
                 className="p-1.5 rounded hover:bg-black/5 transition-colors"
@@ -922,11 +859,10 @@ export default function GraphPage() {
               </button>
             </Tooltip>
           </div>
-        </div>
-      </div>
+        </>,
+      )}
 
-      {/* 图例（框图模式自带卡片说明，隐藏 G6 图例） */}
-      {viewMode === "graph" && (
+      {/* 图例 */}
       <div
         className="flex items-center gap-4 px-4 py-1.5 text-xs shrink-0"
         style={{
@@ -1013,7 +949,6 @@ export default function GraphPage() {
           </>
         )}
       </div>
-      )}
 
       {/* 图谱画布 */}
       <div className="flex-1" style={{ position: "relative", minHeight: 0 }}>
@@ -1025,31 +960,6 @@ export default function GraphPage() {
             background: token.colorBgLayout,
           }}
         />
-        {viewMode === "block" && (
-          <div
-            style={{
-              position: "absolute",
-              inset: 0,
-              zIndex: 1,
-              overflow: "hidden",
-              display: "flex",
-              flexDirection: "column",
-              padding: "12px 16px",
-              background: token.colorBgLayout,
-            }}
-          >
-            <GraphArchifyView
-              mode={mode}
-              graphData={graphData}
-              llmData={llmData}
-              title={mode === "llm" ? llmScopeTitle : `${scopeLabel} · 文档关系`}
-              onNodeClick={handleBlockNodeClick}
-              interactive
-              selectedNodeId={selected?.gid ?? null}
-              focusRequest={blockFocus}
-            />
-          </div>
-        )}
         {selected && (
           <GraphNodeCard
             selected={selected}
@@ -1057,10 +967,7 @@ export default function GraphPage() {
             folderName={folderName}
             token={token}
             onClose={() => setSelected(null)}
-            onFocus={() => {
-              if (viewMode === "block") focusBlockNode(selected.gid);
-              else focusAndHighlight(selected.gid);
-            }}
+            onFocus={() => focusAndHighlight(selected.gid)}
             onOpen={() => {
               if (selected.kind === "note") navigate(`/notes/${selected.id}`);
               else if (selected.kind === "folder")

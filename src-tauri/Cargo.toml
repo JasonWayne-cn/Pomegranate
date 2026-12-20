@@ -104,7 +104,7 @@ kb-core = { path = "kb-core" }
 rmcp = { version = "1.5", features = ["client"] }
 # ─── KB 2.0 合并：模型服务 / S3 / 数据集 / 网页正文提取 ─────
 # ai-profile：模型预置、协议拼写、端点拼接、限额与 ai.profile 协议
-ai-profile = { version = "0.1.7", features = ["chat", "client"] }
+ai-profile = { version = "0.2.2", features = ["chat", "client"] }
 # 纯 Rust SigV4 签名，零 HTTP/TLS 依赖（KB sync_v1 的 S3 backend 使用）
 rusty-s3 = "0.10"
 # Excel/CSV 二维数据集导入

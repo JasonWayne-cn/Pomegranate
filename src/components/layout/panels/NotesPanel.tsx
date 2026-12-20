@@ -59,6 +59,7 @@ import {
 } from "@/lib/api";
 import type { Folder, Note, ScannedFile } from "@/types";
 import { officePathForSource } from "@/lib/office/formats";
+import { officePathForNote } from "@/lib/office/resolveOffice";
 import { parseEmojiPrefix } from "@/lib/treeIcons";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
 import { FolderCreateButton } from "@/components/FolderCreateButton";
@@ -1214,14 +1215,16 @@ export function NotesPanel() {
       const id = noteIdFromKey(key);
       if (Number.isFinite(id)) {
         const note = findNoteById(id);
-        const officePath = officePathForSource(note?.source_file_path);
         setSelectedKey(key);
         // 白板直接进画布页，避免先进编辑器再重定向的闪动
-        const target =
-          note?.note_type === "whiteboard"
-            ? `/whiteboard/${id}`
-            : (officePath ?? `/notes/${id}`);
-        navigate(target);
+        if (note?.note_type === "whiteboard") {
+          navigate(`/whiteboard/${id}`);
+          return;
+        }
+        void (async () => {
+          const officePath = await officePathForNote(note);
+          navigate(officePath ?? `/notes/${id}`);
+        })();
       }
       return;
     }
@@ -1276,12 +1279,15 @@ export function NotesPanel() {
           icon: <ExternalLink size={14} />,
           label: "打开",
           onClick: () => {
-            navigate(
-              note?.note_type === "whiteboard"
-                ? `/whiteboard/${noteId}`
-                : (officePathForSource(note?.source_file_path) ?? `/notes/${noteId}`),
-            );
             close();
+            if (note?.note_type === "whiteboard") {
+              navigate(`/whiteboard/${noteId}`);
+              return;
+            }
+            void (async () => {
+              const officePath = await officePathForNote(note);
+              navigate(officePath ?? `/notes/${noteId}`);
+            })();
           },
         },
         {

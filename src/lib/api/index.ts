@@ -1035,6 +1035,9 @@ export const archifyDiagramApi = {
     invoke<ArchifyDiagram>("rename_archify_diagram", { id, title }),
   delete: (id: number) =>
     invoke<boolean>("delete_archify_diagram", { id }),
+  /** 批量统计每篇文档已保存的框图数量（文档列表判断是否有框图） */
+  counts: (noteIds: number[]) =>
+    invoke<Record<number, number>>("count_saved_archify_diagrams", { noteIds }),
 };
 
 /** 标签 API */

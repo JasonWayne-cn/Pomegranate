@@ -4,6 +4,8 @@
 //! 尚未确认的候选（同一文档最多 1 条，由部分唯一索引保证），`status='saved'`
 //! 为用户确认保存的框图。
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::database::Database;
@@ -183,6 +185,38 @@ impl Database {
             params![id],
         )?;
         Ok(affected > 0)
+    }
+
+    /// 批量统计文档已保存（status = 'saved'）的框图数量，供文档列表判断「是否有框图」
+    pub fn count_saved_archify_diagrams(
+        &self,
+        note_ids: &[i64],
+    ) -> Result<HashMap<i64, u32>, AppError> {
+        let mut out = HashMap::new();
+        if note_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = vec!["?"; note_ids.len()].join(",");
+        let sql = format!(
+            "SELECT note_id, COUNT(*) FROM note_archify_diagrams
+             WHERE status = 'saved' AND note_id IN ({placeholders})
+             GROUP BY note_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::types::ToSql> =
+            note_ids.iter().map(|id| id as &dyn rusqlite::types::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (note_id, count) = row?;
+            out.insert(note_id, count.max(0) as u32);
+        }
+        Ok(out)
     }
 }
 

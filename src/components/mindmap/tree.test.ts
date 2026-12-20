@@ -73,21 +73,98 @@ describe("parseMindMap · 可编辑判定", () => {
     for (const blank of ["<p><br></p>", "<br/>", "&nbsp;", "<P> </P>"]) {
       expect(parseMindMap(`- a\n\n${blank}\n`, "c").editable, blank).toBe(true);
     }
-    // 有内容的段落仍然只读
-    expect(parseMindMap("- a\n\n<p>正文</p>\n", "c").editable).toBe(false);
+    // 有内容的段落不再导致只读：作为保留块原样留在原位置
+    const p = parseMindMap("- a\n\n<p>正文</p>\n", "c");
+    expect(p.editable).toBe(true);
+    expect(p.preservedBlocks).toEqual(["<p>正文</p>"]);
   });
 
-  it("出现段落 / 表格 / 代码块就只读，并给出原因", () => {
+  it("段落 / 表格 / 代码块 / 引用均可编辑，按原文与位置保留", () => {
     for (const md of ["# a\n\n一段正文\n", "| a | b |\n|---|---|\n", "```js\nx\n```\n", "> 引用\n"]) {
       const r = parseMindMap(md, "c");
-      expect(r.editable, md).toBe(false);
-      expect(r.reason).toContain("编辑会丢掉");
+      expect(r.editable, md).toBe(true);
+      expect(r.preservedBlocks.length, md).toBe(1);
+      expect(serializeMindMap(r.root, r.preservedBlocks, r.preservedAnchors), md).toBe(md);
     }
   });
 
-  it("只读时仍解析出大纲部分（只读视图照常显示）", () => {
+  it("保留块插回原位置：开头引用不挪到文末，标题间的段落保持原位", () => {
+    const md = "> 开头引用\n\n# 一\n\n正文段落\n\n## 二\n\n- x\n";
+    const r = parseMindMap(md, "中心");
+    expect(r.editable).toBe(true);
+    expect(shape(r.root)).toEqual(["中心", ["一", ["二", ["x"]]]]);
+    expect(r.preservedBlocks).toEqual(["> 开头引用", "正文段落"]);
+    expect(serializeMindMap(r.root, r.preservedBlocks, r.preservedAnchors)).toBe(md);
+  });
+
+  it("非大纲块保留时仍解析出大纲部分", () => {
     const r = parseMindMap("# a\n\n正文\n\n- b\n", "c");
     expect(shape(r.root)).toEqual(["c", ["a", ["b"]]]);
+    expect(r.editable).toBe(true);
+    expect(r.preservedBlocks).toEqual(["正文"]);
+  });
+});
+
+describe("parseMindMap · archify 框图块保留", () => {
+  const archify = "```archify\n{\"schema_version\":1}\n```";
+
+  it("含 archify 框图时仍可编辑，大纲树只包含标题/列表，块被单独保留", () => {
+    const md = `- 分支一\n  - 子项\n\n${archify}\n`;
+    const r = parseMindMap(md, "中心");
+    expect(r.editable).toBe(true);
+    expect(shape(r.root)).toEqual(["中心", ["分支一", ["子项"]]]);
+    expect(r.preservedBlocks).toEqual([archify]);
+  });
+
+  it("写回时保留 archify 代码块（追加在文末），编辑后重新解析仍可编辑", () => {
+    const md = `- A\n  - A1\n\n${archify}\n`;
+    const r = parseMindMap(md, "中心");
+    expect(serializeMindMap(r.root, r.preservedBlocks)).toBe(md);
+
+    const next = setText(r.root, r.root.children[0].id, "改");
+    const out = serializeMindMap(next, r.preservedBlocks);
+    expect(out).toBe(`- 改\n  - A1\n\n${archify}\n`);
+
+    const again = parseMindMap(out, "中心");
+    expect(again.editable).toBe(true);
+    expect(again.preservedBlocks).toEqual([archify]);
+  });
+
+  it("多个 archify 块按顺序保留；其它代码块同样保留且可编辑", () => {
+    const second = "~~~archify\n{}\n~~~";
+    const md = `${archify}\n\n- a\n\n${second}\n`;
+    const r = parseMindMap(md, "c");
+    expect(r.editable).toBe(true);
+    expect(shape(r.root)).toEqual(["c", ["a"]]);
+    expect(r.preservedBlocks).toEqual([archify, second]);
+    const js = parseMindMap("```js\nx\n```\n", "c");
+    expect(js.editable).toBe(true);
+    expect(js.preservedBlocks).toEqual(["```js\nx\n```"]);
+  });
+
+  it("真实 AI 生成框图（多行缩进 JSON）追加到大纲末尾后仍可编辑", () => {
+    const pretty = JSON.stringify(
+      {
+        schema_version: 1,
+        diagram_type: "architecture",
+        meta: { title: "流程", locale: "zh-CN" },
+        layout: { mode: "auto" },
+        components: [
+          { id: "c1", type: "backend", label: "步骤一", sublabel: "输入" },
+          { id: "c2", type: "backend", label: "步骤二" },
+        ],
+        connections: [{ id: "e1", from: "c1", to: "c2", label: "下一步" }],
+      },
+      null,
+      2,
+    );
+    const block = "```archify\n" + pretty + "\n```";
+    const md = `- 分支一\n  - 子项\n\n${block}\n`;
+    const r = parseMindMap(md, "中心");
+    expect(r.editable).toBe(true);
+    expect(shape(r.root)).toEqual(["中心", ["分支一", ["子项"]]]);
+    expect(r.preservedBlocks).toEqual([block]);
+    expect(serializeMindMap(r.root, r.preservedBlocks)).toBe(md);
   });
 });
 

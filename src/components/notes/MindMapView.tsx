@@ -12,6 +12,8 @@ import {
   Keyboard,
   Columns2,
   ArrowRightToLine,
+  ChevronsDownUp,
+  ChevronsUpDown,
 } from "lucide-react";
 import { Transformer } from "markmap-lib";
 import { Markmap, deriveOptions } from "markmap-view";
@@ -50,6 +52,11 @@ interface Props {
   defaultEditing?: boolean;
   /** 父页面暂时不允许编辑的原因（阅读 / 源码模式）；有值时编辑按钮置灰并提示 */
   editBlockedReason?: string;
+  /**
+   * 初始布局偏好（"both" = 主节点两侧分布 / "right" = 全部向右）。
+   * 不传时沿用 localStorage 记忆；独立全图页面传 "both"，避免沿用窄侧栏的单侧风格。
+   */
+  preferLayoutMode?: "both" | "right";
 }
 
 const SHORTCUT_HELP =
@@ -74,6 +81,12 @@ export const LAYOUT_KEY = "kb.mindmap.layoutMode";
  */
 const transformer = new Transformer();
 
+/** 只读 markmap 自适应时的最小缩放：整图 fit 后若小于该值则保持可读比例，允许滚动/拖拽查看 */
+const MIN_READABLE_SCALE = 0.7;
+const MAX_FIT_SCALE = 1.25;
+/** 默认初始展开层级（只展示主干，点击节点再展开 / 可一键展开全部） */
+const DEFAULT_EXPAND_LEVEL = 2;
+
 export function MindMapView({
   open,
   onClose,
@@ -85,12 +98,17 @@ export function MindMapView({
   onTitleChange,
   defaultEditing = false,
   editBlockedReason,
+  preferLayoutMode,
 }: Props) {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
   const editorRef = useRef<MindMapEditorHandle | null>(null);
   const [layoutMode, setLayoutMode] = useState<"both" | "right">(() =>
-    localStorage.getItem(LAYOUT_KEY) === "right" ? "right" : "both",
+    preferLayoutMode
+      ? preferLayoutMode
+      : localStorage.getItem(LAYOUT_KEY) === "right"
+        ? "right"
+        : "both",
   );
   function toggleLayout() {
     const next = layoutMode === "both" ? "right" : "both";
@@ -103,7 +121,11 @@ export function MindMapView({
     return { editable: r.editable, reason: r.reason };
   }, [markdown, title]);
   const canEdit = !!onMarkdownChange;
-  const [editing, setEditing] = useState(defaultEditing && canEdit);
+  // 初始就不可编辑（正文含段落 / 表格等非大纲内容）时不要以编辑态启动，
+  // 否则挂载后的「编辑态 → 切回只读」effect 会立刻弹一次误导性提示
+  const [editing, setEditing] = useState(
+    () => defaultEditing && canEdit && parseMindMap(markdown, title).editable,
+  );
   const editMode = editing && canEdit && editability.editable && !editBlockedReason;
   /** 编辑按钮置灰的原因：页面模式优先（切一下就能编辑），其次是内容不是纯大纲 */
   const editDisabledReason = editBlockedReason ?? (editability.editable ? undefined : editability.reason);
@@ -118,6 +140,30 @@ export function MindMapView({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const mmRef = useRef<Markmap | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  /** 只读 markmap 当前展开层级：2 = 默认折叠到 2 层，-1 = 展开全部 */
+  const [expandLevel, setExpandLevel] = useState(DEFAULT_EXPAND_LEVEL);
+  const expandLevelRef = useRef(DEFAULT_EXPAND_LEVEL);
+
+  /** 当前 markdown 对应的根节点（markmap 与折叠层级控制共用） */
+  function buildMindMapRoot() {
+    const md = markdown.trim()
+      ? markdown
+      : `# ${title || "未命名文档"}\n`;
+    return transformer.transform(md).root;
+  }
+
+  /**
+   * 自适应窗口但保证可读：整图 fit 后若缩放过小，则把缩放抬高到 MIN_READABLE_SCALE，
+   * 超出视口的部分由用户拖拽 / 滚动查看，避免长文档整棵树被压成看不清的小字。
+   */
+  async function fitReadable(mm: Markmap) {
+    await mm.fit(MAX_FIT_SCALE);
+    const el = mm.svg.node() as (SVGElement & { __zoom?: { k?: number } }) | null;
+    const k = el?.__zoom?.k ?? 1;
+    if (k < MIN_READABLE_SCALE) {
+      await mm.rescale(MIN_READABLE_SCALE);
+    }
+  }
   /**
    * 分支配色：markmap 默认是 d3 的蓝橙绿调色板，换主题后不协调。
    * 换成主题的主色 / 信息 / 成功 / 警告四色，按分支轮换（deriveOptions 生成 markmap 原生的分支着色函数）
@@ -137,29 +183,52 @@ export function MindMapView({
       return;
     }
 
+    let cancelled = false;
     const raf = requestAnimationFrame(() => {
-      if (!svgRef.current) return;
+      if (cancelled || !svgRef.current) return;
 
-      const md = markdown.trim()
-        ? markdown
-        : `# ${title || "未命名文档"}\n`;
-      const { root } = transformer.transform(md);
+      const root = buildMindMapRoot();
 
       if (mmRef.current) {
         // 后续更新：只 setData，不 fit（避免敲键时画布跳动）
-        void mmRef.current.setData(root);
+        void mmRef.current.setData(root, {
+          initialExpandLevel: expandLevelRef.current,
+        });
       } else {
-        // 首次创建：限制节点最大宽度防止 foreignObject 溢出
-        mmRef.current = Markmap.create(
-          svgRef.current,
-          { maxWidth: 300, ...deriveOptions({ color: branchPalette }) },
-          root,
-        );
+        // 首次创建：限制节点最大宽度、默认折叠到前 N 层，先按可读比例自适应
+        const mm = Markmap.create(svgRef.current, {
+          maxWidth: 240,
+          spacingHorizontal: 50,
+          spacingVertical: 8,
+          fitRatio: 0.92,
+          autoFit: false,
+          initialExpandLevel: expandLevelRef.current,
+          ...deriveOptions({ color: branchPalette }),
+        });
+        mmRef.current = mm;
+        void mm.setData(root).then(() => {
+          if (!cancelled && mmRef.current === mm) void fitReadable(mm);
+        });
       }
     });
 
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+    };
   }, [open, markdown, title, editMode]);
+
+  /** 切换只读导图的展开层级（折叠到 2 层 / 展开全部） */
+  function applyExpandLevel(level: number) {
+    expandLevelRef.current = level;
+    setExpandLevel(level);
+    const mm = mmRef.current;
+    if (!mm) return;
+    mm.setOptions({ initialExpandLevel: level });
+    void mm.setData(buildMindMapRoot()).then(() => {
+      if (mmRef.current === mm) void fitReadable(mm);
+    });
+  }
 
   // 切主题后重新着色（只重绘，不 fit，保留用户当前的缩放 / 平移）
   useEffect(() => {
@@ -174,7 +243,7 @@ export function MindMapView({
   useEffect(() => {
     if (!open) return;
     const raf = requestAnimationFrame(() => {
-      void mmRef.current?.fit();
+      if (mmRef.current) void fitReadable(mmRef.current);
       editorRef.current?.fit();
     });
     return () => cancelAnimationFrame(raf);
@@ -247,13 +316,25 @@ export function MindMapView({
   }
 
   function handleZoom(factor: number) {
-    if (editMode) editorRef.current?.zoomBy(factor);
-    else void mmRef.current?.rescale(factor);
+    if (editMode) {
+      editorRef.current?.zoomBy(factor);
+      return;
+    }
+    const mm = mmRef.current;
+    if (!mm) return;
+    const el = mm.svg.node() as (SVGElement & { __zoom?: { k?: number } }) | null;
+    const current = el?.__zoom?.k ?? 1;
+    const next = Math.min(3, Math.max(0.35, current * factor));
+    void mm.rescale(next);
   }
 
   function handleFit() {
-    if (editMode) editorRef.current?.fit();
-    else void mmRef.current?.fit();
+    if (editMode) {
+      editorRef.current?.fit();
+      return;
+    }
+    const mm = mmRef.current;
+    if (mm) void fitReadable(mm);
   }
 
   async function handleExportSvg() {
@@ -405,6 +486,26 @@ export function MindMapView({
             <Tooltip title={SHORTCUT_HELP} placement="bottomRight">
               <Button size="small" type="text" icon={<Keyboard size={13} />} />
             </Tooltip>
+          )}
+          {!editMode && (
+            <>
+              <Tooltip title={`折叠到 ${DEFAULT_EXPAND_LEVEL} 层`}>
+                <Button
+                  size="small"
+                  type={expandLevel === DEFAULT_EXPAND_LEVEL ? "primary" : "text"}
+                  icon={<ChevronsDownUp size={13} />}
+                  onClick={() => applyExpandLevel(DEFAULT_EXPAND_LEVEL)}
+                />
+              </Tooltip>
+              <Tooltip title="展开全部">
+                <Button
+                  size="small"
+                  type={expandLevel === -1 ? "primary" : "text"}
+                  icon={<ChevronsUpDown size={13} />}
+                  onClick={() => applyExpandLevel(-1)}
+                />
+              </Tooltip>
+            </>
           )}
           <Tooltip title="放大">
             <Button

@@ -57,7 +57,6 @@ import { TagColorPicker } from "@/components/TagColorPicker";
 import { MicButton } from "@/components/MicButton";
 import { NoteAiDrawer } from "@/components/ai/NoteAiDrawer";
 import { AttachmentPreviewModal } from "@/components/preview/AttachmentPreviewModal";
-import { NoteGraphView } from "@/components/notes/NoteGraphView";
 import type { Note, Tag, Folder, NoteLink, MountNoteStatus, WordExportResult } from "@/types";
 
 const { Text } = Typography;
@@ -758,17 +757,6 @@ function DesktopNoteEditorPage({
     auto_save_delay: 1.2,
     show_word_count: true,
   });
-  /** 右侧面板宽度（像素，文档图谱分栏使用；沿用旧 localStorage key 保持兼容） */
-  const [mindMapWidth, setMindMapWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem("editor.mindMapWidth"));
-    return Number.isFinite(saved) && saved >= 320 ? saved : 480;
-  });
-  // latest 字段：handleMove 写入最新宽度，handleUp 关闭时读出落库（避免闭包陷阱）
-  const splitterDragRef = useRef<{ startX: number; startWidth: number; latest: number } | null>(null);
-
-  /** 单文档 LLM 图谱：编辑器右侧分栏（思维导图已改为独立全图页面） */
-  const [graphPanelOpen, setGraphPanelOpen] = useState(false);
-
   /** 右侧大纲宽度（像素，持久化到 localStorage；双击分隔条还原到默认） */
   const OUTLINE_DEFAULT_WIDTH = 200;
   const [outlineWidth, setOutlineWidth] = useState<number>(() => {
@@ -886,12 +874,7 @@ function DesktopNoteEditorPage({
   const outlineVisible = useAppStore((s) => s.outlineVisible);
   const toggleOutline = useAppStore((s) => s.toggleOutline);
   const outlinePosition = useAppStore((s) => s.outlinePosition);
-  /**
-   * 右侧图谱面板打开时自动暂时隐藏大纲——避免三栏挤压编辑可读宽度。
-   * 不动用户在 store 里的偏好；面板关闭后大纲自动恢复。
-   */
-  const effectiveOutlineVisible =
-    outlineVisible && !graphPanelOpen && viewMode !== "source";
+  const effectiveOutlineVisible = outlineVisible && viewMode !== "source";
   // 源码模式没有 Editor 实例，统计直接按 Markdown 原文算
   const sourceStats = useMemo(
     () => (viewMode === "source" ? calcTextStats(content) : null),
@@ -2468,20 +2451,11 @@ function DesktopNoteEditorPage({
               onClick={handleToggleEncrypt}
             />
           </Tooltip>
-          <Tooltip
-            title={
-              graphPanelOpen
-                ? "右侧面板打开期间大纲已暂时隐藏（关闭面板后恢复）"
-                : outlineVisible
-                  ? "隐藏大纲"
-                  : "显示大纲"
-            }
-          >
+          <Tooltip title={outlineVisible ? "隐藏大纲" : "显示大纲"}>
             <Button
               type={effectiveOutlineVisible ? "primary" : "default"}
               icon={<ListTree size={16} />}
               onClick={toggleOutline}
-              disabled={graphPanelOpen}
             />
           </Tooltip>
           <Tooltip title="思维导图（全图页面）">
@@ -2494,13 +2468,13 @@ function DesktopNoteEditorPage({
               }}
             />
           </Tooltip>
-          <Tooltip title="文档图谱（右侧分栏）">
+          <Tooltip title="文档图谱（独立页面）">
             <Button
-              type={graphPanelOpen ? "primary" : "default"}
               icon={<GitBranch size={16} />}
-              onClick={() => {
+              onClick={async () => {
                 if (!Number.isFinite(noteId)) return;
-                setGraphPanelOpen((v) => !v);
+                if (dirty) await handleSave(true);
+                navigate(`/graph?note=${noteId}`);
               }}
             />
           </Tooltip>
@@ -2670,7 +2644,7 @@ function DesktopNoteEditorPage({
         </Space>
       </div>
 
-      {/* 编辑器 + 右侧图谱横向分栏容器（graphPanelOpen=true 时变两栏，否则编辑器独占） */}
+      {/* 编辑器主体容器（图谱/思维导图/框图均改为独立页面） */}
       <div
         style={{
           flex: 1,
@@ -2890,66 +2864,6 @@ function DesktopNoteEditorPage({
         )}
       </div>
 
-      {/* 文档图谱分栏拖拽手柄 */}
-      {graphPanelOpen && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="拖动调整右侧面板宽度"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            splitterDragRef.current = {
-              startX: e.clientX,
-              startWidth: mindMapWidth,
-              latest: mindMapWidth,
-            };
-            const handleMove = (ev: MouseEvent) => {
-              const ref = splitterDragRef.current;
-              if (!ref) return;
-              const delta = ref.startX - ev.clientX;
-              const next = Math.max(320, Math.min(1200, ref.startWidth + delta));
-              ref.latest = next;
-              setMindMapWidth(next);
-            };
-            const handleUp = () => {
-              window.removeEventListener("mousemove", handleMove);
-              window.removeEventListener("mouseup", handleUp);
-              const ref = splitterDragRef.current;
-              if (ref) {
-                localStorage.setItem("editor.mindMapWidth", String(ref.latest));
-                splitterDragRef.current = null;
-              }
-            };
-            window.addEventListener("mousemove", handleMove);
-            window.addEventListener("mouseup", handleUp);
-          }}
-          style={{
-            width: 6,
-            cursor: "col-resize",
-            background: "transparent",
-            flexShrink: 0,
-          }}
-          className="hover:bg-blue-500/30 active:bg-blue-500/50 transition-colors"
-        />
-      )}
-
-      {/* 文档图谱分栏：仅 graphPanelOpen 时挂载 */}
-      {graphPanelOpen && (
-        <div
-          style={{
-            width: mindMapWidth,
-            flexShrink: 0,
-            minWidth: 320,
-            height: "100%",
-          }}
-        >
-          <NoteGraphView
-            open={graphPanelOpen}
-            noteId={noteId}
-            onClose={() => setGraphPanelOpen(false)}
-          />
-        </div>
-      )}
       </div>
 
       {/* 底部状态栏：常驻页面底部，不随正文滚动。

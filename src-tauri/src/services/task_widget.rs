@@ -73,6 +73,9 @@ pub struct TaskWidget {
     /// 是否显示今天已完成的
     #[serde(default = "default_true")]
     pub show_done: bool,
+    /// 置顶时拖到屏幕边缘是否自动缩进去（像 QQ 那样）。旧配置没有这个字段，默认开
+    #[serde(default = "default_true")]
+    pub edge_hide: bool,
 }
 
 /// 前端改设置时传的增量；不传的字段不动
@@ -84,6 +87,7 @@ pub struct TaskWidgetPatch {
     pub color: Option<String>,
     pub layer: Option<String>,
     pub show_done: Option<bool>,
+    pub edge_hide: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -148,6 +152,9 @@ fn apply_patch(w: &mut TaskWidget, patch: TaskWidgetPatch) -> Result<(), AppErro
     }
     if let Some(v) = patch.show_done {
         w.show_done = v;
+    }
+    if let Some(v) = patch.edge_hide {
+        w.edge_hide = v;
     }
     Ok(())
 }
@@ -235,6 +242,11 @@ pub fn get(data_dir: &Path, id: i64) -> Result<TaskWidget, AppError> {
 
 // ─── 窗口 ───────────────────────────────────────
 
+/// 这张便签要不要贴边自动隐藏：只在置顶时有意义（普通 / 贴桌面的窗口缩到边上会被别的窗口盖住，找不回来）
+pub fn edge_hide_active(w: &TaskWidget) -> bool {
+    w.layer == "top" && w.edge_hide
+}
+
 pub fn label_of(id: i64) -> String {
     format!("{}{}", LABEL_PREFIX, id)
 }
@@ -311,6 +323,7 @@ fn open_window(
     focus: bool,
 ) -> Result<(), AppError> {
     let label = label_of(w.id);
+    super::task_widget_dock::configure(app, w.id, edge_hide_active(w));
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.unminimize();
         let _ = win.show();
@@ -397,6 +410,7 @@ pub fn create(
             height: DEFAULT_H,
             visible: true,
             show_done: true,
+            edge_hide: true,
         };
         list.push(w.clone());
         Ok((w, list.len() - 1))
@@ -424,6 +438,7 @@ pub fn update(
     if let Some(win) = app.get_webview_window(&label_of(id)) {
         apply_layer(&win, &widget.layer);
     }
+    super::task_widget_dock::configure(app, id, edge_hide_active(&widget));
     Ok(widget)
 }
 
@@ -458,6 +473,7 @@ pub fn close(app: &AppHandle, data_dir: &Path, id: i64) -> Result<(), AppError> 
         }
         Ok(())
     })?;
+    super::task_widget_dock::forget(id);
     if let Some(win) = app.get_webview_window(&label_of(id)) {
         let _ = win.destroy();
     }
@@ -516,6 +532,7 @@ mod tests {
             height: DEFAULT_H,
             visible: true,
             show_done: true,
+            edge_hide: true,
         }
     }
 

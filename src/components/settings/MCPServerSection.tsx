@@ -35,6 +35,7 @@ import { save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { homeDir, join } from "@tauri-apps/api/path";
 import { systemApi } from "@/lib/api";
 import type { McpServer, McpServerInput } from "@/types";
+import DeepSeekLogo from "@/components/icons/DeepSeekLogo";
 
 interface ClaudeCodeTemplate {
   claudeMd: string;
@@ -42,7 +43,7 @@ interface ClaudeCodeTemplate {
   settingsSnippetWritable: string;
 }
 
-type InstallTarget = "claudedesktop" | "cursor" | "claudecode";
+type InstallTarget = "claudedesktop" | "cursor" | "claudecode" | "dsh";
 
 interface InstallResult {
   configPath: string;
@@ -73,6 +74,8 @@ interface McpRuntimeInfo {
   dbPath: string;
   targetTriple: string;
   os: string;
+  /** 客户端配置里本应用条目的名字（开发版与正式版不同） */
+  entryName: string;
 }
 
 interface McpToolInfo {
@@ -307,7 +310,23 @@ export function MCPServerSection() {
       null,
       2,
     );
-    return { claudeConfig, claudeWritable, cursorConfig };
+    // DeepSeek Harness：~/.dsh/cordis.patch.yml 里的一段（与后端 dsh_patch::block_with_args 同形）。
+    // YAML 单引号串里反斜杠不转义，内部单引号写成两个
+    const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+    const entry = info.entryName || "knowledge-base";
+    const dshConfig = [
+      `# >>> ${entry} (知识库 一键接入写入，勿手改本段) >>>`,
+      "- insert:",
+      `    - id: mcp-${entry}`,
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      `        serverName: ${q(entry)}`,
+      "        transport: stdio",
+      `        command: ${q(info.sidecarBinaryPath)}`,
+      `        args: [${["--db-path", info.dbPath].map(q).join(", ")}]`,
+      `# <<< ${entry} <<<`,
+    ].join("\n");
+    return { claudeConfig, claudeWritable, cursorConfig, dshConfig };
   }, [info]);
 
   return (
@@ -498,6 +517,30 @@ export function MCPServerSection() {
                           clientLabel: "Cursor",
                         }}
                         hint="手动方式：抄到 ~/.cursor/mcp.json"
+                      />
+                    ),
+                  },
+                  {
+                    key: "dsh",
+                    label: (
+                      <span className="inline-flex items-center gap-1">
+                        <DeepSeekLogo size={14} />
+                        DeepSeek Harness
+                      </span>
+                    ),
+                    children: (
+                      <ConfigBlock
+                        json={configs.dshConfig}
+                        label="DeepSeek Harness"
+                        copyText="复制 YAML"
+                        onCopy={copyConfig}
+                        onInstall={handleInstall}
+                        installer={{
+                          target: "dsh",
+                          writable: false,
+                          clientLabel: "DeepSeek Harness",
+                        }}
+                        hint="写家目录级补丁 ~/.dsh/cordis.patch.yml（对所有 profile 生效），只增删本应用带标记的一段，你自己的补丁原样保留。手动方式：把下面整段加到该文件末尾。"
                       />
                     ),
                   },
@@ -882,6 +925,8 @@ interface ConfigBlockProps {
   json: string;
   label: string;
   hint: string;
+  /** 复制按钮文字，默认「复制 JSON」（DeepSeek Harness 是 YAML） */
+  copyText?: string;
   onCopy: (json: string, label: string) => void;
   /// 提供时显示「一键安装」按钮，自动 merge JSON 到客户端配置文件
   installer?: { target: InstallTarget; writable: boolean; clientLabel: string };
@@ -889,7 +934,16 @@ interface ConfigBlockProps {
   onUninstall?: (target: InstallTarget, clientLabel: string) => void;
 }
 
-function ConfigBlock({ json, label, hint, onCopy, installer, onInstall, onUninstall }: ConfigBlockProps) {
+function ConfigBlock({
+  json,
+  label,
+  hint,
+  copyText = "复制 JSON",
+  onCopy,
+  installer,
+  onInstall,
+  onUninstall,
+}: ConfigBlockProps) {
   return (
     <div>
       {installer && onInstall && (
@@ -936,7 +990,7 @@ function ConfigBlock({ json, label, hint, onCopy, installer, onInstall, onUninst
             </Button>
           )}
           <Button size="small" icon={<CopyOutlined />} onClick={() => onCopy(json, label)}>
-            复制 JSON
+            {copyText}
           </Button>
         </Space>
       </div>

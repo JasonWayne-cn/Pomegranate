@@ -1,5 +1,7 @@
 //! 独立保存的 Archify 框图 IPC 入口（表 `note_archify_diagrams`）。
 
+use std::collections::HashMap;
+
 use tauri::State;
 
 use crate::models::ArchifyDiagram;
@@ -86,4 +88,16 @@ pub fn delete_archify_diagram(
     id: i64,
 ) -> Result<bool, String> {
     archify_diagram::delete(state.db.as_ref(), id).map_err(|e| e.to_string())
+}
+
+/// 批量统计文档已保存框图数量（文档列表判断是否有框图用）
+#[tauri::command]
+pub fn count_saved_archify_diagrams(
+    state: State<'_, AppState>,
+    note_ids: Vec<i64>,
+) -> Result<HashMap<i64, u32>, String> {
+    state
+        .db
+        .count_saved_archify_diagrams(&note_ids)
+        .map_err(|e| e.to_string())
 }
