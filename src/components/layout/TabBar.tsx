@@ -40,6 +40,20 @@ export function TabBar() {
   const currentOfficePath = onOfficeRoute
     ? normalizePath(new URLSearchParams(location.search).get("path"))
     : "";
+  /** 独立视图（框图 / 图谱 / 思维导图）通过 ?note= 正在查看的文档 id */
+  const viewingNoteId = (() => {
+    if (
+      location.pathname !== "/archify" &&
+      location.pathname !== "/graph" &&
+      location.pathname !== "/mindmap"
+    ) {
+      return null;
+    }
+    const raw = new URLSearchParams(location.search).get("note");
+    if (!raw) return null;
+    const id = Number(raw);
+    return Number.isFinite(id) && id > 0 ? id : null;
+  })();
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -77,7 +91,8 @@ export function TabBar() {
       const isViewing =
         wasActive &&
         (location.pathname === `/notes/${id}` ||
-          location.pathname === `/whiteboard/${id}`);
+          location.pathname === `/whiteboard/${id}` ||
+          (viewingNoteId != null && viewingNoteId === id));
       const nextActive = closeTab(id);
       tabRefs.current.delete(id);
       if (isViewing) {
@@ -85,7 +100,7 @@ export function TabBar() {
         else openNotesList();
       }
     },
-    [activeId, closeTab, navigate, openNotesList, location.pathname, routeForTab],
+    [activeId, viewingNoteId, closeTab, navigate, openNotesList, location.pathname, routeForTab],
   );
 
   const handleClose = useCallback(
@@ -179,15 +194,13 @@ export function TabBar() {
     }
   }, [activeId, tabs.length]);
 
-  /** 关闭全部：清空所有 tab；若正在看某文档则跳回列表。有未保存草稿时先确认。
-   *  🔴 必须放在下方 `if (tabs.length === 0) return null` 这个 early return **之前**——
-   *  否则无 tab 时提前 return 会跳过这个 useCallback，导致两次渲染 hook 数量不一致
-   *  （"Rendered more hooks than during the previous render" 崩溃）。 */
+  /** 关闭全部：清空所有 tab；若正在看某文档则跳回列表。有未保存草稿时先确认。 */
   const handleCloseAll = useCallback(() => {
     const doIt = () => {
       const viewingNote =
         location.pathname.startsWith("/notes/") ||
-        location.pathname.startsWith("/whiteboard/");
+        location.pathname.startsWith("/whiteboard/") ||
+        viewingNoteId != null;
       closeAllTabs();
       tabRefs.current.clear();
       if (viewingNote) openNotesList();
@@ -205,10 +218,9 @@ export function TabBar() {
     } else {
       doIt();
     }
-  }, [tabs, closeAllTabs, openNotesList, location.pathname]);
+  }, [tabs, closeAllTabs, openNotesList, location.pathname, viewingNoteId]);
 
-  if (tabs.length === 0 && officeSessions.length === 0) return null;
-
+  // 文档列表按钮常驻：即使关闭所有标签也保留标签栏，保证随时可回到文档列表。
   const menuFor = (id: number): MenuProps["items"] => [
     { key: "close", label: "关闭" },
     { key: "close-others", label: "关闭其他", disabled: tabs.length === 1 },

@@ -4,7 +4,7 @@
 
 ---
 
-## 1. 方案概览
+## 1\. 方案概览
 
 ```
 React 反馈弹窗
@@ -24,7 +24,7 @@ React 反馈弹窗
 
 ---
 
-## 2. 钉钉机器人操作步骤
+## 2\. 钉钉机器人操作步骤
 
 1. 打开钉钉，进入目标群 → 群设置 → **智能群助手** → **添加机器人** → **自定义** → 添加。
 2. 设置机器人名称（如 `Pomegranate 反馈`）。
@@ -32,6 +32,7 @@ React 反馈弹窗
    - **加签**：复制生成的 `SEC...` 密钥；
    - **自定义关键词**：填写 `PomeFB`（本应用发送的消息标题固定包含该词）。
 4. 完成添加，复制 **Webhook 地址**：
+
    ```
    https://oapi.dingtalk.com/robot/send?access_token=xxxxxxxx
    ```
@@ -41,7 +42,7 @@ React 反馈弹窗
 
 ---
 
-## 3. 配置方式
+## 3\. 配置方式
 
 ### 方式 A：构建时注入（推荐用于正式发布）
 
@@ -75,7 +76,7 @@ pnpm tauri build
 
 ---
 
-## 4. 发送的消息格式
+## 4\. 发送的消息格式
 
 ```markdown
 ### PomeFB｜Pomegranate 反馈｜[Bug]
@@ -98,10 +99,10 @@ pnpm tauri build
 
 ---
 
-## 5. 代码位置
+## 5\. 代码位置
 
 | 层级 | 文件 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | Service | `src-tauri/src/services/feedback.rs` | 配置解析、加签、消息组装、HTTP 提交、限流 |
 | Command | `src-tauri/src/commands/feedback.rs` | `feedback_submit_dingtalk` 等 5 个命令 |
 | 注册 | `src-tauri/src/lib.rs` | `generate_handler!` 中注册 |
@@ -115,7 +116,7 @@ pnpm tauri build
 相关命令：
 
 | Command | 作用 |
-|---|---|
+| --- | --- |
 | `feedback_get_channels` | 返回 `{ gitee, dingtalk }` 可用状态 |
 | `feedback_get_dingtalk_config` | 返回是否配置、Webhook 掩码、是否加签 |
 | `feedback_save_dingtalk` | 保存 Webhook / secret（加密落库） |
@@ -124,10 +125,10 @@ pnpm tauri build
 
 ---
 
-## 6. 故障排查
+## 6\. 故障排查
 
 | 现象 | 原因 | 处理 |
-|---|---|---|
+| --- | --- | --- |
 | 弹窗里看不到「发送到钉钉群」 | 未配置 Webhook | 构建时注入，或在设置页保存 |
 | `errcode 310000` | 加签错误 / 消息缺少关键词 | 核对 secret；关键词需为 `PomeFB` |
 | `errcode 300001` | Webhook 无效或机器人已删除 | 重新添加机器人，更新 URL |
@@ -144,10 +145,12 @@ cargo test --lib feedback
 
 ---
 
-## 7. 安全与维护
+## 7\. 安全与维护
 
 - **最小影响**：Webhook 泄露只能往该群发消息，不能读历史、不能操作仓库。
 - **降低滥用**：加签 + 关键词 + 本地 60 秒限流；必要时在钉钉侧关注机器人频率。
 - **泄露止损**：删除并重建机器人，旧 URL 立即失效；重新注入新的 Webhook。
 - **保密**：真实 URL/secret 不写进仓库；CI 使用平台 Secret 注入环境变量。
 - **构建缓存**：`option_env!` 变化不会自动触发重编译，发布前执行 `cargo clean -p pomegranate`。
+
+<p></p>

@@ -60,6 +60,7 @@ import {
   ExtractionProgress,
   entityTypeColor,
 } from "@/components/graph/LlmGraphUi";
+import { useTabsStore } from "@/store/tabs";
 
 export default function GraphPage() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -87,6 +88,31 @@ export default function GraphPage() {
   const [mode, setMode] = useState<"rule" | "llm">(
     noteId != null ? "llm" : "rule",
   );
+  const openTab = useTabsStore((s) => s.openTab);
+
+  // 从文档列表直接进入文档图谱时不会经过编辑器（编辑器才会 openTab），
+  // 这里为当前文档登记并激活标签，保证顶部 TabBar（文档列表按钮 + 文档名 tab）可见。
+  useEffect(() => {
+    if (noteId == null) return;
+    let cancelled = false;
+    noteApi
+      .get(noteId)
+      .then((n) => {
+        if (cancelled) return;
+        openTab({
+          id: n.id,
+          title: n.title,
+          sourceFileType: n.source_file_type,
+          noteType: n.note_type,
+        });
+      })
+      .catch(() => {
+        // 文档不存在或加载失败：保持现状，不阻塞图谱页
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId, openTab]);
   const [ruleLoading, setRuleLoading] = useState(true);
   const [llmLoading, setLlmLoading] = useState(false);
   const [graphData, setGraphData] = useState<GraphData | null>(null);

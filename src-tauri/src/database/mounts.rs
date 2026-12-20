@@ -91,6 +91,9 @@ pub struct ExternalPathRow {
     pub mtime: Option<i64>,
     pub size: Option<i64>,
     pub source_type: Option<String>,
+    pub source_hash: Option<String>,
+    pub title_normalized: String,
+    pub missing: bool,
 }
 
 /// 影子文档的索引状态快照
@@ -477,7 +480,8 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id, ext_rel_path, folder_id, ext_mtime, ext_size, source_file_type
+            "SELECT id, ext_rel_path, folder_id, ext_mtime, ext_size, source_file_type,
+                    ext_hash, COALESCE(title_normalized, ''), ext_missing
              FROM notes
              WHERE mount_id = ?1 AND is_deleted = 0 AND ext_rel_path IS NOT NULL",
         )?;
@@ -489,6 +493,9 @@ impl Database {
                 mtime: row.get(3)?,
                 size: row.get(4)?,
                 source_type: row.get(5)?,
+                source_hash: row.get(6)?,
+                title_normalized: row.get(7)?,
+                missing: row.get::<_, i32>(8)? != 0,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -516,6 +523,69 @@ impl Database {
             params![rel_path, folder_id, note_id],
         )?;
         Ok(())
+    }
+
+    /// 清理归档/移动后残留的重复缺失影子文档。
+    ///
+    /// 若同一挂载内存在活跃影子文档，其内容指纹（`ext_hash`）或
+    /// （源文件类型 + 文件名 + 标题）与某条缺失行一致，说明缺失行只是旧路径残留，
+    /// 直接删除，避免库里长期保留重复文档。
+    ///
+    /// 返回删除的缺失文档数量。
+    pub fn purge_replaced_missing_external_notes(
+        &self,
+        mount_id: i64,
+    ) -> Result<usize, AppError> {
+        let rows = self.list_external_path_index(mount_id)?;
+        let mut active_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut active_keys: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+
+        let file_name_lower = |rel: &str| -> String {
+            rel.rsplit('/')
+                .next()
+                .unwrap_or(rel)
+                .trim()
+                .to_lowercase()
+        };
+        let key_of = |row: &ExternalPathRow| -> (String, String, String) {
+            (
+                row.source_type.clone().unwrap_or_default().to_lowercase(),
+                file_name_lower(&row.rel_path),
+                row.title_normalized.clone(),
+            )
+        };
+
+        for row in &rows {
+            if row.missing {
+                continue;
+            }
+            if let Some(h) = row.source_hash.as_deref().filter(|h| !h.is_empty()) {
+                active_hashes.insert(h.to_string());
+            }
+            active_keys.insert(key_of(row));
+        }
+
+        let stale_ids: Vec<i64> = rows
+            .iter()
+            .filter(|row| {
+                if !row.missing {
+                    return false;
+                }
+                let hash_matched = row
+                    .source_hash
+                    .as_deref()
+                    .filter(|h| !h.is_empty())
+                    .is_some_and(|h| active_hashes.contains(h));
+                hash_matched || active_keys.contains(&key_of(row))
+            })
+            .map(|row| row.id)
+            .collect();
+
+        if stale_ids.is_empty() {
+            return Ok(0);
+        }
+        self.delete_notes_by_ids(&stale_ids)
     }
 
     /// 查询文件夹的挂载归属（删除判断用）。
@@ -1387,7 +1457,7 @@ mod tests {
 
         // 文档列表只保留文本类外部文档
         let (notes, total) = db
-            .list_notes(None, None, 1, 100, false, true, None, false, false, None)
+            .list_notes(None, None, 1, 100, false, true, None, None, false, false, None)
             .unwrap();
         assert_eq!(total, 1, "索引-only 文档不应计入文档总数");
         assert_eq!(notes.len(), 1);
@@ -1395,7 +1465,7 @@ mod tests {
 
         // 文档树模式：显式 include_external_docs 时包含二进制文档
         let (with_docs, total_with_docs) = db
-            .list_notes(None, None, 1, 100, false, true, None, true, false, None)
+            .list_notes(None, None, 1, 100, false, true, None, None, true, false, None)
             .unwrap();
         assert_eq!(total_with_docs, 2, "文档树应包含 PDF 影子文档");
         assert!(
@@ -1577,6 +1647,68 @@ mod tests {
         let root = tree.into_iter().find(|f| f.id == root_id).unwrap();
         assert!(root.children.iter().all(|c| c.name != "merge"));
         assert!(root.children.iter().any(|c| c.name == "archive"));
+    }
+
+    /// Windows 混用 `/` 时，`\\?\` 扩展路径会被 File::open 拒绝（os error 123）。
+    #[test]
+    fn purge_replaced_missing_notes_removes_archive_duplicates() {
+        let db = Database::init(":memory:").unwrap();
+        let mount = db.create_external_mount(&test_input()).unwrap();
+
+        // 旧路径（已缺失，与归档后内容相同）
+        let (old_same, _) = db
+            .upsert_external_note(
+                mount.id, "active/a.md", mount.root_folder_id, "A", "body",
+                "hash-a", "hash-a", "hash-a", 1, 4,
+                Some("C:\\tmp\\kb-mount-test\\active\\a.md"), Some("md"),
+                Some("ok"), None, false,
+            )
+            .unwrap();
+        // 旧路径（已缺失，归档后内容有改动，但文件名+标题+类型一致）
+        let (old_edited, _) = db
+            .upsert_external_note(
+                mount.id, "active/b.md", mount.root_folder_id, "B", "old body",
+                "hash-b-old", "hash-b-old", "hash-b-old", 1, 8,
+                Some("C:\\tmp\\kb-mount-test\\active\\b.md"), Some("md"),
+                Some("ok"), None, false,
+            )
+            .unwrap();
+        // 仍存在且未被替代的缺失文档（应保留）
+        let (old_only, _) = db
+            .upsert_external_note(
+                mount.id, "active/c.md", mount.root_folder_id, "C", "only",
+                "hash-c", "hash-c", "hash-c", 1, 4,
+                Some("C:\\tmp\\kb-mount-test\\active\\c.md"), Some("md"),
+                Some("ok"), None, false,
+            )
+            .unwrap();
+        db.mark_external_missing_except(mount.id, &[]).unwrap();
+
+        // 新归档路径（活跃）
+        let (new_same, _) = db
+            .upsert_external_note(
+                mount.id, "archive/a.md", mount.root_folder_id, "A", "body",
+                "hash-a", "hash-a", "hash-a", 1, 4,
+                Some("C:\\tmp\\kb-mount-test\\archive\\a.md"), Some("md"),
+                Some("ok"), None, false,
+            )
+            .unwrap();
+        let (new_edited, _) = db
+            .upsert_external_note(
+                mount.id, "archive/b.md", mount.root_folder_id, "B", "new body!",
+                "hash-b-new", "hash-b-new", "hash-b-new", 2, 9,
+                Some("C:\\tmp\\kb-mount-test\\archive\\b.md"), Some("md"),
+                Some("ok"), None, false,
+            )
+            .unwrap();
+
+        let removed = db.purge_replaced_missing_external_notes(mount.id).unwrap();
+        assert_eq!(removed, 2);
+        assert!(db.get_note(old_same).unwrap().is_none());
+        assert!(db.get_note(old_edited).unwrap().is_none());
+        assert!(db.get_note(old_only).unwrap().is_some());
+        assert!(db.get_note(new_same).unwrap().is_some());
+        assert!(db.get_note(new_edited).unwrap().is_some());
     }
 
     /// Windows 混用 `/` 时，`\\?\` 扩展路径会被 File::open 拒绝（os error 123）。

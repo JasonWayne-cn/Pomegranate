@@ -75,3 +75,9 @@ voice-model/
 # 临时测试/截图产物
 .tmp-office-test/
 .tmp_svg$n.png
+
+# 参考资料目录（本地留存，不进仓库）
+_Refer/
+
+# Archify 本地生成产物
+.archify/

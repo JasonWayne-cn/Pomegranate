@@ -1003,6 +1003,31 @@ impl AiService {
         Self::complete_once_with_progress(db, prompt, model_id, |_| {}).await
     }
 
+    /// JSON 模式一次性生成（文档实体/关系抽取等结构化任务）：低温、限制输出长度。
+    pub async fn complete_once_json(
+        db: &Database,
+        prompt: &str,
+        model_id: Option<i64>,
+        max_tokens: u32,
+    ) -> Result<String, AppError> {
+        let model = match model_id {
+            Some(id) => db.get_ai_model(id)?,
+            None => db.get_default_ai_model()?,
+        };
+        let provider = Self::provider_for_model(&model)?;
+        provider
+            .complete(
+                vec![json!({ "role": "user", "content": prompt })],
+                CompletionOptions {
+                    max_tokens: Some(max_tokens),
+                    temperature: Some(0.1),
+                    seed: None,
+                    json_mode: true,
+                },
+            )
+            .await
+    }
+
     /// 一次性多模态生成：prompt + 图片 data URI（仅支持视觉模型）。
     pub async fn complete_once_multimodal(
         db: &Database,

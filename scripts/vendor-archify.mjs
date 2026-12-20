@@ -116,6 +116,32 @@ function rewriteNodeImports(file, text) {
   );
 }
 
+/**
+ * 浏览器兼容补丁：上游 shared/diagnostics.mjs 在模块顶层构造 SharedArrayBuffer，
+ * 非 cross-origin isolated 的 WebView 会直接抛 "SharedArrayBuffer is not defined"。
+ * 改成惰性创建 + 能力探测；Atomics.wait 仅在 Node stderr 背压时使用，浏览器跳过即可。
+ */
+function patchBrowserDiagnostics(rel, text) {
+  if (rel !== "shared/diagnostics.mjs") return text;
+  const legacy = "const readerSignal = new Int32Array(new SharedArrayBuffer(4));";
+  if (!text.includes(legacy)) return text;
+  return text
+    .replace(
+      legacy,
+      "let readerSignal = null;",
+    )
+    .replace(
+      "  Atomics.wait(readerSignal, 0, 0, 1);",
+      [
+        "  if (!readerSignal) {",
+        "    if (typeof SharedArrayBuffer === \"undefined\" || typeof Atomics === \"undefined\" || typeof Atomics.wait !== \"function\") return;",
+        "    try { readerSignal = new Int32Array(new SharedArrayBuffer(4)); } catch { return; }",
+        "  }",
+        "  try { Atomics.wait(readerSignal, 0, 0, 1); } catch { /* main-thread browser disallows Atomics.wait */ }",
+      ].join("\n"),
+    );
+}
+
 function cleanVendorRenderers() {
   for (const sub of ["architecture", "shared"]) {
     const dir = join(VENDOR, sub);
@@ -135,7 +161,10 @@ cleanVendorRenderers();
 for (const [abs, rel] of closure) {
   const dest = join(VENDOR, rel);
   mkdirSync(dirname(dest), { recursive: true });
-  const rewritten = rewriteNodeImports(dest, readFileSync(abs, "utf8"));
+  const rewritten = patchBrowserDiagnostics(
+    rel,
+    rewriteNodeImports(dest, readFileSync(abs, "utf8")),
+  );
   writeFileSync(dest, rewritten, "utf8");
 }
 

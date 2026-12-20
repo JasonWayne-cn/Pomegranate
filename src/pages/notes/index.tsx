@@ -930,7 +930,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     keyword.trim().length > 0 &&
     viewMode === "list";
 
-  /** 列表视图下选中的文档 id，切换到其他视图/翻页自动清空 */
+  /** 当前页选中的文档 id，翻页/切换文件夹自动清空 */
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   /** 导出全部为 ZIP 的进行中状态 */
   const [exportingZip, setExportingZip] = useState(false);
@@ -1327,9 +1327,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           // 选中目录时默认只列直属文档；勾选「含子文件夹」才递归子孙目录。
           include_descendants:
             !isUncategorized && folderId ? searchRecursive : undefined,
-          // 只 list 视图才让用户切换 sort_by；卡片/时间线沿用默认
-          sort_by: viewMode === "list" ? sortBy : undefined,
-          sort_desc: viewMode === "list" ? sortDesc : undefined,
+          // 三种视图共用同一套排序工具条
+          sort_by: sortBy,
+          sort_desc: sortDesc,
           // 与左侧文档树一致：显示挂载目录里的 PDF/Word/Excel
           include_external_docs: true,
           // 默认仅标题检索；勾选「正文检索」时标题 + 正文（复用中文加权匹配）
@@ -1736,8 +1736,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       // startTransition 标记为非紧急，让 Segmented 滑块动画先跑完
       startTransition(() => {
         setViewMode(v as ViewMode);
-        // 切到非列表视图时清空批量选择（只有 list 有 checkbox）
-        if (v !== "list") setSelectedIds([]);
         if (v === "timeline") {
           loadNotes(1);
         }
@@ -2193,6 +2191,159 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     </div>
   );
 
+  const toggleNoteSelected = (id: number, checked: boolean) => {
+    setSelectedIds((prev) => {
+      if (checked) return prev.includes(id) ? prev : [...prev, id];
+      return prev.filter((x) => x !== id);
+    });
+  };
+
+  /** 文档工具条：列表 / 卡片 / 时间线三种视图共用 */
+  const docToolbar = !searchActive && (
+    <div
+      className="flex-shrink-0 flex items-center justify-between gap-2 px-3 py-2"
+      style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <Checkbox
+          checked={
+            data.items.length > 0 &&
+            data.items.every((n) => selectedIds.includes(n.id))
+          }
+          indeterminate={
+            selectedIds.length > 0 &&
+            !(
+              data.items.length > 0 &&
+              data.items.every((n) => selectedIds.includes(n.id))
+            )
+          }
+          onChange={(e) =>
+            setSelectedIds(
+              e.target.checked ? data.items.map((n) => n.id) : [],
+            )
+          }
+          style={{ fontSize: 12, whiteSpace: "nowrap" }}
+        >
+          全选
+        </Checkbox>
+        <span style={{ fontSize: 12, color: token.colorTextSecondary }}>
+          显示
+        </span>
+        <Popover
+          trigger="click"
+          placement="bottomLeft"
+          content={
+            <Checkbox.Group
+              value={fileKinds}
+              onChange={(values) => updateFileKinds(values as string[])}
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 4,
+              }}
+              options={NOTE_FILE_FILTERS.map((f) => ({
+                label: f.label,
+                value: f.value,
+              }))}
+            />
+          }
+        >
+          <Button size="small" title="可按文件类型过滤显示">
+            {fileKinds.length === NOTE_FILE_FILTER_VALUES.length
+              ? "全部"
+              : fileKinds.length === 0
+                ? "无"
+                : `已选 ${fileKinds.length}`}
+          </Button>
+        </Popover>
+        <span
+          style={{
+            fontSize: 12,
+            color: token.colorTextSecondary,
+            marginLeft: 4,
+          }}
+        >
+          排序
+        </span>
+        <Segmented
+          size="small"
+          value={sortBy}
+          onChange={(v) => setSortBy(v as SortMode)}
+          options={[
+            {
+              value: "title",
+              label: (
+                <Tooltip title="按标题可将相关文档列在一起">
+                  <span>标题</span>
+                </Tooltip>
+              ),
+            },
+            {
+              value: "default",
+              label: (
+                <Tooltip title="能够快速查看最新更改的文档">
+                  <span>修改时间</span>
+                </Tooltip>
+              ),
+            },
+            {
+              value: "created",
+              label: (
+                <Tooltip title="用于按历史查看文档">
+                  <span>创建时间</span>
+                </Tooltip>
+              ),
+            },
+            {
+              value: "custom",
+              label: (
+                <Tooltip title="自定义排序（列表视图可上下拖拽调整顺序）">
+                  <span>自定义</span>
+                </Tooltip>
+              ),
+            },
+          ]}
+        />
+        <Tooltip
+          title={
+            sortDesc
+              ? "当前：倒序（点击切换为顺序）"
+              : "当前：顺序（点击切换为倒序）"
+          }
+        >
+          <Button
+            size="small"
+            type="text"
+            icon={sortDesc ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
+            onClick={toggleSortDesc}
+            aria-label={sortDesc ? "切换为顺序" : "切换为倒序"}
+            style={{ paddingInline: 6 }}
+          >
+            {sortDesc ? "倒序" : "顺序"}
+          </Button>
+        </Tooltip>
+      </div>
+      <div className="flex items-center gap-2">
+        <Button
+          size="small"
+          loading={exportingZip}
+          onClick={() => void handleExportAllZip()}
+        >
+          导出全部
+        </Button>
+        {data.total > 0 && (
+          <Button
+            size="small"
+            icon={<Archive size={14} />}
+            onClick={handleTrashAll}
+          >
+            全部移到回收站
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <div className="flex-1 flex flex-col min-h-0 px-4">
       {/* 顶部标题栏：文档标题 + 文档图谱 + 子文件夹入口（单行不折行） */}
@@ -2370,8 +2521,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         </div>
       </div>
 
-      {/* 批量工具条：仅列表视图 + 有选中时显示 */}
-      {viewMode === "list" && selectedIds.length > 0 && (
+      {/* 批量工具条：有选中时显示（列表 / 卡片 / 时间线通用） */}
+      {selectedIds.length > 0 && (
         <div
           className="mb-2 flex items-center gap-2 flex-shrink-0"
           style={{
@@ -2515,151 +2666,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             overflow: "hidden",
           }}
         >
-          {/* 列表工具条：排序靠左，全部移到回收站靠右（搜索态下隐藏，避免误导） */}
-          {!searchActive && (
-          <div
-            className="flex-shrink-0 flex items-center justify-between gap-2 px-3 py-2"
-            style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <Checkbox
-                checked={
-                  data.items.length > 0 &&
-                  data.items.every((n) => selectedIds.includes(n.id))
-                }
-                indeterminate={
-                  selectedIds.length > 0 &&
-                  !(
-                    data.items.length > 0 &&
-                    data.items.every((n) => selectedIds.includes(n.id))
-                  )
-                }
-                onChange={(e) =>
-                  setSelectedIds(
-                    e.target.checked ? data.items.map((n) => n.id) : [],
-                  )
-                }
-                style={{ fontSize: 12, whiteSpace: "nowrap" }}
-              >
-                全选
-              </Checkbox>
-              <span style={{ fontSize: 12, color: token.colorTextSecondary }}>
-                显示
-              </span>
-              <Popover
-                trigger="click"
-                placement="bottomLeft"
-                content={
-                  <Checkbox.Group
-                    value={fileKinds}
-                    onChange={(values) => updateFileKinds(values as string[])}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                    }}
-                    options={NOTE_FILE_FILTERS.map((f) => ({
-                      label: f.label,
-                      value: f.value,
-                    }))}
-                  />
-                }
-              >
-                <Button size="small" title="可按文件类型过滤显示">
-                  {fileKinds.length === NOTE_FILE_FILTER_VALUES.length
-                    ? "全部"
-                    : fileKinds.length === 0
-                      ? "无"
-                      : `已选 ${fileKinds.length}`}
-                </Button>
-              </Popover>
-              <span
-                style={{
-                  fontSize: 12,
-                  color: token.colorTextSecondary,
-                  marginLeft: 4,
-                }}
-              >
-                排序
-              </span>
-              <Segmented
-                size="small"
-                value={sortBy}
-                onChange={(v) => setSortBy(v as SortMode)}
-                options={[
-                  {
-                    value: "title",
-                    label: (
-                      <Tooltip title="按标题可将相关文档列在一起">
-                        <span>标题</span>
-                      </Tooltip>
-                    ),
-                  },
-                  {
-                    value: "default",
-                    label: (
-                      <Tooltip title="能够快速查看最新更改的文档">
-                        <span>修改时间</span>
-                      </Tooltip>
-                    ),
-                  },
-                  {
-                    value: "created",
-                    label: (
-                      <Tooltip title="用于按历史查看文档">
-                        <span>创建时间</span>
-                      </Tooltip>
-                    ),
-                  },
-                  {
-                    value: "custom",
-                    label: (
-                      <Tooltip title="列表行可以上下拖拽调整顺序">
-                        <span>自定义</span>
-                      </Tooltip>
-                    ),
-                  },
-                ]}
-              />
-              <Tooltip
-                title={
-                  sortDesc
-                    ? "当前：倒序（点击切换为顺序）"
-                    : "当前：顺序（点击切换为倒序）"
-                }
-              >
-                <Button
-                  size="small"
-                  type="text"
-                  icon={sortDesc ? <ArrowDown size={14} /> : <ArrowUp size={14} />}
-                  onClick={toggleSortDesc}
-                  aria-label={sortDesc ? "切换为顺序" : "切换为倒序"}
-                  style={{ paddingInline: 6 }}
-                >
-                  {sortDesc ? "倒序" : "顺序"}
-                </Button>
-              </Tooltip>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button
-                size="small"
-                loading={exportingZip}
-                onClick={() => void handleExportAllZip()}
-              >
-                导出全部
-              </Button>
-              {data.total > 0 && (
-                <Button
-                  size="small"
-                  icon={<Archive size={14} />}
-                  onClick={handleTrashAll}
-                >
-                  全部移到回收站
-                </Button>
-              )}
-            </div>
-          </div>
-          )}
+          {docToolbar}
           <div className="flex-1 min-h-0 overflow-auto" data-tour="notes-list">
             {searchActive ? (
               <div className="p-3">
@@ -2851,6 +2858,20 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       {/* 卡片视图（虚拟滚动） */}
       {viewMode === "card" && (
         <>
+          {docToolbar && (
+            <div
+              className="flex-shrink-0"
+              style={{
+                background: token.colorBgContainer,
+                borderRadius: "var(--kb-radius-card)",
+                border: "1px solid var(--kb-border-card)",
+                marginBottom: 12,
+                overflow: "hidden",
+              }}
+            >
+              {docToolbar}
+            </div>
+          )}
           {loading ? (
             <Row gutter={[12, 12]}>
               {[1, 2, 3].map((i) => (
@@ -2904,6 +2925,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                                   borderLeft: note.is_pinned
                                     ? `3px solid ${token.colorWarning}`
                                     : undefined,
+                                  borderColor: selectedIds.includes(note.id)
+                                    ? token.colorPrimary
+                                    : undefined,
                                 }}
                                 styles={{
                                   body: {
@@ -2916,6 +2940,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                                 }}
                               >
                                 <div className="flex items-center gap-1 mb-1">
+                                  <Checkbox
+                                    checked={selectedIds.includes(note.id)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      toggleNoteSelected(note.id, e.target.checked)
+                                    }
+                                    style={{ flexShrink: 0 }}
+                                  />
                                   <Title
                                     level={5}
                                     ellipsis
@@ -3047,6 +3079,20 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       {/* 时间线视图 */}
       {viewMode === "timeline" && (
         <>
+          {docToolbar && (
+            <div
+              className="flex-shrink-0"
+              style={{
+                background: token.colorBgContainer,
+                borderRadius: "var(--kb-radius-card)",
+                border: "1px solid var(--kb-border-card)",
+                marginBottom: 12,
+                overflow: "hidden",
+              }}
+            >
+              {docToolbar}
+            </div>
+          )}
           {loading ? (
             <Card loading style={{ height: 200 }} />
           ) : data.items.length > 0 ? (
@@ -3077,6 +3123,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                           onClick={() => openNoteOrOffice(note)}
                         >
                           <div className="flex items-center gap-1.5">
+                            <Checkbox
+                              checked={selectedIds.includes(note.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) =>
+                                toggleNoteSelected(note.id, e.target.checked)
+                              }
+                              style={{ flexShrink: 0 }}
+                            />
                             <Text
                               style={{ fontSize: 13 }}
                               className="group-hover:text-blue-500 transition-colors"

@@ -8,6 +8,7 @@ use crate::models::{
     LlmEntityNote, LlmExtractBatchItem, LlmExtractResult, LlmExtractionStatus, LlmGraphData,
     LlmGraphScopeStatus,
 };
+use crate::services::extraction::config::ExtractConfig;
 use crate::services::llm_graph;
 use crate::state::AppState;
 
@@ -95,6 +96,35 @@ pub fn get_llm_extraction_status(
         .db
         .get_llm_extraction_status(note_id)
         .map_err(|e| e.to_string())
+}
+
+/// 批量查询一组文档的抽取状态（文档列表页状态标识用）。
+#[tauri::command]
+pub fn get_llm_extraction_statuses(
+    state: State<'_, AppState>,
+    note_ids: Vec<i64>,
+) -> Result<Vec<LlmExtractionStatus>, String> {
+    state
+        .db
+        .list_llm_extraction_statuses(&note_ids)
+        .map_err(|e| e.to_string())
+}
+
+/// 读取分层抽取配置（模式 / 阈值 / 并发 / 输出上限）。
+#[tauri::command]
+pub fn get_llm_graph_extract_config(
+    state: State<'_, AppState>,
+) -> Result<ExtractConfig, String> {
+    Ok(ExtractConfig::load(&state.db))
+}
+
+/// 保存分层抽取配置（字段会夹紧到安全范围）。
+#[tauri::command]
+pub fn set_llm_graph_extract_config(
+    state: State<'_, AppState>,
+    config: ExtractConfig,
+) -> Result<ExtractConfig, String> {
+    config.save(&state.db).map_err(|e| e.to_string())
 }
 
 /// 删除单篇文档的 LLM 图谱数据。

@@ -866,14 +866,23 @@ impl MountService {
             }
         }
         let mut movable_by_fingerprint: HashMap<(i64, i64), Vec<_>> = HashMap::new();
+        // 内容指纹相同的旧路径文档（用于 mtime 被外部复制/归档工具刷新的场景）
+        let mut movable_by_hash: HashMap<String, Vec<_>> = HashMap::new();
         for row in path_index {
+            if disk_rels.contains(&row.rel_path) {
+                continue;
+            }
             if let (Some(mtime), Some(size)) = (row.mtime, row.size) {
-                if !disk_rels.contains(&row.rel_path) {
-                    movable_by_fingerprint
-                        .entry((mtime, size))
-                        .or_default()
-                        .push(row);
-                }
+                movable_by_fingerprint
+                    .entry((mtime, size))
+                    .or_default()
+                    .push(row.clone());
+            }
+            if let Some(hash) = row.source_hash.as_deref().filter(|h| !h.is_empty()) {
+                movable_by_hash
+                    .entry(hash.to_string())
+                    .or_default()
+                    .push(row);
             }
         }
         let mut relocated_ids: HashSet<i64> = HashSet::new();
@@ -1100,6 +1109,57 @@ impl MountService {
 
             let content_hash = sha256_hex(&content);
             let indexed_hash = content_hash.clone();
+
+            // 外部归档/改名后若 mtime 被工具刷新（(mtime, size) 指纹已变），
+            // 但文件内容未变：再按内容指纹匹配旧路径的缺失影子文档，沿用原 note id。
+            if existing.is_none() {
+                if let Some(candidate) = movable_by_hash
+                    .get(&source_hash)
+                    .and_then(|list| {
+                        let mut iter = list
+                            .iter()
+                            .filter(|r| !relocated_ids.contains(&r.id))
+                            .filter(|r| {
+                                r.source_type
+                                    .as_deref()
+                                    .and_then(|t| classify_ext(&t.to_ascii_lowercase()))
+                                    .map(|k| k == kind)
+                                    .unwrap_or(true)
+                            });
+                        let first = iter.next()?;
+                        if iter.next().is_some() {
+                            None
+                        } else {
+                            Some(first.clone())
+                        }
+                    })
+                {
+                    let folder_id = db
+                        .ensure_external_folder(
+                            mount.id,
+                            mount.root_folder_id,
+                            &parent_rel(&rel),
+                        )
+                        .unwrap_or(mount.root_folder_id);
+                    if db
+                        .relocate_external_note(candidate.id, &rel, folder_id)
+                        .is_ok()
+                    {
+                        let _ = db.set_external_source_fingerprint(
+                            candidate.id,
+                            &source_hash,
+                            mtime,
+                            size,
+                        );
+                        relocated_ids.insert(candidate.id);
+                        seen_ids.push(candidate.id);
+                        result.updated += 1;
+                        result.scanned += 1;
+                        continue;
+                    }
+                }
+            }
+
             let src_type = if kind.is_binary() {
                 // 二进制文档始终保留类型，供 PDF/Word/Excel 预览；
                 // 不会被现有写回逻辑处理（写回只认 "md"）
@@ -1166,6 +1226,20 @@ impl MountService {
         match db.mark_external_missing_except(mount.id, &seen_ids) {
             Ok(n) => result.missing = n,
             Err(e) => result.errors.push(format!("标记缺失文件失败: {}", e)),
+        }
+
+        // 清理归档/移动后残留的重复缺失行（历史遗留、扫描间隙产生的新旧并存等）：
+        // 仅当同挂载内已有活跃影子文档与其内容或文件名+标题一致时才删除，避免误删。
+        match db.purge_replaced_missing_external_notes(mount.id) {
+            Ok(n) => {
+                if n > 0 {
+                    result.missing = result.missing.saturating_sub(n);
+                    log::info!("[mount] {}: 清理被替代的缺失影子文档 {} 篇", mount.name, n);
+                }
+            }
+            Err(e) => result
+                .errors
+                .push(format!("清理重复缺失文档失败: {}", e)),
         }
 
         // 文件被移动/归档后，旧目录会变成空壳；清掉它们让文档目录树与磁盘一致。

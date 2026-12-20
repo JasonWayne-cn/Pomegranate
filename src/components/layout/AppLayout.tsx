@@ -166,6 +166,16 @@ export function AppLayout() {
   // 文档编辑页：滚动由编辑器内部的正文主列 / 大纲列各自负责，
   // Content 不能再作为滚动容器，否则窗口最右会出现“整页”滚动条。
   const isEditorRoute = /^\/notes\/\d+\/?$/.test(location.pathname);
+  // 标签栏（文档列表按钮 + 文档标签）只在文档相关页面显示；
+  // 日记 / 待办 / 设置等其它页面不应出现这一行。
+  const isDocTabRoute =
+    location.pathname === "/notes" ||
+    location.pathname.startsWith("/notes/") ||
+    location.pathname.startsWith("/whiteboard/") ||
+    location.pathname === "/archify" ||
+    location.pathname === "/graph" ||
+    location.pathname === "/mindmap" ||
+    location.pathname === "/office";
   // 编辑器宿主常驻：首次进入文档编辑页后一直挂载，切到文档列表/其他页面只隐藏，
   // 这样编辑器容器与文档列表容器互相独立，返回任何已打开文档 tab 都无需重新加载。
   const [editorHostActivated, setEditorHostActivated] = useState(isEditorRoute);
@@ -682,7 +692,7 @@ export function AppLayout() {
         {/* 专注模式默认保留标签栏（focusModeKeepTabs）：活动栏/侧栏/顶栏都隐藏后，
             标签栏是唯一还能切文档的入口，一并隐藏就成了「锁死」。
             popout 窗口复用 focusMode 的精简布局，但它本身不需要标签栏。 */}
-        {!isPopoutWindow && (!focusModeRaw || focusModeKeepTabs) && <TabBar />}
+        {!isPopoutWindow && (!focusModeRaw || focusModeKeepTabs) && isDocTabRoute && <TabBar />}
         <Content
           style={{
             padding: isPluginViewRoute ? 0 : (focusMode ? 0 : 24),

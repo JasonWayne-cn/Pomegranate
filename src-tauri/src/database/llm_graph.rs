@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 
 use crate::database::Database;
 use crate::error::AppError;
@@ -129,6 +129,162 @@ impl Database {
         Ok(())
     }
 
+    /// 带分层抽取元数据替换抽取结果（extractor: llm / hybrid / local）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_llm_graph_with_meta(
+        &self,
+        note_id: i64,
+        content_hash: &str,
+        model_id: &str,
+        prompt_version: i32,
+        extractor: &str,
+        local_model_id: Option<&str>,
+        escalated_chunks: i64,
+        total_chunks: i64,
+        entities: &[LlmEntityRow],
+        relations: &[LlmRelationRow],
+    ) -> Result<(), AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM llm_graph_relations WHERE note_id = ?1", params![note_id])?;
+        tx.execute("DELETE FROM llm_graph_entities WHERE note_id = ?1", params![note_id])?;
+        for e in entities {
+            tx.execute(
+                "INSERT OR REPLACE INTO llm_graph_entities
+                    (note_id, norm_name, name, entity_type, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![note_id, e.norm_name, e.name, e.entity_type, e.description],
+            )?;
+        }
+        for r in relations {
+            tx.execute(
+                "INSERT OR REPLACE INTO llm_graph_relations
+                    (note_id, source_norm, target_norm, description, keywords)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![note_id, r.source_norm, r.target_norm, r.description, r.keywords],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO llm_graph_runs
+                (note_id, content_hash, model_id, prompt_version, status,
+                 entity_count, relation_count, error, extractor, local_model_id,
+                 escalated_chunks, total_chunks, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'done', ?5, ?6, NULL, ?7, ?8, ?9, ?10, datetime('now','localtime'))
+             ON CONFLICT(note_id) DO UPDATE SET
+                content_hash = excluded.content_hash,
+                model_id = excluded.model_id,
+                prompt_version = excluded.prompt_version,
+                status = 'done',
+                entity_count = excluded.entity_count,
+                relation_count = excluded.relation_count,
+                error = NULL,
+                extractor = excluded.extractor,
+                local_model_id = excluded.local_model_id,
+                escalated_chunks = excluded.escalated_chunks,
+                total_chunks = excluded.total_chunks,
+                updated_at = excluded.updated_at",
+            params![
+                note_id,
+                content_hash,
+                model_id,
+                prompt_version,
+                entities.len() as i64,
+                relations.len() as i64,
+                extractor,
+                local_model_id,
+                escalated_chunks,
+                total_chunks,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 读取完整运行信息（含 extractor），用于增量缓存键判定。
+    pub fn get_llm_graph_run_meta(
+        &self,
+        note_id: i64,
+    ) -> Result<Option<(String, String, i32, i64, i64, String)>, AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+        let result = conn
+            .query_row(
+                "SELECT content_hash, model_id, prompt_version, entity_count, relation_count, extractor
+                 FROM llm_graph_runs WHERE note_id = ?1 AND status = 'done'",
+                params![note_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i32>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(result)
+    }
+
+    /// 读取分块缓存（成功解析后的 RawPayload JSON）。
+    pub fn get_llm_chunk_cache(
+        &self,
+        note_id: i64,
+        chunk_hash: &str,
+        extractor: &str,
+        model_id: &str,
+        prompt_version: i32,
+    ) -> Result<Option<String>, AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM llm_graph_chunk_cache
+                 WHERE note_id = ?1 AND chunk_hash = ?2 AND extractor = ?3
+                   AND model_id = ?4 AND prompt_version = ?5",
+                params![note_id, chunk_hash, extractor, model_id, prompt_version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 写入分块缓存。
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_llm_chunk_cache(
+        &self,
+        note_id: i64,
+        chunk_hash: &str,
+        extractor: &str,
+        model_id: &str,
+        prompt_version: i32,
+        payload_json: &str,
+    ) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO llm_graph_chunk_cache
+                (note_id, chunk_hash, extractor, model_id, prompt_version, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now','localtime'))
+             ON CONFLICT(note_id, chunk_hash, extractor, model_id, prompt_version)
+             DO UPDATE SET payload_json = excluded.payload_json,
+                           updated_at = excluded.updated_at",
+            params![note_id, chunk_hash, extractor, model_id, prompt_version, payload_json],
+        )?;
+        Ok(())
+    }
+
+    /// 清空一篇文档的分块缓存（删除图谱时调用）。
+    pub fn clear_llm_chunk_cache(&self, note_id: i64) -> Result<(), AppError> {
+        let conn = self.conn.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+        conn.execute(
+            "DELETE FROM llm_graph_chunk_cache WHERE note_id = ?1",
+            params![note_id],
+        )?;
+        Ok(())
+    }
+
     /// 记录抽取失败（保留旧实体/关系，便于继续使用上次结果）。
     pub fn mark_llm_graph_failed(
         &self,
@@ -177,6 +333,10 @@ impl Database {
             "DELETE FROM llm_graph_runs WHERE note_id = ?1",
             params![note_id],
         )?;
+        conn.execute(
+            "DELETE FROM llm_graph_chunk_cache WHERE note_id = ?1",
+            params![note_id],
+        )?;
         Ok(())
     }
 
@@ -191,9 +351,14 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let result = conn
             .query_row(
-                "SELECT note_id, status, entity_count, relation_count,
-                        model_id, prompt_version, error, updated_at
-                 FROM llm_graph_runs WHERE note_id = ?1",
+                "SELECT r.note_id, r.status, r.entity_count, r.relation_count,
+                        r.model_id, r.prompt_version, r.error, r.updated_at,
+                        CASE WHEN r.status = 'done'
+                              AND COALESCE(n.content_hash, '') != r.content_hash
+                             THEN 1 ELSE 0 END
+                 FROM llm_graph_runs r
+                 LEFT JOIN notes n ON n.id = r.note_id
+                 WHERE r.note_id = ?1",
                 params![note_id],
                 |r| {
                     Ok(LlmExtractionStatus {
@@ -205,11 +370,67 @@ impl Database {
                         prompt_version: r.get(5)?,
                         error: r.get(6)?,
                         updated_at: r.get(7)?,
+                        is_stale: r.get::<_, i64>(8)? != 0,
                     })
                 },
             )
             .optional()?;
         Ok(result)
+    }
+
+    /// 批量查询一组文档的抽取状态（文档列表页用，避免 N+1）。
+    /// 未抽取过的文档不会出现在结果里。
+    pub fn list_llm_extraction_statuses(
+        &self,
+        note_ids: &[i64],
+    ) -> Result<Vec<LlmExtractionStatus>, AppError> {
+        if note_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // 去重并限制单次查询规模（列表页一页最多几百条）
+        let mut ids: Vec<i64> = note_ids.iter().copied().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(500);
+
+        let placeholders = ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT r.note_id, r.status, r.entity_count, r.relation_count,
+                    r.model_id, r.prompt_version, r.error, r.updated_at,
+                    CASE WHEN r.status = 'done'
+                          AND COALESCE(n.content_hash, '') != r.content_hash
+                         THEN 1 ELSE 0 END
+             FROM llm_graph_runs r
+             LEFT JOIN notes n ON n.id = r.note_id
+             WHERE r.note_id IN ({placeholders})"
+        );
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(ids.iter()), |r| {
+            Ok(LlmExtractionStatus {
+                note_id: r.get(0)?,
+                status: r.get(1)?,
+                entity_count: r.get(2)?,
+                relation_count: r.get(3)?,
+                model_id: r.get(4)?,
+                prompt_version: r.get(5)?,
+                error: r.get(6)?,
+                updated_at: r.get(7)?,
+                is_stale: r.get::<_, i64>(8)? != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// 读取增量判断所需的运行信息：(content_hash, model_id, prompt_version, entity_count, relation_count)。

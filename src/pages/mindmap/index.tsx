@@ -12,6 +12,7 @@ import { ArrowLeft, RefreshCw } from "lucide-react";
 import { noteApi } from "@/lib/api";
 import type { Note } from "@/types";
 import { MindMapView } from "@/components/notes/MindMapView";
+import { useTabsStore } from "@/store/tabs";
 
 export default function MindMapPage() {
   const { token } = antdTheme.useToken();
@@ -26,6 +27,7 @@ export default function MindMapPage() {
   }, [searchParams]);
 
   const [note, setNote] = useState<Note | null>(null);
+  const openTab = useTabsStore((s) => s.openTab);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -142,6 +144,18 @@ export default function MindMapPage() {
       cancelled = true;
     };
   }, [noteId, reloadKey]);
+
+  // 从文档列表直接进入思维导图时不会经过编辑器（编辑器才会 openTab），
+  // 这里为当前文档登记并激活标签，保证顶部 TabBar（文档列表按钮 + 文档名 tab）可见。
+  useEffect(() => {
+    if (!note) return;
+    openTab({
+      id: note.id,
+      title: note.title,
+      sourceFileType: note.source_file_type,
+      noteType: note.note_type,
+    });
+  }, [note, openTab]);
 
   return (
     <div className="flex flex-col h-full">

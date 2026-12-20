@@ -10,7 +10,7 @@ import {
   LayoutTemplate,
   FolderOpen,
   PenTool,
-  Network,
+  Sparkles,
   Globe,
 } from "lucide-react";
 
@@ -178,7 +178,7 @@ export function NewNoteButton({
     {
       key: "mindmap",
       label: "新建思维导图",
-      icon: <Network size={14} />,
+      icon: <Sparkles size={14} />,
       onClick: () => {
         void handleCreateMindMap();
       },
@@ -206,7 +206,7 @@ export function NewNoteButton({
     {
       key: "mindmap",
       label: "新建思维导图",
-      icon: <Network size={14} />,
+      icon: <Sparkles size={14} />,
       onClick: () => {
         void handleCreateMindMap();
       },

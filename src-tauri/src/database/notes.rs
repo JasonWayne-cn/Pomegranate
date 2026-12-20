@@ -645,6 +645,7 @@ impl Database {
         uncategorized: bool,
         include_descendants: bool,
         sort_by: Option<&str>,
+        sort_desc: Option<bool>,
         include_external_docs: bool,
         search_content: bool,
         file_kinds: Option<&[String]>,
@@ -675,11 +676,14 @@ impl Database {
         // 不影响 FTS 全文搜索 / MCP / AI RAG —— 那些走独立查询路径。
         // ext_index_only=0：外部二进制文档（PDF/Word/Excel）默认不进文档列表；
         // 文档树需要展示它们时由 include_external_docs 显式打开。
+        // ext_missing=0：外部文件被移动/归档后，旧路径影子文档仅作缺失保留（标签/反链），
+        // 不应再出现在主列表里，否则会与新路径文档同时显示形成重复条目。
         let mut conditions = vec![
             "is_deleted = 0".to_string(),
             "is_hidden = 0".to_string(),
             "is_scratch = 0".to_string(),
             "is_daily = 0".to_string(),
+            "ext_missing = 0".to_string(),
         ];
         if !include_external_docs {
             conditions.push("ext_index_only = 0".to_string());
@@ -753,12 +757,22 @@ impl Database {
         let offset = (page.saturating_sub(1)) * page_size;
         // 置顶文档永远优先（is_pinned DESC），二级排序由 sort_by 决定。
         // 兜底全部带上 updated_at DESC 防止同值时顺序抖动。
-        let order_clause = match sort_by.unwrap_or("default") {
-            "custom" => "is_pinned DESC, sort_order ASC, updated_at DESC",
-            "created" => "is_pinned DESC, created_at DESC, updated_at DESC",
-            "title" => "is_pinned DESC, title COLLATE NOCASE ASC, updated_at DESC",
-            // "default" 及未知值都走 updated_at DESC
-            _ => "is_pinned DESC, updated_at DESC",
+        let mode = sort_by.unwrap_or("default");
+        // 自然方向：标题升序，时间降序，自定义升序；None 时保持旧行为
+        let desc = sort_desc.unwrap_or(matches!(mode, "default" | "created"));
+        let dir = if desc { "DESC" } else { "ASC" };
+        let order_clause = match mode {
+            "custom" => format!(
+                "is_pinned DESC, sort_order {dir}, updated_at DESC"
+            ),
+            "created" => format!(
+                "is_pinned DESC, created_at {dir}, updated_at DESC"
+            ),
+            "title" => format!(
+                "is_pinned DESC, title COLLATE NOCASE {dir}, updated_at DESC"
+            ),
+            // "default" 及未知值都走 updated_at
+            _ => format!("is_pinned DESC, updated_at {dir}"),
         };
         let data_sql = format!(
             "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
@@ -1230,6 +1244,7 @@ impl Database {
         uncategorized: bool,
         include_descendants: bool,
         sort_by: Option<&str>,
+        sort_desc: Option<bool>,
         include_external_docs: bool,
         search_content: bool,
     ) -> Result<Vec<i64>, AppError> {
@@ -1255,6 +1270,7 @@ impl Database {
             "is_hidden = 0".to_string(),
             "is_scratch = 0".to_string(),
             "is_daily = 0".to_string(),
+            "ext_missing = 0".to_string(),
         ];
         if !include_external_docs {
             conditions.push("ext_index_only = 0".to_string());
@@ -1310,11 +1326,16 @@ impl Database {
         }
 
         let where_clause = format!("WHERE {}", conditions.join(" AND "));
-        let order_clause = match sort_by.unwrap_or("default") {
-            "custom" => "is_pinned DESC, sort_order ASC, updated_at DESC",
-            "created" => "is_pinned DESC, created_at DESC, updated_at DESC",
-            "title" => "is_pinned DESC, title COLLATE NOCASE ASC, updated_at DESC",
-            _ => "is_pinned DESC, updated_at DESC",
+        let mode = sort_by.unwrap_or("default");
+        let desc = sort_desc.unwrap_or(matches!(mode, "default" | "created"));
+        let dir = if desc { "DESC" } else { "ASC" };
+        let order_clause = match mode {
+            "custom" => format!("is_pinned DESC, sort_order {dir}, updated_at DESC"),
+            "created" => format!("is_pinned DESC, created_at {dir}, updated_at DESC"),
+            "title" => format!(
+                "is_pinned DESC, title COLLATE NOCASE {dir}, updated_at DESC"
+            ),
+            _ => format!("is_pinned DESC, updated_at {dir}"),
         };
 
         let sql = format!(

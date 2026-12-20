@@ -505,10 +505,10 @@ function DesktopTasksPage() {
     <div className="max-w-4xl mx-auto h-full flex flex-col min-h-0">
       {/* 标题栏：标题随 SidePanel 选择动态变化，操作栏只留视图模式 + AI + 新建
           顶部头(标题 + 搜索) flex-shrink-0 永不滚动；下面列表区单独可滚 */}
-      <div className="flex items-end justify-between mb-2 flex-shrink-0">
-        <div>
-          <h1 className="text-lg font-semibold flex items-center gap-2">
-            <CheckSquare size={20} style={{ color: token.colorPrimary }} />
+      <div className="flex flex-wrap items-end justify-between gap-2 mb-2 flex-shrink-0">
+        <div className="min-w-0 shrink-0">
+          <h1 className="text-lg font-semibold flex items-center gap-2 whitespace-nowrap">
+            <CheckSquare size={20} className="shrink-0" style={{ color: token.colorPrimary }} />
             {(() => {
               if (categoryParam === "none") return "未分类";
               if (categoryParam) {
@@ -533,14 +533,14 @@ function DesktopTasksPage() {
               return filterTitle(filter);
             })()}
           </h1>
-          <Text type="secondary" className="text-xs">
+          <Text type="secondary" className="text-xs whitespace-nowrap">
             {tasks.filter((t) => t.status === 0).length} 条未完成 ·{" "}
             <span style={{ color: token.colorError }}>
               {tasks.filter((t) => t.status === 0 && t.priority === 0).length} 条紧急
             </span>
           </Text>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
           <Segmented
             size="small"
             value={viewMode}

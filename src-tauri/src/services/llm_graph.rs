@@ -9,9 +9,13 @@
 //! - 分块与整体数量都有上限，控制单篇成本。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
-use serde::Deserialize;
+use futures::stream::{self, StreamExt};
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::Emitter;
 
@@ -23,6 +27,9 @@ use crate::models::{
 };
 use crate::services::ai::AiService;
 use crate::services::embedding::chunk_text;
+use crate::services::extraction::confidence as extract_confidence;
+use crate::services::extraction::config::{ExtractConfig, ExtractMode};
+use crate::services::extraction::local::{self as local_extractor, LocalPayload};
 use crate::services::hash::sha256_hex;
 
 const PROGRESS_EVENT: &str = "llm-graph:progress";
@@ -93,7 +100,7 @@ const ALLOWED_TYPES: [&str; 8] = [
     "event",
 ];
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawPayload {
     #[serde(default)]
     entities: Vec<RawEntity>,
@@ -101,7 +108,7 @@ struct RawPayload {
     relations: Vec<RawRelation>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawEntity {
     #[serde(default)]
     name: String,
@@ -111,7 +118,7 @@ struct RawEntity {
     description: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawRelation {
     #[serde(default, alias = "from")]
     source: String,
@@ -302,6 +309,92 @@ fn keywords_to_string(value: &Value) -> String {
     }
 }
 
+fn local_to_raw(local: &LocalPayload) -> RawPayload {
+    RawPayload {
+        entities: local
+            .entities
+            .iter()
+            .map(|e| RawEntity {
+                name: e.name.clone(),
+                entity_type: e.entity_type.clone(),
+                description: e.description.clone(),
+            })
+            .collect(),
+        relations: local
+            .relations
+            .iter()
+            .map(|r| RawRelation {
+                source: r.source.clone(),
+                target: r.target.clone(),
+                description: r.description.clone(),
+                keywords: Value::String(String::new()),
+            })
+            .collect(),
+    }
+}
+
+/// 单个分块的分层抽取：缓存 → 本地快路径（hybrid/local）→ LLM 升级。
+#[allow(clippy::too_many_arguments)]
+async fn extract_chunk_with_mode(
+    db: &Database,
+    note_id: i64,
+    title: &str,
+    chunk: &str,
+    model_id: &str,
+    mode: ExtractMode,
+    local_min_conf: f32,
+    max_escalations: usize,
+    llm_max_tokens: u32,
+    escalated_counter: &AtomicUsize,
+) -> Result<(RawPayload, bool), String> {
+    let chunk_hash = sha256_hex(chunk);
+    // LLM 分块缓存命中直接复用
+    if mode != ExtractMode::Local {
+        if let Ok(Some(cached)) =
+            db.get_llm_chunk_cache(note_id, &chunk_hash, "llm", model_id, PROMPT_VERSION)
+        {
+            if let Some(payload) = parse_payload(&cached) {
+                return Ok((payload, false));
+            }
+        }
+    }
+
+    let mut fallback_local: Option<RawPayload> = None;
+    if mode != ExtractMode::Llm {
+        let lp = local_extractor::extract_local(title, chunk);
+        let accept = extract_confidence::should_accept_local(&lp.entities, &lp.relations, local_min_conf);
+        let raw = local_to_raw(&lp);
+        if mode == ExtractMode::Local || accept {
+            return Ok((raw, false));
+        }
+        fallback_local = Some(raw);
+    }
+
+    // 升级 LLM：受每篇升级预算限制；预算耗尽时退回本地结果（若有）
+    if mode == ExtractMode::Hybrid {
+        let prev = escalated_counter.fetch_add(1, Ordering::SeqCst);
+        if prev >= max_escalations {
+            if let Some(local_raw) = fallback_local {
+                return Ok((local_raw, false));
+            }
+            return Err("升级额度已用尽且本地无结果".to_string());
+        }
+    } else {
+        let _ = max_escalations;
+    }
+
+    let prompt = build_prompt(title, chunk);
+    let text = AiService::complete_once_json(db, &prompt, None, llm_max_tokens)
+        .await
+        .map_err(|e| e.to_string())?;
+    let payload = parse_payload(&text).ok_or_else(|| "模型输出不是有效 JSON".to_string())?;
+    if let Ok(json) = serde_json::to_string(&payload) {
+        let _ = db.put_llm_chunk_cache(note_id, &chunk_hash, "llm", model_id, PROMPT_VERSION, &json);
+    }
+    let escalated = mode == ExtractMode::Hybrid;
+    Ok((payload, escalated))
+}
+
 /// 抽取单篇文档并落库。
 pub async fn extract_note(
     db: &Database,
@@ -315,14 +408,17 @@ pub async fn extract_note(
     let model = db.get_default_ai_model()?;
     let model_id = model.model_id.clone();
     let hash = content_hash(&note.content);
+    let cfg = ExtractConfig::load(db);
+    let mode = cfg.mode_enum();
 
     // 增量：内容、模型、Prompt 版本均未变化时直接复用上次结果
-    if let Some((cached_hash, cached_model, cached_version, entities, relations)) =
-        db.get_llm_graph_run(note_id)?
+    if let Some((cached_hash, cached_model, cached_version, entities, relations, cached_extractor)) =
+        db.get_llm_graph_run_meta(note_id)?
     {
         if cached_hash == hash
             && cached_model == model_id
             && cached_version == PROMPT_VERSION
+            && cached_extractor == mode.as_str()
         {
             progress.emit(
                 "note-done",
@@ -380,35 +476,68 @@ pub async fn extract_note(
         None,
     );
 
+    // 分块并发抽取（有界并发，乱序完成后按索引归并）
     for (i, chunk) in chunks.iter().enumerate() {
-        let prompt = build_prompt(&note.title, chunk);
         progress.emit(
             "chunk-start",
             note_id,
             &note.title,
             i + 1,
             chunk_count,
-            entities.len(),
-            relations.len(),
+            0,
+            0,
             None,
         );
-        match AiService::complete_once(db, &prompt, None).await {
-            Ok(text) => match parse_payload(&text) {
-                Some(payload) => {
-                    success_chunks += 1;
-                    merge_payload(&mut entities, &mut relations, payload);
+        let _ = chunk;
+    }
+    let escalated_counter = Arc::new(AtomicUsize::new(0));
+    let local_min_conf = cfg.local_min_confidence as f32;
+    let max_escalations = cfg.max_escalations_per_note;
+    let llm_max_tokens = cfg.llm_max_tokens;
+    let chunk_concurrency = cfg.chunk_concurrency.max(1);
+    let chunks_vec: Vec<String> = chunks.iter().map(|c| (*c).to_string()).collect();
+    let title_owned = note.title.clone();
+    let mut chunk_results: Vec<(usize, Result<(RawPayload, bool), String>)> =
+        stream::iter(chunks_vec.into_iter().enumerate())
+            .map(|(i, chunk)| {
+                let escalated_counter = escalated_counter.clone();
+                let title = title_owned.clone();
+                let model_id = model_id.clone();
+                async move {
+                    let r = extract_chunk_with_mode(
+                        db,
+                        note_id,
+                        &title,
+                        &chunk,
+                        &model_id,
+                        mode,
+                        local_min_conf,
+                        max_escalations,
+                        llm_max_tokens,
+                        &escalated_counter,
+                    )
+                    .await;
+                    (i, r)
                 }
-                None => {
-                    last_error = Some("模型输出不是有效 JSON".into());
-                    log::warn!(
-                        "[llm-graph] 文档 {} 的某个分块解析失败，已跳过",
-                        note_id
-                    );
+            })
+            .buffer_unordered(chunk_concurrency)
+            .collect()
+            .await;
+    chunk_results.sort_by_key(|(i, _)| *i);
+
+    let mut escalated_chunks = 0usize;
+    for (i, result) in chunk_results {
+        match result {
+            Ok((payload, escalated)) => {
+                success_chunks += 1;
+                if escalated {
+                    escalated_chunks += 1;
                 }
-            },
+                merge_payload(&mut entities, &mut relations, payload);
+            }
             Err(e) => {
-                last_error = Some(e.to_string());
-                log::warn!("[llm-graph] 文档 {} 抽取失败: {}", note_id, e);
+                last_error = Some(e.clone());
+                log::warn!("[llm-graph] 文档 {} 的分块 {} 抽取失败: {}", note_id, i + 1, e);
             }
         }
         progress.emit(
@@ -458,11 +587,15 @@ pub async fn extract_note(
     });
     relation_rows.truncate(MAX_RELATIONS);
 
-    db.replace_llm_graph(
+    db.replace_llm_graph_with_meta(
         note_id,
         &hash,
         &model_id,
         PROMPT_VERSION,
+        mode.as_str(),
+        None,
+        escalated_chunks as i64,
+        chunk_count as i64,
         &entity_rows,
         &relation_rows,
     )?;
@@ -556,33 +689,40 @@ pub async fn extract_notes(
     note_ids: &[i64],
     app: Option<&tauri::AppHandle>,
 ) -> Vec<LlmExtractBatchItem> {
-    let mut out = Vec::with_capacity(note_ids.len());
     let total = note_ids.len();
     let start = Instant::now();
-    for (i, id) in note_ids.iter().enumerate() {
-        let progress = ExtractProgress {
-            app,
-            scope: "folder",
-            note_index: i + 1,
-            note_total: total,
-            start,
-        };
-        match extract_note(db, *id, &progress).await {
-            Ok(result) => out.push(LlmExtractBatchItem {
-                note_id: *id,
-                ok: true,
-                error: None,
-                result: Some(result),
-            }),
-            Err(e) => out.push(LlmExtractBatchItem {
-                note_id: *id,
-                ok: false,
-                error: Some(e.to_string()),
-                result: None,
-            }),
-        }
-    }
-    out
+    let cfg = ExtractConfig::load(db);
+    let note_concurrency = cfg.note_concurrency.max(1);
+    let mut indexed: Vec<(usize, LlmExtractBatchItem)> = stream::iter(note_ids.iter().copied().enumerate())
+        .map(|(i, id)| async move {
+            let progress = ExtractProgress {
+                app,
+                scope: "folder",
+                note_index: i + 1,
+                note_total: total,
+                start,
+            };
+            let item = match extract_note(db, id, &progress).await {
+                Ok(result) => LlmExtractBatchItem {
+                    note_id: id,
+                    ok: true,
+                    error: None,
+                    result: Some(result),
+                },
+                Err(e) => LlmExtractBatchItem {
+                    note_id: id,
+                    ok: false,
+                    error: Some(e.to_string()),
+                    result: None,
+                },
+            };
+            (i, item)
+        })
+        .buffer_unordered(note_concurrency)
+        .collect()
+        .await;
+    indexed.sort_by_key(|(i, _)| *i);
+    indexed.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]

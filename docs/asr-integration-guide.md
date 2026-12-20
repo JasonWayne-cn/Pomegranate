@@ -1,5 +1,3 @@
-# 🎤 集成语音输入功能 —— 完整实施提示词
-
 > 本文档是给**其他项目**集成语音输入功能时的参考实现指南，可直接作为 prompt 喂给 AI 让它照着实现。\
 > 基于本知识库项目（Tauri 2 + Rust + React）实战经验沉淀，已抽象掉 Tauri 特定细节，跨栈通用。
 
@@ -11,7 +9,7 @@
 
 ---
 
-## 1. ASR 服务选型（关键决策）
+## 1\. ASR 服务选型（关键决策）
 
 **首选阿里云百炼 DashScope**（理由：注册送免费额度 / 后付费按用量 / 中文识别一流 / API 简洁 / 支持 base64 直传无需 OSS）。
 
@@ -57,7 +55,7 @@ Content-Type: application/json
 
 ---
 
-## 2. 架构设计
+## 2\. 架构设计
 
 ### 2.1 后端抽象（关键：未来扩展不破坏调用方）
 
@@ -116,7 +114,7 @@ async fn transcribe(cfg, audio_b64, mime, lang) -> Result<...> {
 
 ---
 
-## 3. 前端通用 MicButton 组件（关键复用件）
+## 3\. 前端通用 MicButton 组件（关键复用件）
 
 ### 3.1 状态机
 
@@ -171,7 +169,7 @@ interface MicButtonProps {
 
 ---
 
-## 4. 录音可视化（必做，体验关键）
+## 4\. 录音可视化（必做，体验关键）
 
 ### 4.1 实现：Web Audio API + AnalyserNode
 
@@ -207,7 +205,7 @@ box-shadow: 0 0 0
 
 ---
 
-## 5. 接入策略（按位置归类）
+## 5\. 接入策略（按位置归类）
 
 ### 5.1 短输入框（首选 `suffix`）
 
@@ -219,9 +217,9 @@ box-shadow: 0 0 0
     <MicButton onTranscribed={text => setValue(prev => prev ? `
 ```
 
-<span data-latex="{prev} " data-type="inline-math"></span>{text}\` : text)} /&gt;
-  }
-  allowClear  // 别忘了清空按钮（与 suffix 可共存）
+<span data-latex="{prev} " data-type="inline-math"></span>{text}\` : text)} /&gt;\
+}\
+allowClear // 别忘了清空按钮（与 suffix 可共存）\
 /&gt;
 
 适用：搜索框 / 标题 / 标签筛选 / 命令面板。
@@ -236,8 +234,8 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
   <MicButton onTranscribed={text => setDesc(prev => prev ? `
 ```
 
-<span data-latex="{prev}\n" data-type="inline-math"></span>{text}\` : text)} /&gt;
-&lt;/div&gt;
+<span data-latex="{prev}\n" data-type="inline-math"></span>{text}\` : text)} /&gt;\
+&lt;/div&gt;\
 &lt;Input.TextArea value={desc} onChange={...} /&gt;
 
 适用：任务描述 / AI 弹窗的目标 / 笔记参考材料。
@@ -261,10 +259,10 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
         form.setFieldValue("title", cur ? `
 ```
 
-<span data-latex="{cur} " data-type="inline-math"></span>{text}\` : text);
-      }} /&gt;
-    }
-  /&gt;
+<span data-latex="{cur} " data-type="inline-math"></span>{text}\` : text);\
+}} /&gt;\
+}\
+/&gt;\
 &lt;/Form.Item&gt;
 
 ### 5.5 富文本编辑器（Tiptap / ProseMirror / Slate）
@@ -283,7 +281,7 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
 
 ---
 
-## 6. 设置页 ASR 配置区
+## 6\. 设置页 ASR 配置区
 
 必备元素：
 
@@ -302,7 +300,7 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
 
 ---
 
-## 7. 全局快捷键 + QuickCaptureAsrModal（可选高级功能）
+## 7\. 全局快捷键 + QuickCaptureAsrModal（可选高级功能）
 
 ### 7.1 注册系统级热键
 
@@ -326,7 +324,7 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
 
 ---
 
-## 8. AI 智能解析任务（可选高级功能）
+## 8\. AI 智能解析任务（可选高级功能）
 
 新增一个 Command：`ai_extract_task_from_text(text) → TaskSuggestion`。
 
@@ -366,7 +364,7 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
 
 ---
 
-## 9. 浏览器/平台 注意事项
+## 9\. 浏览器/平台 注意事项
 
 - **Windows WebView2**：getUserMedia 默认允许（首次会弹系统权限框）
 - **macOS WKWebView / 打包应用**：需要在 `Info.plist` / `entitlements` 加 `NSMicrophoneUsageDescription`，否则首次录音被拒
@@ -375,7 +373,7 @@ TextArea 不支持 suffix，把 mic 放到 label 行右侧：
 
 ---
 
-## 10. 实施顺序建议
+## 10\. 实施顺序建议
 
 按优先级落地（每个阶段独立可发版）：
 
@@ -390,7 +388,7 @@ P1+P2 完成就能 80% 满足需求，P3/P4 是体验提升项。
 
 ---
 
-## 11. 验收清单
+## 11\. 验收清单
 
 - [ ] 设置页填入 API Key 后「测试连接」返回成功
 
@@ -408,7 +406,7 @@ P1+P2 完成就能 80% 满足需求，P3/P4 是体验提升项。
 
 ---
 
-## 12. 关键字段命名约定（避免 serde 坑）
+## 12\. 关键字段命名约定（避免 serde 坑）
 
 如果用 Rust + serde，`TaskSuggestion` 结构体的 `remind_before_minutes` 字段：
 
@@ -435,3 +433,7 @@ pub struct TaskSuggestion {
 - 设置页：`src/components/settings/AsrSection.tsx`
 - 全局快捷键：`src-tauri/src/services/shortcut.rs` 中 `global.asrCapture` binding
 - AI 解析：`src-tauri/src/services/ai.rs::extract_task_from_text`
+
+<p></p>
+
+<p></p>

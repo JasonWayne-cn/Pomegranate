@@ -31,6 +31,12 @@ fn build_filter_clause(
             sql.push_str(&format!(" AND n.folder_id IN ({})", list));
         }
     }
+    if filters.uncategorized == Some(true) {
+        sql.push_str(" AND n.folder_id IS NULL");
+    }
+    if filters.exclude_daily == Some(true) {
+        sql.push_str(" AND n.is_daily = 0");
+    }
 
     if let Some(ids) = &filters.tag_ids {
         if !ids.is_empty() {
@@ -166,7 +172,8 @@ impl Database {
              WHERE notes_fts MATCH ?1
                AND n.is_deleted = 0
                AND n.is_hidden = 0
-               AND n.is_scratch = 0{}
+               AND n.is_scratch = 0
+               AND n.ext_missing = 0{}
              ORDER BY bm25(notes_fts, 5.0, 1.0)
                     + (julianday('now') - julianday(n.updated_at)) * 0.005
              LIMIT ?2",
@@ -276,7 +283,7 @@ impl Database {
                     n.ext_index_only, n.ext_rel_path, m.root_path, m.read_only
              FROM notes n
              LEFT JOIN external_mounts m ON m.id = n.mount_id
-             WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0 AND ({}){}
+             WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0 AND n.ext_missing = 0 AND ({}){}
              ORDER BY _title_score ASC, n.updated_at DESC
              LIMIT ?{}",
             title_hit_expr,
@@ -608,6 +615,63 @@ mod tests {
     }
 
     #[test]
+    fn filters_uncategorized_only() {
+        let db = temp_db();
+        let f = db.create_folder("工作", None).unwrap().id;
+        let loose = add(&db, "未分类仓库说明", "未分类文档");
+        let in_folder = add_in_folder(&db, "分类仓库说明", "工作文档", Some(f));
+
+        let filters = SearchFilters {
+            uncategorized: Some(true),
+            ..Default::default()
+        };
+        let hits = db.search_notes_filtered("仓库说明", 20, &filters).unwrap();
+        let ids: Vec<i64> = hits.iter().map(|r| r.id).collect();
+        assert!(ids.contains(&loose), "未分类文档应命中: {:?}", ids);
+        assert!(
+            !ids.contains(&in_folder),
+            "有文件夹的文档不该命中未分类筛选: {:?}",
+            ids
+        );
+    }
+
+    /// 文档页全文检索口径：排除日记（列表本来就不显示），但 Office/PDF 索引文档必须保留。
+    #[test]
+    fn doc_fulltext_excludes_daily_but_keeps_office_pdf() {
+        let db = temp_db();
+        let daily = add(&db, "本地仓库说明日记", "今天的日记");
+        let office = add(&db, "本地仓库说明报表", "表格正文");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET is_daily = 1, daily_date = '2026-01-01' WHERE id = ?1",
+                [daily],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE notes SET ext_index_only = 1, source_file_path = 'C:\\\\tmp\\\\报表.xlsx' WHERE id = ?1",
+                [office],
+            )
+            .unwrap();
+        }
+
+        let filters = SearchFilters {
+            exclude_daily: Some(true),
+            ..Default::default()
+        };
+        let hits = db.search_notes_filtered("仓库说明", 20, &filters).unwrap();
+        let ids: Vec<i64> = hits.iter().map(|r| r.id).collect();
+        assert!(!ids.contains(&daily), "日记不该出现在文档页检索: {:?}", ids);
+        assert!(
+            ids.iter().any(|id| *id == office),
+            "Office/PDF 索引文档应出现在检索结果: {:?}",
+            ids
+        );
+        let office_hit = hits.iter().find(|r| r.id == office).unwrap();
+        assert!(office_hit.ext_index_only, "Office 结果应带 ext_index_only 标记");
+    }
+
+    #[test]
     fn filters_by_note_type() {
         let db = temp_db();
         let md = add(&db, "本地仓库说明", "普通文档");
@@ -897,7 +961,7 @@ mod tests {
 
         // 默认：仅标题，标题不含「基于」→ 不命中
         let (title_hits, _) = db
-            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, false, None)
+            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, None, true, false, None)
             .unwrap();
         assert!(
             !title_hits.iter().any(|n| n.id == target),
@@ -906,7 +970,7 @@ mod tests {
 
         // 开启正文检索：命中
         let (body_hits, total) = db
-            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, true, true, None)
+            .list_notes(None, Some("基于3DCS"), 1, 20, false, true, None, None, true, true, None)
             .unwrap();
         assert!(
             body_hits.iter().any(|n| n.id == target),
@@ -921,7 +985,7 @@ mod tests {
         let db = temp_db();
         add(&db, "文档", "正文");
         let (hits, total) = db
-            .list_notes(None, Some("!!!@@@"), 1, 20, false, true, None, true, true, None)
+            .list_notes(None, Some("!!!@@@"), 1, 20, false, true, None, None, true, true, None)
             .unwrap();
         assert!(hits.is_empty(), "纯符号查询不应返回任何文档");
         assert_eq!(total, 0);

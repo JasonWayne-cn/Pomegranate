@@ -398,8 +398,8 @@ impl Database {
             Option<String>,
         ) = conn.query_row(
             "SELECT
-                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0),
-                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0
+                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0 AND ext_missing = 0),
+                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0 AND ext_missing = 0
                                  AND substr(updated_at, 1, 10) = ?1),
                 COALESCE(SUM(word_count) FILTER (WHERE is_deleted = 0 AND ext_index_only = 0), 0),
                 MAX(updated_at) FILTER (WHERE is_deleted = 0 AND ext_index_only = 0)

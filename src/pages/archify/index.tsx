@@ -15,6 +15,7 @@ import { ArchifyTypeIcon } from "@/components/archify/archifyTypeIcons";
 import { parseArchifySource, type ArchifyArchitectureIR } from "@/lib/archify";
 import { archifyDiagramLabel, extractArchifyBlocks } from "@/lib/archifyAnalysis";
 import { officePathForNote } from "@/lib/office/resolveOffice";
+import { useTabsStore } from "@/store/tabs";
 
 /** 用户可选的 Archify 图型（无分析建议时下拉展示全部） */
 const ALL_DIAGRAM_TYPES = [
@@ -43,6 +44,7 @@ export default function ArchifyPage() {
   }, [searchParams]);
 
   const [note, setNote] = useState<Note | null>(null);
+  const openTab = useTabsStore((s) => s.openTab);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -204,6 +206,18 @@ export default function ArchifyPage() {
       cancelled = true;
     };
   }, [noteId, reloadKey]);
+
+  // 从文档列表直接进入框图页时不会经过编辑器（编辑器才会 openTab），
+  // 这里为当前文档登记并激活标签，保证顶部 TabBar（文档列表按钮 + 文档名 tab）可见。
+  useEffect(() => {
+    if (!note) return;
+    openTab({
+      id: note.id,
+      title: note.title,
+      sourceFileType: note.source_file_type,
+      noteType: note.note_type,
+    });
+  }, [note, openTab]);
 
   const blockSources = useMemo(() => extractArchifyBlocks(note?.content), [note?.content]);
   const parsedBlocks = useMemo(
