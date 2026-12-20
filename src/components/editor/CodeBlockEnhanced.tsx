@@ -38,6 +38,17 @@ import { ArchifyPreview } from "@/components/archify/ArchifyPreview";
 import { useEditorEditable } from "./useEditorEditable";
 const lowlight = createLowlight(common);
 
+/** 事件 / 选区是否落在绘图渲染后的 SVG 预览区里（Mermaid / Archify；不含源码编辑态） */
+function isInDiagramPreview(target: EventTarget | Node | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  return !!el?.closest(".mermaid-preview--svg, .archify-preview");
+}
+
 /** 不属于 lowlight 高亮语言、但在编辑器中有特殊 NodeView 行为的"伪语言" */
 const PSEUDO_LANGUAGES: { value: string; label: string }[] = [
   { value: "mermaid", label: "Mermaid 流程图" },
@@ -160,7 +171,25 @@ export const CodeBlockEnhanced = CodeBlockLowlight.extend({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(CodeBlockNodeView);
+    const render = ReactNodeViewRenderer(CodeBlockNodeView);
+    return (props) => {
+      const view = render(props) as {
+        stopEvent?: (event: Event) => boolean;
+        ignoreMutation?: (mutation: { type: string; target: Node }) => boolean;
+      };
+      // 绘图预览区（Mermaid / Archify）交给预览组件自己处理：单击只做选中、拖选文字、
+      // 双击才进编辑。否则 ProseMirror 会在 mousedown / 选区变化时把光标移进代码块，
+      // cursorInBlock=true → 预览瞬间切回源码，用户"点一下就变成文本"。
+      const origStopEvent = view.stopEvent?.bind(view);
+      const origIgnoreMutation = view.ignoreMutation?.bind(view);
+      view.stopEvent = (event) =>
+        isInDiagramPreview(event.target) ? true : (origStopEvent?.(event) ?? false);
+      view.ignoreMutation = (mutation) =>
+        mutation.type === "selection" && isInDiagramPreview(mutation.target)
+          ? true
+          : (origIgnoreMutation?.(mutation) ?? false);
+      return view as ReturnType<typeof render>;
+    };
   },
 
   /**
@@ -412,6 +441,7 @@ function CodeBlockNodeView({
   updateAttributes,
   editor,
   getPos,
+  deleteNode,
 }: NodeViewProps) {
   const language: string = (node.attrs.language as string | null) ?? "";
   const title: string = (node.attrs.title as string | null) ?? "";
@@ -660,12 +690,20 @@ function CodeBlockNodeView({
           />
         </Tooltip>
       </div>
-      {showMermaidPreview &&
-        (isArchify ? (
-          <ArchifyPreview code={codeText} onClick={focusIntoBlock} />
-        ) : (
-          <MermaidPreview code={codeText} onClick={focusIntoBlock} />
-        ))}
+      {/* Archify 预览常驻挂载，光标进块时仅 display:none 隐藏：
+          archify 编译是秒级计算，光标进出代码块反复卸载/重挂会触发无谓重渲染
+          （架构上有缓存兜底，这里再避免无谓卸载与 DOM 重建） */}
+      {isArchify && codeText.trim().length > 0 ? (
+        <div style={showMermaidPreview ? undefined : { display: "none" }}>
+          <ArchifyPreview
+            code={codeText}
+            onEdit={focusIntoBlock}
+            onDelete={() => deleteNode()}
+          />
+        </div>
+      ) : showMermaidPreview ? (
+        <MermaidPreview code={codeText} onEdit={focusIntoBlock} />
+      ) : null}
       {/* NodeViewContent 必须始终挂载在 DOM 中，否则 ProseMirror 无法把内容写入；
           mermaid 预览态下用 display:none 隐藏，但保留 PM 的 contentDOM 锚点 */}
       <pre

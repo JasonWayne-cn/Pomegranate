@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 104;
+pub const SCHEMA_VERSION: i32 = 107;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -141,6 +141,9 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             101 => migrate_v101_to_v102(conn)?,
             102 => migrate_v102_to_v103(conn)?,
             103 => migrate_v103_to_v104(conn)?,
+            104 => migrate_v104_to_v105(conn)?,
+            105 => migrate_v105_to_v106(conn)?,
+            106 => migrate_v106_to_v107(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3776,6 +3779,88 @@ fn migrate_v103_to_v104(conn: &Connection) -> Result<(), AppError> {
             ON ai_automations(enabled, next_run_at);",
     )?;
     set_version(conn, 104)?;
+    Ok(())
+}
+
+/// v104 -> v105：文档 Archify 适用性分析结果缓存
+///
+/// - 每篇文档一行，主键 note_id 跟随 notes 级联删除
+/// - content_hash + engine_version 用于复用 / 过期判定
+fn migrate_v104_to_v105(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v104 -> v105 (note_archify_analysis)");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_archify_analysis (
+            note_id             INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+            content_hash        TEXT NOT NULL,
+            engine_version      TEXT NOT NULL DEFAULT 'rules-v1',
+            has_archify         INTEGER NOT NULL DEFAULT 0,
+            archify_block_count INTEGER NOT NULL DEFAULT 0,
+            suitability         TEXT NOT NULL DEFAULT 'not_suitable',
+            score               INTEGER NOT NULL DEFAULT 0,
+            suggested_types     TEXT NOT NULL DEFAULT '[]',
+            reasons             TEXT NOT NULL DEFAULT '[]',
+            analyzed_at         TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        );",
+    )?;
+    set_version(conn, 105)?;
+    Ok(())
+}
+
+/// v105 -> v106：LLM 图谱分层抽取元数据 + 分块缓存
+fn migrate_v105_to_v106(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v105 -> v106 (llm_graph hybrid extraction meta)");
+    let run_cols = list_columns(conn, "llm_graph_runs")?;
+    let alters: [(&str, &str); 4] = [
+        ("extractor", "ALTER TABLE llm_graph_runs ADD COLUMN extractor TEXT NOT NULL DEFAULT 'llm';"),
+        ("local_model_id", "ALTER TABLE llm_graph_runs ADD COLUMN local_model_id TEXT;"),
+        ("escalated_chunks", "ALTER TABLE llm_graph_runs ADD COLUMN escalated_chunks INTEGER NOT NULL DEFAULT 0;"),
+        ("total_chunks", "ALTER TABLE llm_graph_runs ADD COLUMN total_chunks INTEGER NOT NULL DEFAULT 0;"),
+    ];
+    for (name, sql) in alters {
+        if !run_cols.iter().any(|c| c == name) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS llm_graph_chunk_cache (
+            note_id        INTEGER NOT NULL,
+            chunk_hash     TEXT NOT NULL,
+            extractor      TEXT NOT NULL,
+            model_id       TEXT NOT NULL,
+            prompt_version INTEGER NOT NULL,
+            payload_json   TEXT NOT NULL,
+            updated_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (note_id, chunk_hash, extractor, model_id, prompt_version)
+        );",
+    )?;
+    set_version(conn, 106)?;
+    Ok(())
+}
+
+/// v106 -> v107：Archify 独立保存的框图（不写入原文档正文）
+///
+/// - 按 note_id 关联文档，跟随 notes 级联删除
+/// - status: saved（已保存）/ draft（生成后自动落草的候选，每篇文档最多 1 条）
+/// - ir_json: 规范化后的 architecture IR JSON
+fn migrate_v106_to_v107(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v106 -> v107 (note_archify_diagrams)");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS note_archify_diagrams (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_id      INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            title        TEXT NOT NULL DEFAULT '',
+            diagram_type TEXT NOT NULL DEFAULT 'architecture',
+            ir_json      TEXT NOT NULL,
+            status       TEXT NOT NULL DEFAULT 'saved',
+            created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            updated_at   TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_note_archify_diagrams_note
+            ON note_archify_diagrams(note_id, updated_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_note_archify_diagrams_single_draft
+            ON note_archify_diagrams(note_id) WHERE status = 'draft';",
+    )?;
+    set_version(conn, 107)?;
     Ok(())
 }
 

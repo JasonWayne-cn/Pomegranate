@@ -6,6 +6,8 @@ pub mod ai_metrics;
 pub mod ai_spill;
 pub mod ai_tool_pipeline;
 pub mod app_lock;
+pub mod archify_analysis;
+pub mod archify_diagram;
 pub mod asr;
 pub mod asset_path;
 pub mod cards;
@@ -22,6 +24,8 @@ pub mod edit_log;
 pub mod font_metrics;
 pub mod dataset;
 pub mod db_recovery;
+// DeepSeek Harness 一键接入：读写 ~/.dsh/cordis.patch.yml 里本应用那段带标记的块（与 reeve 同一份实现）
+pub mod dsh_patch;
 pub mod dataset_detect;
 pub mod dataview;
 // EPUB 导入：zip + OPF/spine 解析，XHTML 转 Tiptap HTML（含 MathML → LaTeX）
@@ -43,6 +47,7 @@ pub mod excel_parser;
 #[cfg(desktop)]
 pub mod component;
 pub mod export;
+pub mod extraction;
 pub mod export_epub;
 pub mod export_html;
 // 功能扩展包（Engine Pack）：安装、校验、启停、运行
@@ -94,6 +99,8 @@ pub mod mcp_client;
 pub mod mcp_http;
 pub mod note;
 pub mod note_excerpt;
+// 笔记任务：汇总笔记里的 Markdown 任务框，勾选写回笔记和外部 md
+pub mod note_tasks;
 pub mod orphan_scan;
 pub mod pdf;
 // PDF 结构化抽取（文本段 + 图片坐标）仅桌面端：依赖 PDFium
@@ -146,6 +153,9 @@ pub mod task_reminder;
 // 待办桌面便签：多窗口仅桌面端
 #[cfg(desktop)]
 pub mod task_widget;
+// 便签置顶时贴边自动隐藏（后台轮询光标），仅桌面端
+#[cfg(desktop)]
+pub mod task_widget_dock;
 pub mod tasks;
 pub mod template;
 pub mod trash;

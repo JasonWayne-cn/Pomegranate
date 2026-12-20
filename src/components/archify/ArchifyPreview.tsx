@@ -1,12 +1,13 @@
 /**
- * 笔记内 ```archify 代码块预览：解析 JSON → 渲染框图，交互对齐 MermaidPreview。
+ * 文档内 ```archify 代码块预览：解析 JSON → 渲染框图，交互对齐 MermaidPreview。
  *
- * - 光标不在块内显示预览，点击预览聚焦回源码
- * - 全屏查看复用 MermaidFullscreenModal（只认 svgHtml 字符串，与 mermaid 无耦合）
+ * - 单击预览只做选中，不切回源码；双击 / Enter / F2 才进入源码编辑
+ * - 右上角：全屏查看（复用 MermaidFullscreenModal）与删除框图
  */
 import { useEffect, useMemo, useState } from "react";
+import type { KeyboardEvent } from "react";
 import { Tooltip } from "antd";
-import { Maximize2 } from "lucide-react";
+import { Maximize2, Trash2 } from "lucide-react";
 import { useAppStore } from "@/store";
 import { parseArchifySource, type ArchifyArchitectureIR } from "@/lib/archify";
 import { MermaidFullscreenModal } from "@/components/editor/MermaidFullscreenModal";
@@ -14,10 +15,14 @@ import { ArchifySvg } from "./ArchifySvg";
 
 export function ArchifyPreview({
   code,
-  onClick,
+  onEdit,
+  onDelete,
 }: {
   code: string;
-  onClick?: () => void;
+  /** 进入源码编辑（双击 / Enter / F2；解析失败时单击也可进入） */
+  onEdit?: () => void;
+  /** 删除整个 archify 代码块 */
+  onDelete?: () => void;
 }) {
   const themeCategory = useAppStore((s) => s.themeCategory);
   const resolvedTheme = themeCategory === "dark" ? "dark" : "light";
@@ -40,17 +45,24 @@ export function ArchifyPreview({
     setSvgHtml("");
   }, [code]);
 
+  const handleKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Enter" || e.key === "F2") {
+      e.preventDefault();
+      onEdit?.();
+    }
+  };
+
   if (parsed.error || !parsed.ir) {
     return (
       <div
-        className="mermaid-preview mermaid-preview-error"
-        onClick={onClick}
+        className="mermaid-preview mermaid-preview-error archify-preview"
+        onClick={onEdit}
         style={{
           padding: "12px 16px",
           border: "1px solid #ff7875",
           borderRadius: 6,
           background: "rgba(255,77,79,0.05)",
-          cursor: onClick ? "pointer" : "default",
+          cursor: onEdit ? "pointer" : "default",
         }}
       >
         <div style={{ fontWeight: 600, color: "#cf1322", marginBottom: 4 }}>
@@ -74,11 +86,37 @@ export function ArchifyPreview({
   return (
     <div
       className="mermaid-preview archify-preview"
-      style={{ position: "relative", padding: "12px 16px", overflow: "auto" }}
+      contentEditable={false}
+      tabIndex={0}
+      title="单击选中，双击编辑源码"
+      onKeyDown={handleKeyDown}
+      onDoubleClick={() => {
+        window.getSelection()?.removeAllRanges();
+        onEdit?.();
+      }}
+      style={{ position: "relative", padding: "12px 16px", overflow: "auto", outline: "none" }}
     >
-      <div onClick={onClick} style={{ cursor: onClick ? "pointer" : "default" }}>
+      <div>
         <ArchifySvg ir={parsed.ir} theme={resolvedTheme} onSvgReady={setSvgHtml} />
       </div>
+      {onDelete && (
+        <Tooltip title="删除该框图">
+          <button
+            type="button"
+            aria-label="删除框图"
+            className="mermaid-preview__fullscreen-btn"
+            style={{ right: 44 }}
+            contentEditable={false}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDelete();
+            }}
+          >
+            <Trash2 size={14} />
+          </button>
+        </Tooltip>
+      )}
       <Tooltip title="全屏查看（滚轮缩放 / 拖拽平移）">
         <button
           type="button"

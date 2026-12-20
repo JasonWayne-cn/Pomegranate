@@ -12,7 +12,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { Spin, Tooltip } from "antd";
 import { Maximize, ZoomIn, ZoomOut } from "lucide-react";
 import { useAppStore } from "@/store";
-import { renderArchitectureSvg, type ArchifyArchitectureIR } from "@/lib/archify";
+import { renderArchitectureSvgAsync, type ArchifyArchitectureIR } from "@/lib/archify";
 import "@/lib/archify/vendor/archify-svg.css";
 import "./archify.css";
 
@@ -86,11 +86,39 @@ export function ArchifySvg({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const suppressClickRef = useRef(false);
+  /** 用户是否手动缩放/拖拽过（决定容器 resize 时是否重新自动适应） */
+  const userViewRef = useRef(false);
   const [view, setView] = useState<Viewport>(IDENTITY_VIEW);
+
+  /**
+   * 适应窗口：把整张图按容器尺寸等比缩放到完整可见（contain）。
+   *
+   * SVG 以 width:100%;height:auto 渲染，宽高比高的图会超出容器高度被
+   * overflow:hidden 裁掉上下两端；这里按 viewBox 纵横比算出缩放比。
+   */
+  const fitView = useCallback(() => {
+    const stage = stageRef.current;
+    const host = hostRef.current;
+    if (!stage || !host) return;
+    const svgEl = host.querySelector("svg") as SVGSVGElement | null;
+    if (!svgEl) return;
+    const vb = svgEl.viewBox?.baseVal;
+    if (!vb || vb.width <= 0 || vb.height <= 0) return;
+    const stageW = stage.clientWidth;
+    const stageH = stage.clientHeight;
+    if (stageW <= 0 || stageH <= 0) return;
+    // content 宽度 = 舞台宽度，svg 高度随纵横比推出来
+    const naturalW = stageW;
+    const naturalH = (stageW * vb.height) / vb.width;
+    const next = clampScale(Math.min(stageW / naturalW, stageH / naturalH, 1) * 0.98);
+    setView({ scale: next, tx: 0, ty: 0 });
+    userViewRef.current = false;
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    renderArchitectureSvg(JSON.parse(irKey) as ArchifyArchitectureIR, {
+    // Worker 渲染 + 编译缓存：同一图/主题只编译一次，且不阻塞主线程
+    renderArchitectureSvgAsync(ir, {
       theme: resolvedTheme,
       namespace,
     })
@@ -119,11 +147,31 @@ export function ArchifySvg({
   const error = fresh ? state.error : null;
   const hasSvg = Boolean(svg);
 
-  // 图内容/主题变化时复位视口
+  // 图内容/主题变化时复位视口（缩放/平移由下方适应窗口逻辑重新计算）
   useEffect(() => {
     setView(IDENTITY_VIEW);
+    userViewRef.current = false;
     suppressClickRef.current = false;
   }, [irKey, resolvedTheme]);
+
+  // 拿到新 SVG 后自动适应窗口：整图完整可见，不再出现底部/顶部被裁
+  useEffect(() => {
+    if (!interactive || !hasSvg) return;
+    const raf = requestAnimationFrame(() => fitView());
+    return () => cancelAnimationFrame(raf);
+  }, [interactive, hasSvg, renderKey, fitView]);
+
+  // 容器尺寸变化时（未手动缩放/平移过）重新适应窗口
+  useEffect(() => {
+    if (!interactive || !hasSvg) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const ro = new ResizeObserver(() => {
+      if (!userViewRef.current) fitView();
+    });
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [interactive, hasSvg, fitView]);
 
   // 选中态：给对应节点加 class（CSS 据此高亮并弱化其他节点）
   useEffect(() => {
@@ -145,6 +193,7 @@ export function ArchifySvg({
     if (!stage) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      userViewRef.current = true;
       const rect = stage.getBoundingClientRect();
       const mx = e.clientX - rect.left - rect.width / 2;
       const my = e.clientY - rect.top - rect.height / 2;
@@ -171,6 +220,7 @@ export function ArchifySvg({
       if (!drag.moved) {
         if (Math.abs(dx) + Math.abs(dy) <= 3) return;
         drag.moved = true;
+        userViewRef.current = true;
       }
       drag.x = e.clientX;
       drag.y = e.clientY;
@@ -211,6 +261,7 @@ export function ArchifySvg({
     const unit = contentW / vb.width;
     const qx = (box.x + box.width / 2 - vb.x) * unit;
     const qy = (box.y + box.height / 2 - vb.y) * unit;
+    userViewRef.current = true;
     setView((v) => {
       const s = Math.min(2.5, Math.max(1.4, v.scale));
       return { scale: s, tx: -(qx - contentW / 2) * s, ty: -(qy - contentH / 2) * s };
@@ -218,6 +269,7 @@ export function ArchifySvg({
   }, [focusRequest, hasSvg]);
 
   const zoomBy = useCallback((factor: number) => {
+    userViewRef.current = true;
     setView((v) => {
       const next = clampScale(v.scale * factor);
       const k = next / v.scale;
@@ -225,7 +277,7 @@ export function ArchifySvg({
     });
   }, []);
 
-  const resetView = useCallback(() => setView(IDENTITY_VIEW), []);
+  const resetView = useCallback(() => fitView(), [fitView]);
 
   function handleStageMouseDown(e: React.MouseEvent<HTMLDivElement>) {
     if (!interactive || e.button !== 0) return;

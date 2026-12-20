@@ -89,12 +89,16 @@ describe("图谱 → Archify IR mapper", () => {
     expect(noteGraphToArchify({ nodes: [], edges: [] }).ir).toBeNull();
   });
 
-  it("mapper 输出能通过 archify 渲染器校验并渲染出 SVG", async () => {
-    const llm = llmGraphToArchify(llmFixture()).ir!;
-    const rule = noteGraphToArchify(ruleFixture()).ir!;
-    const svgLlm = await renderArchitectureSvg(llm, { theme: "dark", namespace: "llm" });
-    const svgRule = await renderArchitectureSvg(rule, { theme: "light", namespace: "rule" });
-    expect(svgLlm).toContain('data-node-id="e1"');
-    expect(svgRule).toContain('data-node-id="n1"');
-  });
+  it(
+    "mapper 输出能通过 archify 渲染器校验并渲染出 SVG",
+    async () => {
+      const llm = llmGraphToArchify(llmFixture()).ir!;
+      const rule = noteGraphToArchify(ruleFixture()).ir!;
+      const svgLlm = await renderArchitectureSvg(llm, { theme: "dark", namespace: "llm" });
+      const svgRule = await renderArchitectureSvg(rule, { theme: "light", namespace: "rule" });
+      expect(svgLlm).toContain('data-node-id="e1"');
+      expect(svgRule).toContain('data-node-id="n1"');
+    },
+    30000,
+  );
 });

@@ -788,6 +788,8 @@ export interface NoteQuery {
   include_descendants?: boolean;
   /** 排序模式：默认按 is_pinned DESC, updated_at DESC */
   sort_by?: "default" | "custom" | "created" | "title";
+  /** 排序方向：true = 倒序；省略时标题升序、时间降序、自定义升序 */
+  sort_desc?: boolean;
   /** 是否包含外部二进制文档（PDF/Word/Excel）；文档树传 true */
   include_external_docs?: boolean;
   /** true 时 keyword 同时匹配标题与正文；默认只匹配标题 */
@@ -948,6 +950,10 @@ export type DatasetSchema = Dataset & {
 export interface SearchFilters {
   /** 限定文件夹（需前端展开成含子孙的完整 id 列表） */
   folderIds?: number[];
+  /** true 时只匹配未分类文档（folder_id IS NULL） */
+  uncategorized?: boolean;
+  /** true 时排除日记（文档页全文检索与列表口径保持一致） */
+  excludeDaily?: boolean;
   /** 限定标签，文档需**同时**含全部所选标签（AND 语义） */
   tagIds?: number[];
   /** 更新时间下界（含），格式与 notes.updated_at 一致 */
@@ -1090,6 +1096,8 @@ export interface LlmExtractionStatus {
   prompt_version: number;
   error: string | null;
   updated_at: string;
+  /** 文档正文在抽取后是否已更新（需重新抽取）；后端缺省为 false */
+  is_stale?: boolean;
 }
 
 /** 图谱作用域状态（文件夹子树 / 全库） */
@@ -1133,6 +1141,56 @@ export interface LlmGraphProgress {
   entities: number;
   relations: number;
   error: string | null;
+}
+
+// ─── Archify 文档适用性分析 ───────────────────
+
+export type ArchifySuitability =
+  | "recommended"
+  | "maybe"
+  | "not_suitable"
+  | "not_applicable";
+
+export interface ArchifyTypeSuggestion {
+  diagram_type: string;
+  score: number;
+}
+
+/** 单篇文档的 Archify 适用性分析状态 */
+export interface ArchifyAnalysisStatus {
+  note_id: number;
+  has_archify: boolean;
+  archify_block_count: number;
+  suitability: ArchifySuitability | string;
+  score: number;
+  suggested_types: ArchifyTypeSuggestion[];
+  reasons: string[];
+  /** 正文或分析引擎版本相对分析时已变化 */
+  is_stale: boolean;
+  engine_version: string;
+  analyzed_at: string;
+}
+
+/** AI 生成的 Archify 框图（architecture IR 的 pretty JSON） */
+export interface ArchifyGeneratedDiagram {
+  note_id: number;
+  diagram_type: string;
+  title: string;
+  archify_json: string;
+}
+
+/** 独立保存的 Archify 框图（note_archify_diagrams 表，不写入原文档正文） */
+export interface ArchifyDiagram {
+  id: number;
+  note_id: number;
+  title: string;
+  diagram_type: string;
+  /** architecture IR 的 JSON 字符串 */
+  ir_json: string;
+  /** saved | draft */
+  status: "saved" | "draft" | string;
+  created_at: string;
+  updated_at: string;
 }
 
 // ─── AI 知识问答 ─────────────────────────────
@@ -2423,6 +2481,28 @@ export interface TaskQuery {
   uncategorized?: boolean;
 }
 
+// ─── 笔记任务 ─────────────────────────────────
+
+/** 笔记正文里的一条 Markdown 任务（Rust services::note_tasks::NoteTask） */
+export interface NoteTask {
+  note_id: number;
+  note_title: string;
+  folder_id: number | null;
+  is_daily: boolean;
+  note_updated_at: string;
+  /** 0 起的行号；勾选时和 text 一起回传做双重定位 */
+  line: number;
+  checked: boolean;
+  text: string;
+  /** 缩进层级，子任务用 */
+  depth: number;
+}
+
+export interface NoteTaskToggleResult {
+  /** 外部 .md 写回结果；null = 笔记没关联外部文件 */
+  writeback: WriteBackResult | null;
+}
+
 // ─── 待办分类 ─────────────────────────────────
 
 export interface TaskCategory {
@@ -2552,6 +2632,24 @@ export interface LanSyncStatus {
   lastClientSync: string | null;
   /** 「本机中转」源最近一次同步失败的错误 */
   hostLastError: string | null;
+  /** 本机所有可选的 IPv4 网卡（已按自动模式的推荐顺序排好） */
+  interfaces: LanInterface[];
+  /** 用户指定的网卡名；null = 自动 */
+  selectedIface: string | null;
+  /** 指定的网卡当前不在（拔了网线 / 关了虚拟机），已临时退回自动 */
+  selectedIfaceMissing: boolean;
+}
+
+/** 一块带 IPv4 的网卡，对应 Rust `services::lan_sync::LanInterface` */
+export interface LanInterface {
+  name: string;
+  ip: string;
+  /** 按网卡名判断的虚拟网卡（虚拟机 / WSL / Docker / VPN 等） */
+  isVirtual: boolean;
+  /** 私网地址（10/8、172.16/12、192.168/16） */
+  isPrivate: boolean;
+  /** 出口网卡（默认路由） */
+  isDefaultRoute: boolean;
 }
 
 export interface SyncBackend {
@@ -3626,6 +3724,8 @@ export interface TaskWidget {
   height: number;
   visible: boolean;
   showDone: boolean;
+  /** 置顶时拖到屏幕边缘自动缩进去（旧配置默认开） */
+  edgeHide: boolean;
 }
 
 /** 改便签设置：不传的字段不动 */
@@ -3635,4 +3735,5 @@ export interface TaskWidgetPatch {
   color?: TaskWidgetColor;
   layer?: TaskWidgetLayer;
   showDone?: boolean;
+  edgeHide?: boolean;
 }

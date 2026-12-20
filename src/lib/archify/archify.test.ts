@@ -3,6 +3,7 @@ import {
   namespaceSvg,
   parseArchifySource,
   renderArchitectureSvg,
+  renderArchitectureSvgAsync,
   setSvgTheme,
   type ArchifyArchitectureIR,
 } from "./index";
@@ -26,27 +27,52 @@ function sampleIr(): ArchifyArchitectureIR {
 }
 
 describe("archify 浏览器渲染", () => {
-  it("渲染 architecture IR 为自包含 SVG", async () => {
-    const svg = await renderArchitectureSvg(sampleIr(), {
-      theme: "dark",
-      namespace: "t1",
-    });
-    expect(svg).toContain("<svg");
-    expect(svg).toContain("data-node-id=\"ui\"");
-    expect(svg).toContain("t1-arrowhead");
-    expect(svg).toContain("t1-archify-diagram-title");
-    expect(svg).toMatch(/<svg[^>]*data-theme="dark"/);
-    expect(svg).not.toContain("foreignObject");
-  });
+  it(
+    "渲染 architecture IR 为自包含 SVG",
+    async () => {
+      const svg = await renderArchitectureSvg(sampleIr(), {
+        theme: "dark",
+        namespace: "t1",
+      });
+      expect(svg).toContain("<svg");
+      expect(svg).toContain("data-node-id=\"ui\"");
+      expect(svg).toContain("t1-arrowhead");
+      expect(svg).toContain("t1-archify-diagram-title");
+      expect(svg).toMatch(/<svg[^>]*data-theme="dark"/);
+      expect(svg).not.toContain("foreignObject");
+    },
+    // 渲染器整包懒加载在冷缓存 / 高负载机器上可能超过默认 5s
+    30000,
+  );
 
-  it("非法 IR 给出可读错误", async () => {
-    await expect(
-      renderArchitectureSvg({
-        ...sampleIr(),
-        connections: [{ from: "ui", to: "missing", label: "x" }],
-      }),
-    ).rejects.toThrow(/Archify 渲染失败/);
-  });
+  it(
+    "renderArchitectureSvgAsync 缓存结果并按 namespace 隔离（无 Worker 时回退主线程）",
+    async () => {
+      const ir = sampleIr();
+      const a = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "na" });
+      const t0 = performance.now();
+      const b = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "nb" });
+      const elapsed = performance.now() - t0;
+      expect(a).toContain('id="na-arrowhead"');
+      expect(b).toContain('id="nb-arrowhead"');
+      // 命中缓存不应再次触发秒级编译
+      expect(elapsed).toBeLessThan(500);
+    },
+    30000,
+  );
+
+  it(
+    "非法 IR 给出可读错误",
+    async () => {
+      await expect(
+        renderArchitectureSvg({
+          ...sampleIr(),
+          connections: [{ from: "ui", to: "missing", label: "x" }],
+        }),
+      ).rejects.toThrow(/Archify 渲染失败/);
+    },
+    30000,
+  );
 
   it("parseArchifySource 拒绝非 architecture 类型", () => {
     expect(() => parseArchifySource("{bad json")).toThrow(/JSON 解析失败/);

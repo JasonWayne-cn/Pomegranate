@@ -1,105 +1,187 @@
 /**
- * Archify 框图渲染入口（浏览器侧，懒加载 vendored 渲染核心）。
+ * Archify 框图渲染入口（浏览器侧）。
  *
- * 只复用 archify 的 architecture 渲染器：JSON IR → 自包含 SVG（约 30-40 KB），
- * 不携带 viewer 运行时。vendored 源码由 scripts/vendor-archify.mjs 同步。
+ * - `renderCore.ts`：纯渲染核心，可在 Web Worker 中运行
+ * - 本文件：UI 使用的 `renderArchitectureSvgAsync` —— Web Worker 渲染 + 内存缓存
+ *   + 并发请求去重；Worker 不可用时回退主线程同步渲染
+ *
+ * 为什么要 Worker + 缓存：`compileArchitecture` 对自动布局的复杂图是数秒级的
+ * 同步计算（12 组件/15 连线的图实测 8~20s），跑在主线程会冻结整个 WebView，
+ * 表现为文档/大纲加载卡顿；而切 tab、光标进出代码块都会重新挂载预览，必须
+ * 缓存同一 IR+主题的结果避免反复编译。
  */
 import type { ArchifyArchitectureIR } from "./ir";
-import { namespaceSvg, setSvgTheme } from "./namespaceSvg";
+import {
+  normalizeArchitectureIr,
+  renderArchitectureSvg,
+  type ArchifyRenderOptions,
+} from "./renderCore";
+import { namespaceSvg } from "./namespaceSvg";
 
 export type { ArchifyArchitectureIR } from "./ir";
-export { namespaceSvg, setSvgTheme } from "./namespaceSvg";
+export type { ArchifyRenderOptions } from "./renderCore";
+export {
+  namespaceSvg,
+  parseArchifySource,
+  renderArchitectureSvg,
+  setSvgTheme,
+} from "./renderCore";
 
-export interface ArchifyRenderOptions {
+interface ArchifyWorkerRequest {
+  id: number;
+  ir: ArchifyArchitectureIR;
   theme?: "light" | "dark";
-  /** 多图同页时的 id 前缀 */
-  namespace?: string;
 }
 
-/** vendored 模块里有 `process.env.ARCHIFY_*` 读取；浏览器无 process，补一个空壳 */
-function ensureProcessShim(): void {
-  const g = globalThis as unknown as { process?: { env?: Record<string, string>; argv?: string[] } };
-  if (!g.process) {
-    g.process = { env: {}, argv: [] };
-  } else if (!g.process.env) {
-    g.process.env = {};
+interface ArchifyWorkerResponse {
+  id: number;
+  ok: boolean;
+  svg?: string;
+  error?: string;
+}
+
+/** 编译结果缓存：key = `${theme}|${规范化 IR JSON}` → 已套主题、未加 namespace 的 SVG */
+const SVG_CACHE = new Map<string, string>();
+const MAX_SVG_CACHE = 32;
+/** 同一 key 的并发请求共享一次编译（StrictMode 双触发 / 多实例同图） */
+const IN_FLIGHT = new Map<string, Promise<string>>();
+
+interface PendingCall {
+  resolve: (svg: string) => void;
+  reject: (error: Error) => void;
+}
+
+let worker: Worker | null = null;
+let workerBroken = false;
+let nextWorkerId = 1;
+const pending = new Map<number, PendingCall>();
+
+/** ok:false 是渲染本身失败（IR 非法等），不应在主线程重试 */
+function renderError(message: string): Error {
+  const err = new Error(message);
+  err.name = "ArchifyRenderError";
+  return err;
+}
+
+function settleAll(error: Error): void {
+  for (const call of pending.values()) call.reject(error);
+  pending.clear();
+}
+
+function ensureWorker(): Worker | null {
+  if (worker) return worker;
+  if (workerBroken || typeof Worker === "undefined") return null;
+  try {
+    const w = new Worker(
+      new URL("../../workers/archify.worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    w.addEventListener("message", (event: MessageEvent<ArchifyWorkerResponse>) => {
+      const data = event.data;
+      const call = pending.get(data.id);
+      if (!call) return;
+      pending.delete(data.id);
+      if (data.ok && typeof data.svg === "string") {
+        call.resolve(data.svg);
+      } else {
+        call.reject(renderError(data.error ?? "Archify 渲染失败"));
+      }
+    });
+    w.addEventListener("error", (event: ErrorEvent) => {
+      // worker 脚本本身加载/运行崩溃：后面统一走主线程回退
+      console.warn("[archify] worker 异常，回退主线程渲染:", event.message);
+      workerBroken = true;
+      worker = null;
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+      settleAll(new Error(event.message || "Archify Worker 异常"));
+    });
+    worker = w;
+    return w;
+  } catch (error) {
+    workerBroken = true;
+    return null;
   }
 }
 
-function cloneIr(ir: ArchifyArchitectureIR): ArchifyArchitectureIR {
-  const out = JSON.parse(JSON.stringify(ir)) as ArchifyArchitectureIR;
-  out.schema_version = 1;
-  out.diagram_type = "architecture";
-  if (!out.components || !Array.isArray(out.components) || out.components.length === 0) {
-    throw new Error("Archify 框图至少需要一个组件（components）");
-  }
-  out.meta = { ...(out.meta ?? ({} as ArchifyArchitectureIR["meta"])) };
-  if (!out.meta.title) out.meta.title = "Archify Diagram";
-  if (!out.meta.output) out.meta.output = "inline.html";
-  if (!out.meta.locale) out.meta.locale = "zh-CN";
-  if (!out.meta.quality_profile) out.meta.quality_profile = "showcase";
-  // 独立 CSS 只生成了 classic 预设，强制统一避免样式缺失
-  out.meta.visual_preset = "classic";
-  if (!out.layout) out.layout = { mode: "auto" };
-  if (out.layout.mode === "auto") {
-    for (const component of out.components) {
-      delete (component as unknown as Record<string, unknown>).row;
-      delete (component as unknown as Record<string, unknown>).col;
-    }
-  }
-  return out;
+function renderInWorker(
+  ir: ArchifyArchitectureIR,
+  theme?: "light" | "dark",
+): Promise<string> {
+  const w = ensureWorker();
+  if (!w) return Promise.reject(new Error("Archify Worker 不可用"));
+  const id = nextWorkerId++;
+  return new Promise<string>((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    w.postMessage({ id, ir, theme } satisfies ArchifyWorkerRequest);
+  });
 }
 
-function formatDiagnostics(error: unknown): string {
-  const anyError = error as { message?: string; archifyDiagnostics?: Array<{ code?: string; message?: string }> };
-  const diagnostics = anyError?.archifyDiagnostics;
-  if (Array.isArray(diagnostics) && diagnostics.length > 0) {
-    return diagnostics
-      .slice(0, 5)
-      .map((d) => (d.code ? `[${d.code}] ${d.message ?? ""}` : d.message ?? ""))
-      .join("；");
-  }
-  return anyError?.message ?? String(error);
+function cacheGet(key: string): string | undefined {
+  const hit = SVG_CACHE.get(key);
+  if (hit === undefined) return undefined;
+  // 刷新 LRU 顺序
+  SVG_CACHE.delete(key);
+  SVG_CACHE.set(key, hit);
+  return hit;
 }
 
-/** 渲染 architecture IR 为 SVG 字符串（含实例前缀与主题标记） */
-export async function renderArchitectureSvg(
+function cacheSet(key: string, svg: string): void {
+  if (SVG_CACHE.has(key)) SVG_CACHE.delete(key);
+  SVG_CACHE.set(key, svg);
+  while (SVG_CACHE.size > MAX_SVG_CACHE) {
+    const oldest = SVG_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    SVG_CACHE.delete(oldest);
+  }
+}
+
+/** 测试/调试用：清空编译缓存 */
+export function clearArchifySvgCache(): void {
+  SVG_CACHE.clear();
+}
+
+/**
+ * 浏览器侧推荐入口：Worker 异步渲染 + 缓存 + 并发去重。
+ * 结果按调用方的 namespace 套前缀（缓存里存的是未加前缀的版本）。
+ */
+export async function renderArchitectureSvgAsync(
   ir: ArchifyArchitectureIR,
   options: ArchifyRenderOptions = {},
 ): Promise<string> {
-  ensureProcessShim();
-  const architecture = cloneIr(ir);
-  const { compileArchitecture } = await import(
-    "./vendor/architecture/architecture-compiler.mjs"
-  );
-  let svg: string;
-  try {
-    const compiled = compileArchitecture(architecture);
-    compiled.validateArchitecture();
-    svg = compiled.renderSvg();
-  } catch (error) {
-    throw new Error(`Archify 渲染失败：${formatDiagnostics(error)}`);
+  const architecture = normalizeArchitectureIr(ir);
+  const theme = options.theme;
+  const key = `${theme ?? "auto"}|${JSON.stringify(architecture)}`;
+
+  let base = cacheGet(key);
+  if (base === undefined) {
+    let inflight = IN_FLIGHT.get(key);
+    if (!inflight) {
+      inflight = (async () => {
+        let svg: string;
+        try {
+          svg = await renderInWorker(architecture, theme);
+        } catch (error) {
+          if (error instanceof Error && error.name === "ArchifyRenderError") {
+            throw error;
+          }
+          // Worker 不可用（老 WebView / 加载失败）：回退主线程渲染，功能不丢
+          svg = await renderArchitectureSvg(architecture, theme ? { theme } : {});
+        }
+        cacheSet(key, svg);
+        return svg;
+      })().finally(() => {
+        IN_FLIGHT.delete(key);
+      });
+      IN_FLIGHT.set(key, inflight);
+    }
+    base = await inflight;
   }
-  let result = svg;
-  if (options.theme) result = setSvgTheme(result, options.theme);
+
+  let result = base;
   if (options.namespace) result = namespaceSvg(result, options.namespace);
   return result;
-}
-
-/** 解析笔记里 ```archify 代码块的 JSON 源码 */
-export function parseArchifySource(source: string): ArchifyArchitectureIR {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(source);
-  } catch (error) {
-    throw new Error(`JSON 解析失败：${error instanceof Error ? error.message : String(error)}`);
-  }
-  if (!parsed || typeof parsed !== "object") {
-    throw new Error("archify 代码块需要一个 JSON 对象");
-  }
-  const ir = parsed as Partial<ArchifyArchitectureIR>;
-  if (ir.diagram_type && ir.diagram_type !== "architecture") {
-    throw new Error(`暂只支持 architecture 类型，收到：${String(ir.diagram_type)}`);
-  }
-  return parsed as ArchifyArchitectureIR;
 }

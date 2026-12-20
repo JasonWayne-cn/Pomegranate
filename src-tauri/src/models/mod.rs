@@ -349,6 +349,10 @@ pub struct NoteQuery {
     /// - "created" → is_pinned DESC, created_at DESC
     /// - "title" → is_pinned DESC, title ASC
     pub sort_by: Option<String>,
+    /// 排序方向：true = 倒序。None 时按每种排序模式的自然方向
+    /// （标题升序；修改 / 创建时间降序；自定义升序）。
+    #[serde(default)]
+    pub sort_desc: Option<bool>,
     /// 是否返回外部二进制文档（PDF/Word/Excel，`ext_index_only = 1`）。
     /// 文档树需要展示这些文件；主文档列表默认不传，保持旧行为。
     #[serde(default)]
@@ -2996,6 +3000,11 @@ pub struct DailyEntry {
 #[serde(rename_all = "camelCase")]
 pub struct SearchFilters {
     pub folder_ids: Option<Vec<i64>>,
+    /// true 时只匹配未分类文档（folder_id IS NULL）。
+    /// `folder_ids` 表达不了 NULL，列表内「未分类」范围的全文搜索用这个。
+    pub uncategorized: Option<bool>,
+    /// true 时排除日记（`is_daily = 1`）。文档页列表不展示日记，全文检索应保持一致。
+    pub exclude_daily: Option<bool>,
     pub tag_ids: Option<Vec<i64>>,
     pub updated_after: Option<String>,
     pub updated_before: Option<String>,
@@ -3534,6 +3543,59 @@ pub struct LlmExtractionStatus {
     pub model_id: String,
     pub prompt_version: i32,
     pub error: Option<String>,
+    pub updated_at: String,
+    /// 文档正文在抽取后是否已更新（需重新抽取）
+    #[serde(default)]
+    pub is_stale: bool,
+}
+
+/// Archify 建议图型及得分
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchifyTypeSuggestion {
+    pub diagram_type: String,
+    pub score: u32,
+}
+
+/// 单篇文档的 Archify 适用性分析状态（文档列表徽标用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchifyAnalysisStatus {
+    pub note_id: i64,
+    pub has_archify: bool,
+    pub archify_block_count: u32,
+    /// recommended | maybe | not_suitable | not_applicable
+    pub suitability: String,
+    pub score: u32,
+    pub suggested_types: Vec<ArchifyTypeSuggestion>,
+    pub reasons: Vec<String>,
+    /// 正文或分析引擎版本相对分析时已变化
+    #[serde(default)]
+    pub is_stale: bool,
+    pub engine_version: String,
+    pub analyzed_at: String,
+}
+
+/// AI 生成的 Archify 框图（architecture IR 的 pretty JSON）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchifyGeneratedDiagram {
+    pub note_id: i64,
+    /// 本次生成侧重的图型（workflow / lifecycle / architecture …）
+    pub diagram_type: String,
+    pub title: String,
+    pub archify_json: String,
+}
+
+/// 独立保存的 Archify 框图（存在 note_archify_diagrams 表，不写入原文档正文）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchifyDiagram {
+    pub id: i64,
+    pub note_id: i64,
+    pub title: String,
+    pub diagram_type: String,
+    /// architecture IR 的 JSON 字符串
+    pub ir_json: String,
+    /// saved | draft
+    pub status: String,
+    pub created_at: String,
     pub updated_at: String,
 }
 

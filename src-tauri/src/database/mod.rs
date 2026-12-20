@@ -1,5 +1,7 @@
 pub mod agent;
 pub mod ai;
+pub mod archify_analysis;
+pub mod archify_diagram;
 pub mod asr;
 pub mod automations;
 pub mod cards;
@@ -19,6 +21,8 @@ pub mod llm_graph;
 pub mod mcp_servers;
 pub mod mounts;
 pub mod note_attachments;
+// 「笔记任务」：找正文含 Markdown 任务框的笔记
+pub mod note_tasks;
 pub mod notes;
 pub mod plugins;
 pub mod ppt_templates;

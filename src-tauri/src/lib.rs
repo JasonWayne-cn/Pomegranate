@@ -1447,6 +1447,7 @@ pub fn run() {
             commands::lan_sync::lan_sync_disable,
             commands::lan_sync::lan_sync_pairing_payload,
             commands::lan_sync::lan_sync_reset_pairing,
+            commands::lan_sync::lan_sync_set_interface,
             // 文件夹模块
             commands::folders::create_folder,
             commands::folders::rename_folder,
@@ -1497,8 +1498,23 @@ pub fn run() {
             commands::llm_graph::get_llm_graph_data,
             commands::llm_graph::get_llm_entity_notes,
             commands::llm_graph::get_llm_extraction_status,
+            commands::llm_graph::get_llm_extraction_statuses,
+            commands::llm_graph::get_llm_graph_extract_config,
+            commands::llm_graph::set_llm_graph_extract_config,
             commands::llm_graph::get_llm_graph_scope_status,
             commands::llm_graph::delete_note_llm_graph,
+            // Archify 文档适用性分析
+            commands::archify_analysis::analyze_notes_archify,
+            commands::archify_analysis::get_archify_analysis_statuses,
+            commands::archify_analysis::generate_archify_diagram,
+            // Archify 独立保存的框图（不写入原文档正文）
+            commands::archify_diagram::list_archify_diagrams,
+            commands::archify_diagram::get_archify_diagram_draft,
+            commands::archify_diagram::save_archify_diagram_draft,
+            commands::archify_diagram::save_archify_diagram,
+            commands::archify_diagram::promote_archify_diagram,
+            commands::archify_diagram::rename_archify_diagram,
+            commands::archify_diagram::delete_archify_diagram,
             // AI Provider 注册表
             commands::ai_provider::list_ai_providers,
             commands::ai_provider::get_active_provider,
@@ -1711,6 +1727,9 @@ pub fn run() {
             commands::tasks::snooze_task_reminder,
             commands::tasks::complete_task_occurrence,
             commands::tasks::search_tasks,
+            // 笔记任务：汇总笔记里的 - [ ]，勾选写回
+            commands::note_tasks::list_note_tasks,
+            commands::note_tasks::toggle_note_task,
             // 待办桌面便签（仅桌面端）
             #[cfg(desktop)]
             commands::task_widget::task_widget_list,
@@ -1728,6 +1747,8 @@ pub fn run() {
             commands::task_widget::task_widget_toggle_all,
             #[cfg(desktop)]
             commands::task_widget::task_widget_open_main,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_set_dock_busy,
             // 全局快捷键（仅桌面端；移动端无此概念）
             #[cfg(desktop)]
             commands::shortcut::list_shortcut_bindings,

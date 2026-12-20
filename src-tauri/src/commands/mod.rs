@@ -1,5 +1,7 @@
 pub mod ai;
 pub mod ai_provider;
+pub mod archify_analysis;
+pub mod archify_diagram;
 pub mod automations;
 pub mod app_lock;
 pub mod asr;
@@ -38,6 +40,8 @@ pub mod updater;
 // 移动端检查更新（仅 Android/iOS）
 #[cfg(mobile)]
 pub mod mobile_update;
+// 笔记任务：汇总笔记里的 - [ ] 到待办，勾选写回
+pub mod note_tasks;
 pub mod notes;
 pub mod ocr;
 pub mod orphan;

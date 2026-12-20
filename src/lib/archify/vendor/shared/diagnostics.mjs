@@ -184,7 +184,7 @@ export function formatDiagnostics(error, diagnostics = []) {
   ].join('\n');
 }
 
-const readerSignal = new Int32Array(new SharedArrayBuffer(4));
+let readerSignal = null;
 
 function waitForReader() {
   // Sleep instead of spinning on EAGAIN. A retry budget looks like a safeguard
@@ -193,7 +193,25 @@ function waitForReader() {
   // exhausts it and loses the tail of the receipt. Waiting costs nothing while
   // the reader catches up, and a reader that goes away raises EPIPE, which the
   // caller already treats as a real write failure.
-  Atomics.wait(readerSignal, 0, 0, 1);
+  //
+  // Browser compatibility (Pomegranate vendor patch): this wait is only used
+  // for Node stderr back-pressure. Without cross-origin isolation
+  // SharedArrayBuffer is undefined, and Atomics.wait throws on the browser
+  // main thread; skip the wait in those environments instead of crashing at
+  // module load.
+  if (!readerSignal) {
+    if (typeof SharedArrayBuffer === "undefined" || typeof Atomics === "undefined" || typeof Atomics.wait !== "function") return;
+    try {
+      readerSignal = new Int32Array(new SharedArrayBuffer(4));
+    } catch {
+      return;
+    }
+  }
+  try {
+    Atomics.wait(readerSignal, 0, 0, 1);
+  } catch {
+    // Atomics.wait is disallowed on the main thread in browsers
+  }
 }
 
 export function installRendererDiagnosticBoundary() {

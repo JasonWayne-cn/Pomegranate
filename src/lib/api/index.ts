@@ -55,6 +55,9 @@ import type {
   LlmGraphScopeStatus,
   LlmExtractBatchItem,
   LlmEntityNote,
+  ArchifyAnalysisStatus,
+  ArchifyGeneratedDiagram,
+  ArchifyDiagram,
   AiModel,
   AiModelInput,
   AiModelTestResult,
@@ -199,6 +202,8 @@ import type {
   HiddenFolderCount,
   NotesOnDay,
   FolderEncryptResult,
+  NoteTask,
+  NoteTaskToggleResult,
   TaskWidget,
   TaskWidgetView,
   TaskWidgetColor,
@@ -917,6 +922,16 @@ export const linkApi = {
     invoke<GraphData>("get_graph_data", { folderId: folderId ?? null }),
 };
 
+/** LLM 图谱分层抽取配置 */
+export interface ExtractConfig {
+  mode: "llm" | "hybrid" | "local" | string;
+  localMinConfidence: number;
+  maxEscalationsPerNote: number;
+  chunkConcurrency: number;
+  noteConcurrency: number;
+  llmMaxTokens: number;
+}
+
 /** LLM 文档图谱 API（P1） */
 export const llmGraphApi = {
   /** 聚合后的实体-关系图。folderId 为空 = 全库 */
@@ -938,6 +953,15 @@ export const llmGraphApi = {
   /** 查询单篇抽取状态 */
   getStatus: (noteId: number) =>
     invoke<LlmExtractionStatus | null>("get_llm_extraction_status", { noteId }),
+  /** 批量查询一组文档的抽取状态（未抽取的文档不返回） */
+  getStatuses: (noteIds: number[]) =>
+    invoke<LlmExtractionStatus[]>("get_llm_extraction_statuses", { noteIds }),
+  /** 读取分层抽取配置（模式 / 阈值 / 并发 / 输出上限） */
+  getExtractConfig: () =>
+    invoke<ExtractConfig>("get_llm_graph_extract_config"),
+  /** 保存分层抽取配置 */
+  setExtractConfig: (config: ExtractConfig) =>
+    invoke<ExtractConfig>("set_llm_graph_extract_config", { config }),
   /** 查询作用域（文件夹子树 / 全库）的建图状态 */
   getScopeStatus: (folderId?: number | null) =>
     invoke<LlmGraphScopeStatus>("get_llm_graph_scope_status", {
@@ -952,6 +976,65 @@ export const llmGraphApi = {
       name,
       limit: limit ?? null,
     }),
+};
+
+/** Archify 文档适用性分析 API */
+export const archifyAnalysisApi = {
+  /** 批量查询已持久化的分析状态（未分析过的文档不返回） */
+  getStatuses: (noteIds: number[]) =>
+    invoke<ArchifyAnalysisStatus[]>("get_archify_analysis_statuses", { noteIds }),
+  /** 批量分析并持久化（上限 500 篇） */
+  analyze: (noteIds: number[]) =>
+    invoke<ArchifyAnalysisStatus[]>("analyze_notes_archify", { noteIds }),
+  /** 调用默认 AI 模型为单篇文档生成 Archify 框图（仅返回候选 JSON，不写文档） */
+  generate: (noteId: number, diagramType?: string | null) =>
+    invoke<ArchifyGeneratedDiagram>("generate_archify_diagram", {
+      noteId,
+      diagramType: diagramType ?? null,
+    }),
+};
+
+/** Archify 独立保存的框图 API（不写入原文档正文） */
+export const archifyDiagramApi = {
+  /** 列出某篇文档保存的框图（含草稿） */
+  list: (noteId: number) =>
+    invoke<ArchifyDiagram[]>("list_archify_diagrams", { noteId }),
+  /** 读取当前未确认的生成草稿 */
+  getDraft: (noteId: number) =>
+    invoke<ArchifyDiagram | null>("get_archify_diagram_draft", { noteId }),
+  /** AI 生成后自动落草（覆盖同文档旧草稿） */
+  saveDraft: (
+    noteId: number,
+    title: string,
+    diagramType: string,
+    irJson: string,
+  ) =>
+    invoke<ArchifyDiagram>("save_archify_diagram_draft", {
+      noteId,
+      title,
+      diagramType,
+      irJson,
+    }),
+  /** 直接保存一张已确认框图 */
+  save: (
+    noteId: number,
+    title: string,
+    diagramType: string,
+    irJson: string,
+  ) =>
+    invoke<ArchifyDiagram>("save_archify_diagram", {
+      noteId,
+      title,
+      diagramType,
+      irJson,
+    }),
+  /** 草稿转正为已保存框图 */
+  promote: (id: number) =>
+    invoke<ArchifyDiagram>("promote_archify_diagram", { id }),
+  rename: (id: number, title: string) =>
+    invoke<ArchifyDiagram>("rename_archify_diagram", { id, title }),
+  delete: (id: number) =>
+    invoke<boolean>("delete_archify_diagram", { id }),
 };
 
 /** 标签 API */
@@ -1855,6 +1938,9 @@ export const lanSyncApi = {
   pairingPayload: () => invoke<string>("lan_sync_pairing_payload"),
   /** 重新生成配对码：已配对设备全部失效 */
   resetPairing: () => invoke<LanSyncStatus>("lan_sync_reset_pairing"),
+  /** 指定给手机连的网卡；null = 自动 */
+  setInterface: (name: string | null) =>
+    invoke<LanSyncStatus>("lan_sync_set_interface", { name }),
 };
 
 /**
@@ -2048,6 +2134,26 @@ export const taskWidgetApi = {
   /** 唤回主窗口并跳到指定待办列表 / 详情 */
   openMain: (path: string) =>
     invoke<void>("task_widget_open_main", { path }),
+  /** 正在输入 / 开着设置面板时告诉 Rust，贴边状态下先别自动收起 */
+  setDockBusy: (id: number, busy: boolean) =>
+    invoke<void>("task_widget_set_dock_busy", { id, busy }),
+};
+
+/**
+ * 笔记任务 API：汇总所有笔记里的 `- [ ]` / `- [x]`（不建表，每次现扫笔记正文）。
+ * 勾选会改笔记正文那一行并写回关联的外部 .md。
+ */
+export const noteTaskApi = {
+  list: (includeDone: boolean) =>
+    invoke<NoteTask[]>("list_note_tasks", { includeDone }),
+  /** line + text 双重定位；笔记在别处改过导致对不上时会报错，刷新后重试 */
+  toggle: (t: Pick<NoteTask, "note_id" | "line" | "text">, checked: boolean) =>
+    invoke<NoteTaskToggleResult>("toggle_note_task", {
+      noteId: t.note_id,
+      line: t.line,
+      text: t.text,
+      checked,
+    }),
 };
 
 /**
