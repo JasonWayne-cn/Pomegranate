@@ -1109,9 +1109,11 @@ function DesktopNoteEditorPage({
     try {
       const [rawNote, tags, folderTree, existingTags, links] = await Promise.all([
         noteApi.get(noteId),
-        tagApi.list(),
+        tagApi.list("tag"),
         folderApi.list(),
-        tagApi.getNoteTags(noteId),
+        tagApi.getNoteTags(noteId).then((list) =>
+          list.filter((t) => t.kind !== "project"),
+        ),
         linkApi.getBacklinks(noteId),
       ]);
       if (seq !== loadSeqRef.current) return;
@@ -1268,7 +1270,7 @@ function DesktopNoteEditorPage({
       skipTagsInit.current = false;
       return;
     }
-    tagApi.list().then(setAllTags).catch(() => {});
+    tagApi.list("tag").then(setAllTags).catch(() => {});
   }, [tagsTick]);
 
   // 文档自身 tick：侧边栏改名 / 外部更新时同步 title 输入框 + meta，

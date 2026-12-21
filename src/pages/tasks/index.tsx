@@ -34,6 +34,7 @@ import {
   Circle,
   Check as IconCheck,
   Bot,
+  ArrowLeft,
 } from "lucide-react";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
@@ -41,12 +42,12 @@ import {
   type ContextMenuEntry,
 } from "@/components/ui/ContextMenuOverlay";
 import { NewTodoButton } from "@/components/NewTodoButton";
-import { openPath } from "@tauri-apps/plugin-opener";
-import { tagApi, taskApi } from "@/lib/api";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
+import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { MicButton } from "@/components/MicButton";
 import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
-import type { Tag, Task, TaskPriority } from "@/types";
+import type { Project, Tag, Task, TaskPriority } from "@/types";
 
 type ViewMode = "list" | "kanban" | "quadrant" | "calendar" | "gantt" | string;
 import { CreateTaskModal } from "@/components/tasks/CreateTaskModal";
@@ -153,7 +154,7 @@ function describeDueDate(due: string | null): { text: string; overdue: boolean }
 }
 
 /** SidePanel 的 TasksPanel 和主区共享的筛选键 */
-type SmartFilter =
+export type SmartFilter =
   | "todo"
   | "done"
   | "all"
@@ -243,7 +244,23 @@ function filterTitle(filter: SmartFilter): string {
   }
 }
 
-function DesktopTasksPage() {
+interface DesktopTasksPageProps {
+  /** 嵌入模式：用于日记页「待办查询」在内容区直接展示待办列表 */
+  embedded?: boolean;
+  /** 嵌入模式下的筛选 key（对应 /tasks?filter=） */
+  embeddedFilter?: SmartFilter;
+  /** 嵌入模式下的分类参数（对应 /tasks?category=） */
+  embeddedCategory?: string | null;
+  /** 嵌入模式下「返回日记」按钮回调 */
+  onExitEmbedded?: () => void;
+}
+
+export function DesktopTasksPage({
+  embedded = false,
+  embeddedFilter,
+  embeddedCategory,
+  onExitEmbedded,
+}: DesktopTasksPageProps = {}) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
@@ -255,11 +272,19 @@ function DesktopTasksPage() {
     show_completed: false,
   });
 
-  // URL 是筛选真相源；未指定时按模块配置决定默认视图
-  const filter = (searchParams.get("filter") ??
-    (tasksConfig.show_completed ? "all" : "todo")) as SmartFilter;
-  /** URL `?category=` 参数：纯数字 = 分类 ID，"none" = 未分类，null = 不按分类筛选 */
-  const categoryParam = searchParams.get("category");
+  // URL 是筛选真相源；嵌入模式下来自日记页传入的参数
+  const filter = (embedded
+    ? embeddedFilter ?? "todo"
+    : searchParams.get("filter") ??
+      (tasksConfig.show_completed ? "all" : "todo")) as SmartFilter;
+  /** 分类参数：纯数字 = 分类 ID，"none" = 未分类，null = 不按分类筛选 */
+  const categoryParam = embedded
+    ? embeddedCategory ?? null
+    : searchParams.get("category");
+  /** URL `?project=` 参数：纯数字 = 只看该项目下的任务 */
+  const projectParam = embedded ? null : searchParams.get("project");
+  const projectFilterId =
+    projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
 
   const [tasks, setTasks] = useState<Task[]>([]);
   /** 局部更新单条任务字段（避免 reload 整列表造成闪烁），子任务勾选/增删后用 */
@@ -277,6 +302,10 @@ function DesktopTasksPage() {
   const [presetPriority, setPresetPriority] = useState<TaskPriority | undefined>(undefined);
   const [presetImportant, setPresetImportant] = useState<boolean | undefined>(undefined);
   const [presetDueDate, setPresetDueDate] = useState<string | undefined>(undefined);
+  /** 新建任务时预留的项目（来自 /tasks?new=1&projectId=N） */
+  const [presetProjectId, setPresetProjectId] = useState<number | null>(null);
+  /** 当前 ?project= 筛选对应的项目（用于标题展示） */
+  const [filterProject, setFilterProject] = useState<Project | null>(null);
   /** 标签列表（v108 起分类=统一标签，用于在任务行内按 tag_ids 渲染圆点 + 名字） */
   const [categories, setCategories] = useState<Tag[]>([]);
   const categoryMap = useMemo(() => {
@@ -287,10 +316,29 @@ function DesktopTasksPage() {
 
   useEffect(() => {
     tagApi
-      .list()
+      .list("tag")
       .then(setCategories)
       .catch(() => setCategories([]));
   }, []);
+
+  useEffect(() => {
+    if (projectFilterId == null) {
+      setFilterProject(null);
+      return;
+    }
+    let cancelled = false;
+    projectApi
+      .get(projectFilterId)
+      .then((p) => {
+        if (!cancelled) setFilterProject(p);
+      })
+      .catch(() => {
+        if (!cancelled) setFilterProject(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectFilterId]);
 
   // 多选模式（仅 list 视图，切到 kanban/quadrant/calendar 自动退出）
   const [multiSelect, setMultiSelect] = useState(false);
@@ -321,13 +369,18 @@ function DesktopTasksPage() {
 
   // SidePanel 传 ?new=1 唤起新建 Modal（一次性，消费后清掉参数）
   useEffect(() => {
+    if (embedded) return;
     if (searchParams.get("new") === "1") {
       setPresetPriority(undefined);
       setPresetImportant(undefined);
       setPresetDueDate(undefined);
+      const pidRaw = searchParams.get("projectId");
+      const pid = pidRaw && /^\d+$/.test(pidRaw) ? Number(pidRaw) : null;
+      setPresetProjectId(pid);
       setCreateOpen(true);
       const next = new URLSearchParams(searchParams);
       next.delete("new");
+      next.delete("projectId");
       navigate(`/tasks${next.toString() ? `?${next.toString()}` : ""}`, {
         replace: true,
       });
@@ -338,6 +391,7 @@ function DesktopTasksPage() {
   // 顶栏 Ctrl+K 搜索点中某条待办：?taskId=N → 自动打开编辑 Modal
   // 一次性消费：拉到任务后 setEditing 并清掉 URL 参数，避免后续刷新还触发
   useEffect(() => {
+    if (embedded) return;
     const tid = searchParams.get("taskId");
     if (!tid) return;
     const id = Number(tid);
@@ -397,6 +451,7 @@ function DesktopTasksPage() {
         status: statusArg,
         keyword: keyword.trim() || undefined,
         ...categoryQuery,
+        project_id: projectFilterId ?? undefined,
       });
       // overdue / today / urgent 这些维度后端暂未支持参数，前端二次过滤
       setTasks(applySmartFilter(list, filter));
@@ -407,7 +462,7 @@ function DesktopTasksPage() {
     } finally {
       setLoading(false);
     }
-  }, [viewMode, filter, keyword, categoryParam, message]);
+  }, [viewMode, filter, keyword, categoryParam, projectFilterId, message]);
 
   // 订阅全局 tasksListRefreshTick：提醒弹窗 / 紧急窗 / 后台 reminder 推进循环
   // 任务等场景修改任务后会 bump tick，让本页自动重拉，无需关页再开
@@ -490,6 +545,8 @@ function DesktopTasksPage() {
     try {
       if (link.kind === "note") {
         navigate(`/notes/${link.target}`);
+      } else if (link.kind === "url") {
+        await openUrl(link.target);
       } else {
         await openPath(link.target);
       }
@@ -504,9 +561,38 @@ function DesktopTasksPage() {
           顶部头(标题 + 搜索) flex-shrink-0 永不滚动；下面列表区单独可滚 */}
       <div className="flex flex-wrap items-end justify-between gap-2 mb-2 flex-shrink-0">
         <div className="min-w-0 shrink-0">
+          {embedded && (
+            <Button
+              size="small"
+              icon={<ArrowLeft size={13} />}
+              onClick={onExitEmbedded}
+              style={{ marginBottom: 6 }}
+            >
+              返回日记
+            </Button>
+          )}
           <h1 className="text-lg font-semibold flex items-center gap-2 whitespace-nowrap">
             <CheckSquare size={20} className="shrink-0" style={{ color: token.colorPrimary }} />
             {(() => {
+              if (projectFilterId != null) {
+                if (filterProject) {
+                  return (
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        style={{
+                          display: "inline-block",
+                          width: 12,
+                          height: 12,
+                          borderRadius: 3,
+                          background: filterProject.color || "var(--kb-text-tertiary)",
+                        }}
+                      />
+                      {filterProject.name}
+                    </span>
+                  );
+                }
+                return "项目任务";
+              }
               if (categoryParam === "none") return "未分类";
               if (categoryParam) {
                 const c = categoryMap.get(Number(categoryParam));
@@ -687,7 +773,7 @@ function DesktopTasksPage() {
                               ? "没有循环任务"
                               : filter === "linked"
                                 ? "没有关联文档/文件的任务"
-                                : "还没有任务，点右上「新建任务」开始吧"
+                                : "还没有待办，点右上「新建待办」开始吧"
           }
         />
       ) : (
@@ -906,15 +992,18 @@ function DesktopTasksPage() {
         presetPriority={presetPriority}
         presetImportant={presetImportant}
         presetDueDate={presetDueDate}
+        presetProjectId={presetProjectId}
         onClose={() => {
           setCreateOpen(false);
           setPresetImportant(undefined);
           setPresetDueDate(undefined);
+          setPresetProjectId(null);
         }}
         onSaved={() => {
           setCreateOpen(false);
           setPresetImportant(undefined);
           setPresetDueDate(undefined);
+          setPresetProjectId(null);
           loadTasks();
         }}
       />
@@ -926,11 +1015,6 @@ function DesktopTasksPage() {
           setEditing(null);
           loadTasks();
         }}
-        // 子任务变更：复用 patchTask 局部更新（避免全量 reload 闪烁）
-        onSubtaskChanged={(done, total) => {
-          if (!editing) return;
-          patchTask(editing.id, { subtask_done: done, subtask_total: total });
-        }}
       />
       {/* 行点击 → 只读详情 Modal（与首页一致）；编辑入口：详情 Modal 内编辑按钮 / hover Edit / 右键菜单 */}
       <TaskDetailModal
@@ -939,9 +1023,6 @@ function DesktopTasksPage() {
         onToggleStatus={(id) => {
           const t = tasks.find((x) => x.id === id);
           if (t) void handleToggle(t);
-        }}
-        onSubtaskChanged={(id, done, total) => {
-          patchTask(id, { subtask_done: done, subtask_total: total });
         }}
         onEdit={(t) => setEditing(t)}
       />
@@ -1038,7 +1119,7 @@ function TaskSection({
       },
       {
         key: "edit",
-        label: "编辑任务",
+        label: "编辑待办",
         icon: <Edit3 size={13} />,
         onClick: () => {
           ctx.close();

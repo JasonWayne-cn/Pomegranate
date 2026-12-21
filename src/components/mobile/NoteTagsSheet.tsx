@@ -34,7 +34,7 @@ export function NoteTagsSheet({
     if (!open) return;
     setQ("");
     tagApi
-      .list()
+      .list("tag")
       .then(setAll)
       .catch((e) => message.error(`读取标签失败: ${e}`));
   }, [open]);

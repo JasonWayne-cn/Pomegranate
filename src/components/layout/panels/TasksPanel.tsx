@@ -23,9 +23,7 @@ import {
   Edit3,
   Trash2,
   FolderPlus,
-  FolderKanban,
 } from "lucide-react";
-import { ProjectManageModal } from "@/components/tasks/ProjectManageModal";
 import { tagApi, taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
 import type { Tag, Task, TaskStats } from "@/types";
@@ -145,8 +143,6 @@ export function TasksPanel() {
   /** 待办「分类」= 统一标签（v108 起与文档标签共用 tags 表） */
   const [categories, setCategories] = useState<Tag[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
-  /** 项目管理 Modal：原在主区顶栏，现迁到左侧「分类」小节 */
-  const [projectManageOpen, setProjectManageOpen] = useState(false);
   /** 折叠的父分类（存 localStorage：切页面回来保持用户的折叠习惯） */
   const [collapsedCats, setCollapsedCats] = useState<Set<number>>(() => {
     try {
@@ -182,7 +178,7 @@ export function TasksPanel() {
     Promise.all([
       taskApi.list({ status: 0 }).catch(() => [] as Task[]),
       taskApi.stats().catch(() => null),
-      tagApi.list().catch(() => [] as Tag[]),
+      tagApi.list("tag").catch(() => [] as Tag[]),
     ]).then(([list, s, cats]) => {
       if (cancelled) return;
       setTodoTasks(list);
@@ -254,7 +250,7 @@ export function TasksPanel() {
 
   /** 重新拉分类列表（重命名 / 删除后调用） */
   async function reloadCategories() {
-    const list = await tagApi.list().catch(() => [] as Tag[]);
+    const list = await tagApi.list("tag").catch(() => [] as Tag[]);
     setCategories(list.filter((c) => c.kind !== "project"));
   }
 
@@ -382,7 +378,7 @@ export function TasksPanel() {
             navigate("/tasks?new=1");
           }}
           style={{ width: 24, height: 24, padding: 0 }}
-          title="新建任务"
+          title="新建待办"
         />
       </div>
 
@@ -515,14 +511,6 @@ export function TasksPanel() {
             style={{ width: 20, height: 20, padding: 0, fontSize: 11 }}
             title="管理分类"
           />
-          <Button
-            type="text"
-            size="small"
-            icon={<FolderKanban size={12} />}
-            onClick={() => setProjectManageOpen(true)}
-            style={{ width: 20, height: 20, padding: 0, fontSize: 11 }}
-            title="项目管理"
-          />
         </div>
         {categoryRows.map(({ category: c, depth, hasChildren }) => (
           <SmartRow
@@ -643,13 +631,6 @@ export function TasksPanel() {
         open={manageOpen}
         onClose={() => setManageOpen(false)}
         onChanged={reloadCategories}
-      />
-
-      {/* 项目管理（项目 CRUD / 归档）：修改后通知主区重拉任务（项目名/甘特图等跟着更新） */}
-      <ProjectManageModal
-        open={projectManageOpen}
-        onClose={() => setProjectManageOpen(false)}
-        onChanged={() => useAppStore.getState().bumpTasksListRefresh()}
       />
 
       {/* 分类右键菜单 */}

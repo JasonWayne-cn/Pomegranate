@@ -93,7 +93,7 @@ export function MobileTaskDetail() {
   }, [load]);
 
   useEffect(() => {
-    tagApi.list().then(setCategories).catch(() => {});
+    tagApi.list("tag").then(setCategories).catch(() => {});
   }, []);
 
   const doSave = useCallback(async () => {

@@ -371,7 +371,7 @@ export function CalendarView({
                           outline: isHover ? `1.5px solid ${token.colorPrimary}` : "none",
                           outlineOffset: -1,
                         }}
-                        title="双击空白可在这一天新建任务"
+                        title="双击空白可在这一天新建待办"
                       >
                         <div
                           className="text-xs font-semibold flex items-center gap-1"

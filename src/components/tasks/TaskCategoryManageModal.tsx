@@ -289,7 +289,7 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
   async function load() {
     setLoading(true);
     try {
-      const list = (await tagApi.list()).filter((c) => c.kind !== "project");
+      const list = await tagApi.list("tag");
       setCategories(list);
     } catch (e) {
       message.error(`加载分类失败: ${e}`);

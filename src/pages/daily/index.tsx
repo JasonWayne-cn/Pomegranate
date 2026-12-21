@@ -10,7 +10,6 @@ import {
   message,
   Spin,
   Tooltip,
-  Checkbox,
   theme as antdTheme,
 } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
@@ -24,12 +23,14 @@ import {
   CalendarCheck,
 } from "lucide-react";
 import { CloseCircleFilled } from "@ant-design/icons";
-import { dailyApi, linkApi, noteApi, templateApi, taskApi } from "@/lib/api";
+import { dailyApi, linkApi, noteApi, templateApi } from "@/lib/api";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
 import { todayYmd } from "@/lib/utils";
 import { MicButton } from "@/components/MicButton";
 import { TiptapEditor } from "@/components/editor";
 import { EditorOutline } from "@/components/editor/EditorOutline";
+import { TaskQuickQueries } from "@/components/tasks/TaskQuickQueries";
+import { DesktopTasksPage, type SmartFilter } from "@/pages/tasks";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useAppStore } from "@/store";
 import { useAllFeaturesEnabled } from "@/hooks/useFeatureEnabled";
@@ -37,160 +38,7 @@ import { PlanTodayModal } from "@/components/ai/PlanTodayModal";
 import { DailyImportModal } from "@/components/DailyImportModal";
 import { LinkStatusBar } from "@/components/editor/LinkStatusBar";
 import { NoteAiDrawer } from "@/components/ai/NoteAiDrawer";
-import type { Note, Task } from "@/types";
-
-/**
- * 日记右侧「今日待办」：当天到期 + 当天完成的任务。
- *
- * 复用任务服务（taskApi），失败只影响本面板，不阻断日记编辑。
- * 直接勾选完成任务；输入框可快速添加当天到期的新任务。
- */
-function DailyTasksPanel({ date }: { date: string }) {
-  const { token } = antdTheme.useToken();
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [newTitle, setNewTitle] = useState("");
-  const [adding, setAdding] = useState(false);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      setTasks(await taskApi.list());
-    } catch (e) {
-      console.warn("[daily] 加载待办失败:", e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  // status: 0=未完成 / 1=已完成 / 2=已放弃（放弃的不再计入当日待办）
-  const dueTasks = tasks.filter(
-    (t) => t.status === 0 && t.due_date?.slice(0, 10) === date,
-  );
-  const doneTasks = tasks.filter(
-    (t) => t.status === 1 && t.completed_at?.slice(0, 10) === date,
-  );
-
-  async function toggle(task: Task) {
-    try {
-      await taskApi.toggleStatus(task.id);
-      useAppStore.getState().bumpTasksListRefresh();
-      void load();
-    } catch (e) {
-      message.error(`更新待办失败: ${e}`);
-    }
-  }
-
-  async function addTask() {
-    const title = newTitle.trim();
-    if (!title) return;
-    setAdding(true);
-    try {
-      await taskApi.create({ title, due_date: date });
-      setNewTitle("");
-      useAppStore.getState().bumpTasksListRefresh();
-      void load();
-    } catch (e) {
-      message.error(`添加待办失败: ${e}`);
-    } finally {
-      setAdding(false);
-    }
-  }
-
-  const isToday = date === todayStr();
-  const total = dueTasks.length + doneTasks.length;
-
-  return (
-    <div
-      style={{
-        border: `1px solid ${token.colorBorderSecondary}`,
-        borderRadius: 8,
-        background: token.colorBgContainer,
-        padding: 12,
-        fontSize: 12,
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 8,
-        }}
-      >
-        <span style={{ fontWeight: 600, fontSize: 13 }}>
-          {isToday ? "今日待办" : "当日待办"}
-        </span>
-        <span style={{ color: token.colorTextTertiary }}>
-          {loading ? "…" : `${doneTasks.length}/${total}`}
-        </span>
-      </div>
-
-      {loading ? (
-        <div style={{ color: token.colorTextTertiary, padding: "4px 0" }}>
-          加载中…
-        </div>
-      ) : total === 0 ? (
-        <div style={{ color: token.colorTextTertiary, padding: "4px 0" }}>
-          当天没有到期的待办
-        </div>
-      ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          {dueTasks.map((t) => (
-            <Checkbox
-              key={t.id}
-              checked={false}
-              onChange={() => void toggle(t)}
-            >
-              <span style={{ fontSize: 12 }}>{t.title}</span>
-            </Checkbox>
-          ))}
-          {doneTasks.map((t) => (
-            <Checkbox
-              key={t.id}
-              checked
-              onChange={() => void toggle(t)}
-            >
-              <span
-                style={{
-                  fontSize: 12,
-                  color: token.colorTextTertiary,
-                  textDecoration: "line-through",
-                }}
-              >
-                {t.title}
-              </span>
-            </Checkbox>
-          ))}
-        </div>
-      )}
-
-      <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
-        <Input
-          size="small"
-          value={newTitle}
-          placeholder="添加当天待办…"
-          onChange={(e) => setNewTitle(e.target.value)}
-          onPressEnter={() => void addTask()}
-        />
-        <Button
-          size="small"
-          type="primary"
-          loading={adding}
-          disabled={!newTitle.trim()}
-          onClick={() => void addTask()}
-        >
-          添加
-        </Button>
-      </div>
-    </div>
-  );
-}
-
+import type { Note } from "@/types";
 
 /** 格式化日期为中文显示 */
 function formatDateCN(dateStr: string): string {
@@ -225,6 +73,10 @@ function DesktopDailyPage() {
   // URL 是 date 的真相源；缺省时用今天，同时补写进 URL 让 SidePanel 高亮今天
   const urlDate = searchParams.get("date");
   const date = urlDate ?? todayStr();
+  /** 待办查询（来自右侧待办查询下拉）：有参数时用待办右侧内容区替换日记编辑区 */
+  const taskFilterParam = searchParams.get("taskFilter");
+  const taskCategoryParam = searchParams.get("taskCategory");
+  const embeddedTaskView = taskFilterParam != null || taskCategoryParam != null;
 
   useEffect(() => {
     if (!urlDate) {
@@ -271,27 +123,14 @@ function DesktopDailyPage() {
   const loadingMonthsRef = useRef<Set<string>>(new Set());
   const { token } = antdTheme.useToken();
 
-  // ── 大纲（与文档编辑器 notes/editor.tsx 同款实现，桌面日记也能看目录）──
+  // ── 大纲 ──
+  // 大纲面板在右侧栏（与左侧今日待办对调位置后回到这里）
   // editor 实例来自 TiptapEditor 的 onEditorReady；editorBodyRef 作 IntersectionObserver 的滚动根。
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [editorInstance, setEditorInstance] = useState<any | null>(null);
   const editorBodyRef = useRef<HTMLDivElement | null>(null);
   const outlineVisible = useAppStore((s) => s.outlineVisible);
   const toggleOutline = useAppStore((s) => s.toggleOutline);
-  // 大纲停靠位置（'right' 默认 / 'left'）：与文档编辑器共用同一 store 偏好
-  const outlinePosition = useAppStore((s) => s.outlinePosition);
-  // 大纲宽度：与文档编辑器共用同一 localStorage 键，两处宽度记忆一致
-  // （220 的取值理由见 pages/notes/editor.tsx 同名常量；两处必须同值）
-  const OUTLINE_DEFAULT_WIDTH = 220;
-  const [outlineWidth, setOutlineWidth] = useState<number>(() => {
-    const saved = Number(localStorage.getItem("editor.outlineWidth"));
-    return Number.isFinite(saved) && saved >= 140 ? saved : OUTLINE_DEFAULT_WIDTH;
-  });
-  const outlineDragRef = useRef<{
-    startX: number;
-    startWidth: number;
-    latest: number;
-  } | null>(null);
 
   const isToday = date === todayStr();
   // "AI 规划今日"按钮依赖 ai + tasks 两个模块同时启用（按钮产物是任务，靠 AI 生成）
@@ -302,15 +141,22 @@ function DesktopDailyPage() {
   noteRef.current = note;
   const dateRef = useRef(date);
   dateRef.current = date;
+  /** 当前已成功加载完成的日期；自动保存只在加载日期与 URL 日期一致时才允许落库 */
+  const loadedDateRef = useRef<string | null>(null);
+  /** 加载请求序号：快速切换日期时丢弃过期响应 */
+  const loadSeqRef = useRef(0);
 
   // 套用模板后的"初始内容"指纹：autoSave 用它判断"用户是否真的动过笔"
   // —— 若 content 仍等于这份初始内容，说明只是程序灌入的模板骨架，不该建档落库。
   const templateInitialRef = useRef<string | null>(null);
 
   const loadDaily = useCallback(async (d: string) => {
+    const seq = ++loadSeqRef.current;
+    loadedDateRef.current = null;
     setLoading(true);
     try {
       const n = await dailyApi.get(d);
+      if (seq !== loadSeqRef.current) return;
       if (n) {
         setNote(n);
         setTitle(n.title);
@@ -332,13 +178,17 @@ function DesktopDailyPage() {
         } catch {
           // ignore
         }
+        if (seq !== loadSeqRef.current) return;
         templateInitialRef.current = initial || null;
         setContent(initial);
       }
     } catch (e) {
-      message.error(String(e));
+      if (seq === loadSeqRef.current) message.error(String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        loadedDateRef.current = d;
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -440,6 +290,9 @@ function DesktopDailyPage() {
     enabled: !loading,
     save: async ({ title: t, content: c }) => {
       const d = dateRef.current;
+      // 切换日期过程中（新日期还没加载完成）禁止落库，避免把上一个日期的内容
+      // 误保存成新日期（未来日期）的日记。
+      if (loadedDateRef.current !== d) return;
       let current = noteRef.current;
       let isNew = false;
       if (!current) {
@@ -707,29 +560,42 @@ function DesktopDailyPage() {
         }}
       />
 
-      {/* 可滚动的编辑主体（大纲打开时变 grid 两列：正文 | 6px 分隔 | 大纲） */}
+      {/* 可滚动的编辑主体：日记编辑区 或 待办查询内容区 + 右侧栏 */}
       <div
         className="editor-body"
         ref={editorBodyRef}
-        data-outline={outlineVisible ? "on" : "off"}
-        data-outline-pos={outlineVisible ? outlinePosition : undefined}
         data-tasks="on"
-        style={
-          outlineVisible
-            ? {
-                // 覆盖 CSS 里的兜底列宽（220px）：左置时 大纲 | 6px | 1fr；右置时反之。
-                // DOM 顺序固定为 内容→分隔条→大纲，左置由 CSS order 调换视觉次序。
-                gridTemplateColumns:
-                  outlinePosition === "left"
-                    ? `${outlineWidth}px 6px minmax(0, 1fr)`
-                    : `minmax(0, 1fr) 6px ${outlineWidth}px`,
-              }
-            : {
-                // 大纲关闭但「今日待办」常驻右栏
-                gridTemplateColumns: "minmax(0, 1fr) 260px",
-              }
-        }
+        style={{
+          gridTemplateColumns: "minmax(0, 1fr) 260px",
+          ...(embeddedTaskView
+            ? { overflow: "hidden", gridTemplateRows: "minmax(0, 1fr)" }
+            : {}),
+        }}
       >
+        {embeddedTaskView ? (
+          <div
+            style={{
+              height: "100%",
+              minHeight: 0,
+              overflow: "hidden",
+              padding: "14px 20px",
+            }}
+          >
+            <DesktopTasksPage
+              embedded
+              embeddedFilter={(taskFilterParam ?? "todo") as SmartFilter}
+              embeddedCategory={taskCategoryParam}
+              onExitEmbedded={() => {
+                const next = new URLSearchParams(searchParams);
+                next.delete("taskFilter");
+                next.delete("taskCategory");
+                navigate(
+                  `/daily${next.toString() ? `?${next.toString()}` : ""}`,
+                );
+              }}
+            />
+          </div>
+        ) : (
         <div className="editor-content-area" data-tour="daily-editor">
           {loading ? (
             <div className="flex items-center justify-center flex-1">
@@ -821,69 +687,39 @@ function DesktopDailyPage() {
             </>
           )}
         </div>
-
-        {/* 大纲拖拽分隔条：6px 宽，col-resize（与文档编辑器同款逻辑，
-            共用 editor.outlineWidth 记忆宽度，双击还原默认） */}
-        {outlineVisible && (
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="拖动调整大纲宽度（双击还原默认）"
-            className="editor-outline-splitter"
-            onMouseDown={(e) => {
-              e.preventDefault();
-              outlineDragRef.current = {
-                startX: e.clientX,
-                startWidth: outlineWidth,
-                latest: outlineWidth,
-              };
-              const handleMove = (ev: MouseEvent) => {
-                const ref = outlineDragRef.current;
-                if (!ref) return;
-                // 右置：分隔条在大纲左缘，向左拖 → 变宽；左置方向相反
-                const delta =
-                  outlinePosition === "left"
-                    ? ev.clientX - ref.startX
-                    : ref.startX - ev.clientX;
-                const next = Math.max(140, Math.min(480, ref.startWidth + delta));
-                ref.latest = next;
-                setOutlineWidth(next);
-              };
-              const handleUp = () => {
-                window.removeEventListener("mousemove", handleMove);
-                window.removeEventListener("mouseup", handleUp);
-                const ref = outlineDragRef.current;
-                if (ref) {
-                  localStorage.setItem("editor.outlineWidth", String(ref.latest));
-                  outlineDragRef.current = null;
-                }
-              };
-              window.addEventListener("mousemove", handleMove);
-              window.addEventListener("mouseup", handleUp);
-            }}
-            onDoubleClick={() => {
-              setOutlineWidth(OUTLINE_DEFAULT_WIDTH);
-              localStorage.setItem(
-                "editor.outlineWidth",
-                String(OUTLINE_DEFAULT_WIDTH),
-              );
-            }}
-          />
         )}
 
-        {/* 右侧栏：今日待办常驻；大纲在开启时叠在下方 */}
+        {/* 右侧栏：大纲 + 待办查询条件 */}
         <aside
           className="editor-outline-aside"
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
-          <DailyTasksPanel date={date} />
-          {outlineVisible && (
+          {outlineVisible && !embeddedTaskView && (
             <EditorOutline
               editor={editorInstance}
               scrollRoot={editorBodyRef.current}
               onHide={toggleOutline}
             />
           )}
+          <div
+            style={{
+              border: `1px solid ${token.colorBorderSecondary}`,
+              borderRadius: 8,
+              background: token.colorBgContainer,
+              padding: 12,
+            }}
+          >
+            <div
+              style={{
+                fontWeight: 600,
+                fontSize: 13,
+                marginBottom: 6,
+              }}
+            >
+              待办查询
+            </div>
+            <TaskQuickQueries />
+          </div>
         </aside>
       </div>
 

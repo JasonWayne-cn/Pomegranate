@@ -109,7 +109,7 @@ export default function TaskWidgetPage() {
   // 首次：读配置 + 分类
   useEffect(() => {
     if (!Number.isFinite(id)) return;
-    Promise.all([taskWidgetApi.get(id), tagApi.list()])
+    Promise.all([taskWidgetApi.get(id), tagApi.list("tag")])
       .then(([w, cats]) => {
         setWidget(w);
         setCategories(cats);
@@ -157,7 +157,7 @@ export default function TaskWidgetPage() {
       .onFocusChanged(({ payload: focused }) => {
         if (!focused) return;
         soon();
-        void tagApi.list().then(setCategories).catch(() => {});
+        void tagApi.list("tag").then(setCategories).catch(() => {});
       })
       .then(keep);
     const poll = window.setInterval(() => void reload(), POLL_MS);

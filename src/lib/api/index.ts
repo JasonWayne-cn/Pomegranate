@@ -1049,7 +1049,9 @@ export const tagApi = {
   /** 创建标签；parentId 传 null/undefined 即创建顶层标签 */
   create: (name: string, color?: string, parentId?: number | null) =>
     invoke<Tag>("create_tag", { name, color, parentId: parentId ?? null }),
-  list: () => invoke<Tag[]>("list_tags"),
+  /** 列出标签；kind="tag" 只返回普通标签，kind="project" 只返回项目，不传返回全部 */
+  list: (kind?: "tag" | "project") =>
+    invoke<Tag[]>("list_tags", { kind: kind ?? null }),
   rename: (id: number, name: string) =>
     invoke<void>("rename_tag", { id, name }),
   /** 修改标签颜色；传 null 清除自定义颜色走默认样式 */

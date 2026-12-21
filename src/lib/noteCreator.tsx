@@ -89,7 +89,7 @@ export async function createBlankAndOpen(
       if (defaultTagIds.length > 0) {
         appliedTagIds = defaultTagIds;
         try {
-          const allTags = await tagApi.list();
+          const allTags = await tagApi.list("tag");
           appliedTagNames = defaultTagIds
             .map((id) => allTags.find((t) => t.id === id)?.name)
             .filter((n): n is string => !!n);

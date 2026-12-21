@@ -2483,6 +2483,8 @@ export interface TaskQuery {
   priority?: TaskPriority;
   /** 某个标签（含其所有子孙标签）过滤 */
   tag_id?: number | null;
+  /** 只看归属该项目（tags.id，kind='project'）的任务 */
+  project_id?: number | null;
   /** true 时只看没有任何标签的任务（"未分类"） */
   untagged?: boolean;
   /** 日记页「当天待办」：'YYYY-MM-DD'，截止在这天或这天完成的待办（不含已放弃） */

@@ -114,7 +114,7 @@ export function DataviewBlockModal({ open, initial, onClose, onSave }: Props) {
       ...initial,
       limit: initial.limit ?? 10,
     });
-    tagApi.list().then(setTags).catch(() => setTags([]));
+    tagApi.list("tag").then(setTags).catch(() => setTags([]));
     folderApi.list().then(setFolders).catch(() => setFolders([]));
     projectApi
       .list(false)

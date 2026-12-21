@@ -1963,6 +1963,7 @@ impl AiService {
             keyword: None,
             priority: None,
             tag_id: None,
+            project_id: None,
             untagged: None,
             day: None,
             include_overdue: None,

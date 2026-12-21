@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { Button, Modal, message, theme as antdTheme } from "antd";
-import { Calendar, ChevronLeft, ChevronRight, Copy, Trash2 } from "lucide-react";
-import { dailyApi, trashApi } from "@/lib/api";
+import { Button, Modal, Segmented, message, theme as antdTheme } from "antd";
+import { Calendar, CalendarCheck, ChevronLeft, ChevronRight, Copy, Trash2 } from "lucide-react";
+import { dailyApi, taskApi, trashApi } from "@/lib/api";
+import { todayYmd } from "@/lib/utils";
+import type { DailyEntry } from "@/types";
 import { useAppStore } from "@/store";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
@@ -10,24 +12,26 @@ import {
   type ContextMenuEntry,
 } from "@/components/ui/ContextMenuOverlay";
 import { DailyMonthCalendar } from "./DailyMonthCalendar";
+import { DailyTasksPanel } from "@/components/daily/DailyTasksPanel";
+import { DailyNoteTasksPanel } from "@/components/daily/DailyNoteTasksPanel";
 
 /**
  * DailyPanel —— Activity Bar 模式下"每日笔记"视图的主面板。
  *
- * 职责：
+ * 对齐参考 KB 版：
  *   · 顶部：视图标题 + 快速跳回今天
- *   · 月份切换：← 年-月 →
- *   · 月历网格：紧凑 6×7 月视图，标记今天/选中/有日记/未来日；点击切换日期
- *   · 日期列表：本月所有有日记的日期（倒序），与月历互补——列表显示日期细节（星期/标签）
+ *   · 视图切换：月历 / 全部（全部日记按年月折叠分组）
+ *   · 月历卡片：月份切换 + 6×7 月视图（额外在右下角显示当日未完成待办数）
+ *   · 日期列表：月历模式=本月有日记的日期；全部模式=全部日记
  *
  * URL 约定：
  *   · /daily           → 默认今天（由主区 pages/daily 处理重定向）
  *   · /daily?date=...  → 指定日期，selectedDate 从 URL 派生
  */
 
-/** 今天的 ISO 日期串 yyyy-mm-dd */
+/** 今天的本地日期串 yyyy-mm-dd（勿用 UTC toISOString，凌晨会差一天，与日记页口径不一致）。 */
 function todayStr(): string {
-  return new Date().toISOString().slice(0, 10);
+  return todayYmd();
 }
 
 /** 解析 yyyy-mm-dd → {year, month, day} */
@@ -52,11 +56,21 @@ function weekdayOf(d: string): string {
   return WEEKDAYS[new Date(d + "T00:00:00").getDay()];
 }
 
+/** localStorage：记住面板上次的视图模式（月历 / 全部） */
+const VIEW_MODE_KEY = "kb.daily.panelViewMode";
+
+/** YYYY-MM → "2026 年 5 月" */
+function monthLabel(ym: string): string {
+  const [y, m] = ym.split("-");
+  return `${y} 年 ${Number(m)} 月`;
+}
+
 export function DailyPanel() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
   const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
+  const taskStatsTick = useAppStore((s) => s.taskStatsTick);
 
   const selectedDate = searchParams.get("date") ?? todayStr();
   const today = todayStr();
@@ -76,19 +90,15 @@ export function DailyPanel() {
   }, [selectedDate]);
 
   const [dates, setDates] = useState<string[]>([]);
-  const [loading, setLoading] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      setLoading(true);
       try {
         const list = await dailyApi.listDates(viewMonth.year, viewMonth.month);
         if (!cancelled) setDates(list);
       } catch (e) {
         if (!cancelled) message.error(String(e));
-      } finally {
-        if (!cancelled) setLoading(false);
       }
     })();
     return () => {
@@ -97,11 +107,92 @@ export function DailyPanel() {
     // notesRefreshTick：主区新建日记后 bump，这里触发重拉
   }, [viewMonth.year, viewMonth.month, notesRefreshTick]);
 
+  // ─── 各日期到期未完成的待办数量（月历格子右下角数字） ───
+  const [taskCountsByDate, setTaskCountsByDate] = useState<Map<string, number>>(
+    () => new Map(),
+  );
+  useEffect(() => {
+    let cancelled = false;
+    taskApi
+      .list({ status: 0 })
+      .then((list) => {
+        if (cancelled) return;
+        const map = new Map<string, number>();
+        for (const t of list) {
+          if (!t.due_date) continue;
+          const d = t.due_date.slice(0, 10);
+          map.set(d, (map.get(d) ?? 0) + 1);
+        }
+        setTaskCountsByDate(map);
+      })
+      .catch(() => {
+        if (!cancelled) setTaskCountsByDate(new Map());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [taskStatsTick]);
+
+  // ─── 视图模式：月历 / 全部 ─────────────────────
+  const [viewMode, setViewMode] = useState<"calendar" | "all">(
+    () =>
+      (localStorage.getItem(VIEW_MODE_KEY) as "calendar" | "all" | null) ??
+      "calendar",
+  );
+  useEffect(() => {
+    localStorage.setItem(VIEW_MODE_KEY, viewMode);
+  }, [viewMode]);
+
+  // 全部日记元数据：一次拉回（含标题），「全部」视图按年月分组，「月历」视图查标题。
+  const [allEntries, setAllEntries] = useState<DailyEntry[]>([]);
+  const [allLoading, setAllLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setAllLoading(true);
+      try {
+        const list = await dailyApi.listAll();
+        if (!cancelled) setAllEntries(list);
+      } catch (e) {
+        if (!cancelled) message.error(String(e));
+      } finally {
+        if (!cancelled) setAllLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // notesRefreshTick：新建/删除日记/改标题后重拉
+  }, [notesRefreshTick]);
+
+  // 按年月（YYYY-MM）分组；后端已按 daily_date DESC 排好，分组天然倒序
+  const groupedAll = useMemo(() => {
+    const map = new Map<string, DailyEntry[]>();
+    for (const e of allEntries) {
+      const ym = e.daily_date.slice(0, 7);
+      const arr = map.get(ym);
+      if (arr) arr.push(e);
+      else map.set(ym, [e]);
+    }
+    return [...map.entries()];
+  }, [allEntries]);
+
   // 倒序展示该月已有日记的日期
   const sortedDates = useMemo(() => [...dates].sort((a, b) => b.localeCompare(a)), [dates]);
 
   // 月历网格用，O(1) 查询某日是否已有日记
   const datesWithEntry = useMemo(() => new Set(dates), [dates]);
+
+  /** 当前浏览月份的待办总数（月历底部提示「n 项」） */
+  const monthTaskCount = useMemo(() => {
+    const prefix = `${viewMonth.year}-${String(viewMonth.month).padStart(2, "0")}`;
+    let sum = 0;
+    for (const [d, count] of taskCountsByDate) {
+      if (d.startsWith(prefix)) sum += count;
+    }
+    return sum;
+  }, [taskCountsByDate, viewMonth.year, viewMonth.month]);
 
   function goToDate(date: string) {
     navigate(`/daily?date=${date}`);
@@ -114,7 +205,6 @@ export function DailyPanel() {
   }
 
   // ─── 右键菜单 ────────────────────────────────
-  // payload 带 hasEntry：决定「删除日记」菜单项是否显示
   const ctx = useContextMenu<{ date: string; hasEntry: boolean }>();
 
   const menuItems: ContextMenuEntry[] = useMemo(() => {
@@ -164,9 +254,7 @@ export function DailyPanel() {
             }
             await trashApi.softDelete(note.id);
             message.success("已移到回收站");
-            // 触发 DailyPanel 自身的 useEffect 重拉本月日期 + pages/daily 列表刷新
             useAppStore.getState().bumpNotesRefresh();
-            // 如果当前选中的就是被删的日期，跳到今天避免主区显示已删文档
             if (selectedDate === p.date) {
               goToDate(today);
             }
@@ -178,166 +266,170 @@ export function DailyPanel() {
     }
   }
 
-  const isViewingCurrentMonth = (() => {
-    const { year, month } = parseDate(today);
-    return viewMonth.year === year && viewMonth.month === month;
-  })();
-
   return (
     <>
     <div
       className="flex flex-col h-full"
       style={{ overflow: "hidden" }}
-      // 本面板纯导航 + 没有 input 元素 → 顶层兜底吞掉 WebView 默认菜单。
-      // DateRow 子级 onContextMenu 会自己 preventDefault + ctx.open 弹自定义菜单
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* 视图标题 */}
-      <div
-        className="flex items-center gap-2 px-3 py-2.5 shrink-0"
-        style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
-      >
-        <Calendar size={15} style={{ color: token.colorPrimary }} />
-        <span style={{ fontSize: 13, fontWeight: 600, color: token.colorText }}>
-          日记
-        </span>
-        <div style={{ flex: 1 }} />
+      {/* 视图标题栏（对齐 KB 面板头） */}
+      <div className="kb-ph">
+        <span className="kb-ph-title">日记</span>
         <Button
-          type={selectedDate === today ? "primary" : "default"}
-          size="small"
+          type="text"
+          className={`kb-ib kb-daily-today${selectedDate === today ? " is-on" : ""}`}
+          icon={<CalendarCheck size={15} />}
           onClick={goToToday}
           title="跳到今天"
-        >
-          今天
-        </Button>
+          aria-label="跳到今天"
+        />
       </div>
 
-      {/* 月份切换 */}
-      <div
-        className="flex items-center justify-between shrink-0"
-        style={{
-          padding: "8px 12px",
-          borderBottom: `1px solid ${token.colorBorderSecondary}`,
-        }}
-      >
-        <Button
-          type="text"
+      {/* 视图切换：月历 / 全部 */}
+      <div className="shrink-0" style={{ padding: "2px 12px 8px" }}>
+        <Segmented
+          block
           size="small"
-          icon={<ChevronLeft size={14} />}
-          onClick={() =>
-            setViewMonth((m) => shiftMonth(m.year, m.month, -1))
-          }
-          style={{ width: 24, height: 24, padding: 0 }}
-        />
-        <span
-          style={{
-            fontSize: 13,
-            fontWeight: 500,
-            color: token.colorText,
-          }}
-        >
-          {viewMonth.year} 年 {viewMonth.month} 月
-        </span>
-        <Button
-          type="text"
-          size="small"
-          icon={<ChevronRight size={14} />}
-          onClick={() =>
-            setViewMonth((m) => shiftMonth(m.year, m.month, 1))
-          }
-          style={{ width: 24, height: 24, padding: 0 }}
+          className="kb-mode-seg kb-daily-seg"
+          value={viewMode}
+          onChange={(v) => setViewMode(v as "calendar" | "all")}
+          options={[
+            { label: "月历", value: "calendar" },
+            { label: "全部", value: "all" },
+          ]}
         />
       </div>
 
-      {/* 月历网格：与下方列表互补——这里看月度全貌，下方列表看日期细节（星期/标签） */}
+      {/* 月历 / 全部：内容都约束在月历卡片范围内 */}
       <div
-        style={{
-          borderBottom: `1px solid ${token.colorBorderSecondary}`,
-          paddingTop: 6,
-        }}
+        className="kb-cal-card"
+        style={{ height: 292, display: "flex", flexDirection: "column" }}
       >
-        <DailyMonthCalendar
-          year={viewMonth.year}
-          month={viewMonth.month}
-          selectedDate={selectedDate}
-          today={today}
-          datesWithEntry={datesWithEntry}
-          onSelectDate={goToDate}
-          onContextMenuDate={(e, date, hasEntry) => {
-            e.preventDefault();
-            ctx.open(e.nativeEvent, { date, hasEntry });
-          }}
-        />
+        {viewMode === "calendar" ? (
+          <>
+            {/* 月份切换 */}
+            <div className="kb-cal-head">
+              <span className="kb-cal-title">
+                {viewMonth.year} 年 {viewMonth.month} 月
+              </span>
+              <Button
+                type="text"
+                size="small"
+                icon={<ChevronLeft size={14} />}
+                onClick={() =>
+                  setViewMonth((m) => shiftMonth(m.year, m.month, -1))
+                }
+                style={{ width: 24, height: 24, padding: 0 }}
+              />
+              <Button
+                type="text"
+                size="small"
+                icon={<ChevronRight size={14} />}
+                onClick={() =>
+                  setViewMonth((m) => shiftMonth(m.year, m.month, 1))
+                }
+                style={{ width: 24, height: 24, padding: 0 }}
+              />
+            </div>
+
+            {/* 月历网格 */}
+            <div>
+              <DailyMonthCalendar
+                year={viewMonth.year}
+                month={viewMonth.month}
+                selectedDate={selectedDate}
+                today={today}
+                datesWithEntry={datesWithEntry}
+                taskCountsByDate={taskCountsByDate}
+                onSelectDate={goToDate}
+                onContextMenuDate={(e, date, hasEntry) => {
+                  e.preventDefault();
+                  ctx.open(e.nativeEvent, { date, hasEntry });
+                }}
+              />
+            </div>
+            {/* 本月篇数 / 待办项数提示 */}
+            <div
+              className="kb-cal-foot"
+              style={{ flexWrap: "wrap", rowGap: 2 }}
+            >
+              <span>本月 {sortedDates.length} 篇日记</span>
+              <span>{monthTaskCount} 项待办</span>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="kb-cal-head">
+              <span className="kb-cal-title">全部日记</span>
+            </div>
+            <div
+              className="flex-1 overflow-auto"
+              style={{ minHeight: 0, padding: "0 2px 4px" }}
+            >
+              {allLoading && allEntries.length === 0 ? (
+                <div
+                  className="text-center py-6"
+                  style={{ color: token.colorTextQuaternary, fontSize: 12 }}
+                >
+                  加载中…
+                </div>
+              ) : allEntries.length === 0 ? (
+                <div
+                  className="text-center py-6"
+                  style={{ color: token.colorTextQuaternary, fontSize: 12 }}
+                >
+                  还没有任何日记
+                </div>
+              ) : (
+                groupedAll.map(([ym, entries], gi) => (
+                  <MonthGroup
+                    key={ym}
+                    ym={ym}
+                    count={entries.length}
+                    defaultOpen={gi < 2}
+                    token={token}
+                  >
+                    {entries.map((e) => (
+                      <DateRow
+                        key={e.daily_date}
+                        date={e.daily_date}
+                        title={e.title}
+                        wordCount={e.word_count}
+                        selected={selectedDate === e.daily_date}
+                        isToday={e.daily_date === today}
+                        hasEntry
+                        contextActive={ctx.state.payload?.date === e.daily_date}
+                        onClick={() => goToDate(e.daily_date)}
+                        onContextMenu={(ev) => {
+                          ev.preventDefault();
+                          ctx.open(ev.nativeEvent, {
+                            date: e.daily_date,
+                            hasEntry: true,
+                          });
+                        }}
+                      />
+                    ))}
+                  </MonthGroup>
+                ))
+              )}
+            </div>
+            <div className="kb-cal-foot">
+              <span>共 {allEntries.length} 篇</span>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* 日期列表 */}
+      {/* 底部区域：当日待办 + 当天日记分析出的任务列表 */}
       <div
         className="flex-1 overflow-auto"
-        style={{ minHeight: 0, padding: "4px 8px 8px" }}
+        style={{ minHeight: 0, padding: "6px 10px 10px" }}
       >
-        {/* "今天"常驻项（仅在当前浏览月不含今天时显示为独立条目） */}
-        {isViewingCurrentMonth &&
-          !sortedDates.includes(today) && (
-            <DateRow
-              date={today}
-              selected={selectedDate === today}
-              isToday
-              hasEntry={false}
-              contextActive={ctx.state.payload?.date === today}
-              onClick={() => goToDate(today)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                ctx.open(e.nativeEvent, { date: today, hasEntry: false });
-              }}
-              token={token}
-            />
-          )}
-
-        {/* 本月已有日记的日期 */}
-        {loading && sortedDates.length === 0 ? (
-          <div
-            className="text-center py-6"
-            style={{ color: token.colorTextQuaternary, fontSize: 12 }}
-          >
-            加载中…
-          </div>
-        ) : sortedDates.length === 0 ? (
-          <div
-            className="text-center py-6"
-            style={{ color: token.colorTextQuaternary, fontSize: 12 }}
-          >
-            本月暂无日记
-            {!isViewingCurrentMonth && (
-              <>
-                <br />
-                <span
-                  className="cursor-pointer"
-                  style={{ color: token.colorPrimary, fontSize: 11 }}
-                  onClick={goToToday}
-                >
-                  回到今天
-                </span>
-              </>
-            )}
-          </div>
-        ) : (
-          sortedDates.map((d) => (
-            <DateRow
-              key={d}
-              date={d}
-              selected={selectedDate === d}
-              isToday={d === today}
-              hasEntry
-              contextActive={ctx.state.payload?.date === d}
-              onClick={() => goToDate(d)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                ctx.open(e.nativeEvent, { date: d, hasEntry: true });
-              }}
-              token={token}
-            />
-          ))
-        )}
+        <DailyTasksPanel date={selectedDate} />
+        <div style={{ marginTop: 10 }}>
+          <DailyNoteTasksPanel date={selectedDate} />
+        </div>
       </div>
     </div>
     <ContextMenuOverlay
@@ -352,105 +444,101 @@ export function DailyPanel() {
   );
 }
 
-/** 单行日期渲染 */
+/** 单行日期渲染（KB 同款 .kb-day-row） */
 function DateRow({
   date,
+  title,
+  wordCount,
   selected,
   isToday,
   hasEntry,
   contextActive,
   onClick,
   onContextMenu,
-  token,
 }: {
   date: string;
+  title?: string;
+  wordCount?: number;
   selected: boolean;
   isToday: boolean;
   hasEntry: boolean;
-  /** 右键菜单当前指向本行 → 加边框提示用户操作目标 */
   contextActive?: boolean;
   onClick: () => void;
   onContextMenu?: (e: React.MouseEvent) => void;
-  token: {
-    colorPrimary: string;
-    colorText: string;
-    colorTextSecondary: string;
-    colorTextTertiary: string;
-    colorBorderSecondary: string;
-  };
 }) {
-  const { day } = parseDate(date);
+  const trimmed = title?.trim();
+  const shownTitle = trimmed && trimmed !== `${date} 的日记` ? trimmed : undefined;
+  const label = `${date.slice(5)} · ${weekdayOf(date)}`;
   return (
     <div
       onClick={onClick}
       onContextMenu={onContextMenu}
-      className="cursor-pointer"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 10,
-        padding: "6px 10px",
-        borderRadius: 6,
-        background: selected ? `${token.colorPrimary}14` : "transparent",
-        color: selected ? token.colorPrimary : token.colorText,
-        fontWeight: selected ? 500 : undefined,
-        // 右键菜单指向本行 → 1px 实色描边提示
-        outline: contextActive ? `1px solid ${token.colorPrimary}` : "none",
-        outlineOffset: -1,
-        transition: "background .15s, outline .1s",
-      }}
+      className={
+        "kb-day-row" +
+        (selected ? " is-on" : "") +
+        (contextActive ? " is-ctx" : "") +
+        (hasEntry ? "" : " is-empty")
+      }
+      title={shownTitle ? `${shownTitle}（${date}）` : date}
     >
-      {/* 日期数字方块 */}
+      <Calendar size={14} className="kb-day-row-ic" />
+      <span className="kb-day-row-lb">{label}</span>
+      {isToday ? (
+        <span className="kb-day-row-ct">今天</span>
+      ) : wordCount ? (
+        <span className="kb-day-row-ct">{wordCount.toLocaleString("en-US")} 字</span>
+      ) : null}
+    </div>
+  );
+}
+
+/** 「全部」视图里的「年-月」可折叠分组 */
+function MonthGroup({
+  ym,
+  count,
+  defaultOpen,
+  token,
+  children,
+}: {
+  ym: string;
+  count: number;
+  defaultOpen: boolean;
+  token: {
+    colorTextSecondary: string;
+    colorTextTertiary: string;
+  };
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div style={{ marginBottom: 2 }}>
       <div
+        onClick={() => setOpen((o) => !o)}
+        className="cursor-pointer select-none"
         style={{
-          width: 28,
-          height: 28,
-          borderRadius: 6,
           display: "flex",
           alignItems: "center",
-          justifyContent: "center",
-          fontSize: 13,
+          gap: 6,
+          padding: "6px 6px",
+          fontSize: 12,
           fontWeight: 600,
-          background: isToday
-            ? token.colorPrimary
-            : selected
-              ? `${token.colorPrimary}22`
-              : token.colorBorderSecondary,
-          color: isToday
-            ? "#fff"
-            : selected
-              ? token.colorPrimary
-              : token.colorTextSecondary,
-          flexShrink: 0,
+          color: token.colorTextSecondary,
         }}
       >
-        {day}
-      </div>
-      {/* 星期 + 标签 */}
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div style={{ fontSize: 13 }}>{weekdayOf(date)}</div>
-        <div
+        <ChevronRight
+          size={13}
           style={{
-            fontSize: 11,
-            color: selected ? token.colorPrimary : token.colorTextTertiary,
-          }}
-        >
-          {isToday ? "今天" : date}
-        </div>
-      </div>
-      {/* 有日记的小圆点 */}
-      {hasEntry && (
-        <span
-          aria-label="有日记"
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: "50%",
-            background: selected ? token.colorPrimary : token.colorTextTertiary,
+            transform: open ? "rotate(90deg)" : "none",
+            transition: "transform .15s",
             flexShrink: 0,
           }}
         />
-      )}
+        <span>{monthLabel(ym)}</span>
+        <span style={{ fontWeight: 400, color: token.colorTextTertiary }}>
+          {count} 篇
+        </span>
+      </div>
+      {open && <div>{children}</div>}
     </div>
   );
 }

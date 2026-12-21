@@ -505,6 +505,24 @@ function DesktopHomePage() {
     [message, refreshTaskStats, loadDashboard],
   );
 
+  /** 首页待办勾选框：标记完成前弹窗确认；已完成的恢复未完成直接生效 */
+  const requestToggleTask = useCallback(
+    (task: Task) => {
+      if (task.status === 1) {
+        void handleToggleTask(task.id);
+        return;
+      }
+      Modal.confirm({
+        title: "标记为完成？",
+        content: `确定将「${task.title}」标记为完成吗？`,
+        okText: "标记完成",
+        cancelText: "取消",
+        onOk: () => handleToggleTask(task.id),
+      });
+    },
+    [handleToggleTask],
+  );
+
   /** 同时 patch todayTasks / upcomingTasks / noDueTasks */
   const patchTask = useCallback((id: number, patch: Partial<Task>) => {
     setTodayTasks((prev) =>
@@ -891,7 +909,7 @@ function DesktopHomePage() {
               aria-label="标记完成"
               onClick={(e) => {
                 e.stopPropagation();
-                handleToggleTask(task.id);
+                requestToggleTask(task);
               }}
             />
             <span className="kb-hm-td-tx">{task.title}</span>
@@ -1481,16 +1499,12 @@ function DesktopHomePage() {
         task={taskDetail}
         onClose={() => setTaskDetail(null)}
         onToggleStatus={(id) => void handleToggleTask(id)}
-        onSubtaskChanged={(id, done, total) => {
-          patchTask(id, { subtask_done: done, subtask_total: total });
-        }}
         onEdit={(t) => setEditingTask(t)}
       />
-      {/* 待办快速添加里粘了截图 → 完整新建弹窗（截图已在附件条里） */}
+      {/* 待办快速添加里粘了截图 → 完整新建弹窗（带上已打的字） */}
       <CreateTaskModal
         open={!!todoPasteDraft}
         presetTitle={todoPasteDraft?.title}
-        presetFiles={todoPasteDraft?.files}
         presetDueDate={todayYmd()}
         onClose={() => setTodoPasteDraft(null)}
         onSaved={() => {
@@ -1509,13 +1523,6 @@ function DesktopHomePage() {
         onSaved={() => {
           setEditingTask(null);
           void loadDashboard();
-        }}
-        onSubtaskChanged={(done, total) => {
-          if (!editingTask) return;
-          patchTask(editingTask.id, {
-            subtask_done: done,
-            subtask_total: total,
-          });
         }}
       />
 

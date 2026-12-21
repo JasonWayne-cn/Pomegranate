@@ -757,6 +757,15 @@ export function TiptapEditor({
   }, [onChange]);
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingEditorRef = useRef<{ storage: unknown } | null>(null);
+  // 「上一次上报给父组件的 markdown」基线：过滤不改变 markdown 的 onUpdate 与
+  // DB 内容归一化，避免打开空白日期/切换日记时被误判为用户编辑而自动建档。
+  const lastEmittedRef = useRef<string | null>(null);
+  const emitIfChanged = useCallback((pending: { storage: unknown }) => {
+    const md = getEditorMarkdown(pending);
+    if (md === lastEmittedRef.current) return;
+    lastEmittedRef.current = md;
+    onChangeRef.current(md);
+  }, []);
   const flushNow = useCallback(() => {
     if (flushTimerRef.current) {
       clearTimeout(flushTimerRef.current);
@@ -765,9 +774,9 @@ export function TiptapEditor({
     const pending = pendingEditorRef.current;
     if (pending) {
       pendingEditorRef.current = null;
-      onChangeRef.current(getEditorMarkdown(pending));
+      emitIfChanged(pending);
     }
-  }, []);
+  }, [emitIfChanged]);
 
   /** 处理图片文件：并发保存后一次性批量插入编辑器 */
   const handleImageFiles = useCallback(
@@ -1308,6 +1317,10 @@ export function TiptapEditor({
       } catch (e) {
         console.warn("[video] backfill ids failed:", e);
       }
+      // 建立 dirty 基线：编辑器加载初始 content（+ math/video 迁移）后的真实序列化输出。
+      // 后续 onUpdate 以此为基准判断是否「实质变化」，避免 NodeView 属性回写 / DB 非定点
+      // 内容归一化被误判为用户编辑（打开空白日期时不会触发自动保存建档）。
+      lastEmittedRef.current = getEditorMarkdown(editor);
     },
     onUpdate: ({ editor }) => {
       if (isExternalUpdate.current) return;
@@ -1318,7 +1331,7 @@ export function TiptapEditor({
         const pending = pendingEditorRef.current;
         if (pending) {
           pendingEditorRef.current = null;
-          onChangeRef.current(getEditorMarkdown(pending));
+          emitIfChanged(pending);
         }
       }, 300);
     },
@@ -1680,6 +1693,8 @@ export function TiptapEditor({
   // 外部 content 变化时同步（如初次加载）
   useEffect(() => {
     if (!editor) return;
+    // 传进来的正是我们最后上报出去的那份 → 只是自己 onChange 的回声，跳过
+    if (content === lastEmittedRef.current) return;
     const current = getEditorMarkdown(editor);
     if (content !== current) {
       isExternalUpdate.current = true;
@@ -1692,6 +1707,11 @@ export function TiptapEditor({
         console.warn("[math] migrate failed:", e);
       }
       isExternalUpdate.current = false;
+      // 重置 dirty 基线为本次外部内容加载后的真实序列化输出，避免随后的
+      // NodeView 属性回写触发 onUpdate 被误判为用户编辑（误建空白日记）。
+      lastEmittedRef.current = getEditorMarkdown(editor);
+    } else {
+      lastEmittedRef.current = current;
     }
   }, [content, editor]);
 

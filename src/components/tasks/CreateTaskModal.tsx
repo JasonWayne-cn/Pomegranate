@@ -16,10 +16,11 @@ import {
   Typography,
   theme as antdTheme,
 } from "antd";
-import type { InputRef, MenuProps, RefSelectProps } from "antd";
+import type { MenuProps, RefSelectProps } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
-import { Plus, NotebookText, Folder as FolderIcon, File as FileIcon, Link as LinkIcon, X, Settings } from "lucide-react";
+import { Plus, NotebookText, Folder as FolderIcon, File as FileIcon, Link as LinkIcon, Settings } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useNavigate } from "react-router-dom";
 import { tagApi, taskApi, noteApi, configApi, projectApi, aiPlanApi } from "@/lib/api";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
@@ -44,14 +45,10 @@ import type {
   UpdateTaskInput,
   CreateTaskInput,
 } from "@/types";
-import { SubtaskList } from "./SubtaskList";
 import { ProjectManageModal } from "./ProjectManageModal";
 import { MicButton } from "@/components/MicButton";
-import TaskAttachments, {
-  flushDraftAttachments,
-  type DraftAttachment,
-  type TaskAttachmentsHandle,
-} from "./TaskAttachments";
+import { TaskLinkFileItem } from "./TaskLinkFileItem";
+import { DraggableModalContent } from "@/components/ui/DraggableModalContent";
 
 type RepeatMode = "none" | "daily" | "weekdays" | "weekly" | "monthly" | "custom";
 type EndMode = "never" | "until" | "count";
@@ -95,21 +92,15 @@ interface Props {
   presetImportant?: boolean;
   /** 新建时预设截止日期 YYYY-MM-DD（日历双击格子传进来） */
   presetDueDate?: string;
-  /** 新建时预设标题（首页快速添加粘贴截图时带上已打的字） */
+  /** 新建时预设标题（首页快速添加粘贴时带上已打的字） */
   presetTitle?: string;
-  /** 新建时预设附件（首页快速添加粘贴的截图） */
-  presetFiles?: File[];
   /** 新建时预设分类 ID；null 表示未分类 */
   presetCategoryId?: number | null;
+  /** 新建时预设所属项目 ID（来自项目详情页「新建任务」） */
+  presetProjectId?: number | null;
   onClose: () => void;
   /** 主任务"保存按钮"成功后触发（父组件通常会同时关闭 Modal） */
   onSaved: () => void;
-  /**
-   * 子任务变更（增/删/勾选）后触发——**不关闭** Modal，仅供父组件局部 patch
-   * 当前主任务的 subtask_done/total 进度徽章（避免全量 reload 造成列表闪烁）。
-   * 不传 = 父组件不更新进度徽章（用户切回主列表时自然刷新）。
-   */
-  onSubtaskChanged?: (done: number, total: number) => void;
 }
 
 export function CreateTaskModal({
@@ -119,11 +110,10 @@ export function CreateTaskModal({
   presetImportant,
   presetDueDate,
   presetTitle,
-  presetFiles,
   presetCategoryId,
+  presetProjectId,
   onClose,
   onSaved,
-  onSubtaskChanged,
 }: Props) {
   const { message } = AntdApp.useApp();
   const { token } = antdTheme.useToken();
@@ -200,61 +190,20 @@ export function CreateTaskModal({
    * 只是同一组字段（start_date / due_date）的两种录入形态，不新增后端字段。
    */
   const [dateMode, setDateMode] = useState<"single" | "range">("single");
-  // ─── 草稿子任务（仅新建模式用） ────────────────
-  /** 新建态尚无主任务 id，子任务先在本地草稿数组里堆着；保存时拿到 newId 后批量 create */
-  /** due：'YYYY-MM-DD HH:mm:ss'，粘贴识别出的子任务会带上自己的截止时间 */
-  const [draftSubtasks, setDraftSubtasks] = useState<{ title: string; due?: string }[]>([]);
-  const [draftSubInput, setDraftSubInput] = useState("");
-  /** 新建态的附件同理：先暂存 File，主任务落库后再上传 */
-  const [draftAttachments, setDraftAttachments] = useState<DraftAttachment[]>([]);
-  /** 附件条还在读取外链 / 本地图片：此时保存会漏掉这些图，所以保存按钮先禁用 */
-  const [attachmentsBusy, setAttachmentsBusy] = useState(false);
-  /** 关弹窗 / 卸载时要释放草稿的 blob: 预览地址，effect 里拿最新值用 */
-  const draftAttachmentsRef = useRef<DraftAttachment[]>([]);
-  draftAttachmentsRef.current = draftAttachments;
-  const attachmentsRef = useRef<TaskAttachmentsHandle>(null);
 
-  /** 释放草稿预览 blob 并清空（关弹窗、重新打开、卸载都会走） */
-  const discardDraftAttachments = useCallback(() => {
-    draftAttachmentsRef.current.forEach(
-      (d) => d.previewUrl && URL.revokeObjectURL(d.previewUrl),
-    );
-    draftAttachmentsRef.current = [];
-    setDraftAttachments([]);
-  }, []);
   useEffect(() => {
     if (open) return;
-    discardDraftAttachments();
     // 关弹窗时 AI 识别可能还在跑：作废它，免得结果回来写进下一次打开的表单
     resetRecognition();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, discardDraftAttachments]);
-  useEffect(() => () => discardDraftAttachments(), [discardDraftAttachments]);
-
-  /** 首页快速添加粘贴的截图：等 TaskAttachments 挂载后加入草稿附件 */
-  const presetFilesAppliedRef = useRef<File[] | null>(null);
-  useEffect(() => {
-    if (!open) {
-      presetFilesAppliedRef.current = null;
-      return;
-    }
-    if (!presetFiles || presetFiles.length === 0) return;
-    if (presetFilesAppliedRef.current === presetFiles) return;
-    presetFilesAppliedRef.current = presetFiles;
-    const timer = setTimeout(() => {
-      void attachmentsRef.current?.addFiles(presetFiles);
-    }, 0);
-    return () => clearTimeout(timer);
-  }, [open, presetFiles]);
-  /** 回车追加草稿子任务后，保持焦点在输入框（连续录入体验） */
-  const draftSubInputRef = useRef<InputRef>(null);
+  }, [open]);
 
   // 拉标签列表（一次即可；管理弹窗变更后由父组件 onSaved 触发列表刷新）
   useEffect(() => {
     if (!open) return;
     tagApi
-      .list()
-      .then((list) => setCategories(list.filter((c) => c.kind !== "project")))
+      .list("tag")
+      .then(setCategories)
       .catch(() => setCategories([]));
     // 项目列表：默认不要归档项目（用户给已归档项目挂新任务的场景极少）
     projectApi
@@ -360,17 +309,15 @@ export function CreateTaskModal({
       setDescription("");
       setPriority(presetPriority ?? priorityFromConfig(cfg.default_priority));
       setImportant(presetImportant ?? false);
-      if (presetDueDate) {
-        const [h, m] = defaultTime.split(":").map(Number);
-        setDueDate(dayjs(presetDueDate).hour(h ?? 9).minute(m ?? 0).second(0));
-      } else {
-        setDueDate(null);
-      }
+      // 开始 / 结束日期默认当天（日历双击指定日期时以指定日为当天）
+      const defaultDay = presetDueDate ? dayjs(presetDueDate) : dayjs();
+      const [h, m] = defaultTime.split(":").map(Number);
+      setDueDate(defaultDay.hour(h ?? 9).minute(m ?? 0).second(0));
       setRemindBefore(null);
       setTagIds(presetCategoryId != null ? [presetCategoryId] : []);
-      setProjectId(null);
-      setStartDate(null);
-      setDateMode("single");
+      setProjectId(presetProjectId ?? null);
+      setStartDate(defaultDay.startOf("day"));
+      setDateMode("range");
       setLinks([]);
       // 循环默认：模块配置的默认规则，未配置时清零
       setRepeatMode(repeatModeFromConfig(cfg.repeat_default));
@@ -387,10 +334,7 @@ export function CreateTaskModal({
     setNotePickerOpen(false);
     setNoteQuery("");
     setNoteOptions([]);
-    setDraftSubtasks([]);
-    discardDraftAttachments();
     resetRecognition();
-    setDraftSubInput("");
     setProjectCreating(false);
     setNewProjectName("");
   }, [open, editing, presetPriority, presetImportant, presetDueDate, presetTitle, presetCategoryId]);
@@ -521,14 +465,17 @@ export function CreateTaskModal({
     setLinks((prev) => prev.filter((_, i) => i !== idx));
   }
 
+  function handleOpenLink(l: TaskLinkInput) {
+    if (l.kind === "note") {
+      navigate(`/notes/${l.target}`);
+    } else if (l.kind === "url") {
+      void openUrl(l.target).catch((e) => message.error(`打开链接失败：${e}`));
+    }
+  }
+
   async function handleSave() {
     if (!title.trim()) {
       message.warning("请填写任务标题");
-      return;
-    }
-    // 按钮已禁用，这里兜住标题框回车保存的入口
-    if (attachmentsBusy) {
-      message.info("图片还在读取，稍等片刻再保存");
       return;
     }
     setSaving(true);
@@ -570,7 +517,7 @@ export function CreateTaskModal({
         }
         message.success("已保存");
       } else {
-        const newTaskId = await taskApi.create({
+        await taskApi.create({
           title: title.trim(),
           description: description.trim() || null,
           priority,
@@ -583,45 +530,13 @@ export function CreateTaskModal({
           links,
           ...repeatPayload.create,
         });
-        if (draftAttachments.length > 0) {
-          const flushed = draftAttachments;
-          const failedAtt = await flushDraftAttachments(newTaskId, flushed);
-          // 只移除已上传的那批：上传期间用户若又粘了图（连续新建场景），留给下一条
-          setDraftAttachments((prev) => prev.filter((d) => !flushed.includes(d)));
-          if (failedAtt > 0) message.warning(`${failedAtt} 个附件上传失败`);
-        }
-        // 草稿子任务：主任务落库后顺序创建，失败也不阻断主任务（仅 warn）
-        if (draftSubtasks.length > 0) {
-          let failed = 0;
-          for (const sub of draftSubtasks) {
-            try {
-              await taskApi.create({
-                title: sub.title,
-                priority: 1,
-                parent_task_id: newTaskId,
-                // 子任务的时间就是「到点提醒」（与 SubtaskList 同语义）
-                ...(sub.due ? { due_date: sub.due, remind_before_minutes: 0 } : {}),
-              });
-            } catch {
-              failed++;
-            }
-          }
-          if (failed > 0) {
-            message.warning(`已创建主任务，但 ${failed} 条子任务创建失败`);
-          } else {
-            message.success(`已创建（含 ${draftSubtasks.length} 条子任务）`);
-          }
-        } else {
-          message.success("已创建");
-        }
+        message.success("已创建");
       }
       if (continuous && !isEdit) {
-        // 连续新建：保留紧急度和截止时间，清空标题/描述/关联/草稿子任务
+        // 连续新建：保留紧急度和截止时间，清空标题/描述/关联
         setTitle("");
         setDescription("");
         setLinks([]);
-        setDraftSubtasks([]);
-        setDraftSubInput("");
         // 上一条的识别卡片 / 撤销快照不能带到下一条，否则撤销会把上一条的内容还原回来
         resetRecognition();
         onSaved();
@@ -635,7 +550,6 @@ export function CreateTaskModal({
     }
   }
 
-  type DraftSub = { title: string; due?: string };
   type FormSnapshot = {
     title: string;
     dueDate: Dayjs | null;
@@ -644,7 +558,6 @@ export function CreateTaskModal({
     remindBefore: number | null;
     important: boolean;
     priority: TaskPriority;
-    draftSubtasks: DraftSub[];
   };
 
   /**
@@ -660,21 +573,17 @@ export function CreateTaskModal({
     remindBefore,
     important,
     priority,
-    draftSubtasks,
   };
 
   /** 最近一次识别前的表单快照：撤销时整体还原（只回到最近一次识别前） */
   const preRecognizeRef = useRef<FormSnapshot | null>(null);
   /**
    * 最近一次识别实际写进表单的值：与 formRef 比较即可知道用户之后有没有手动改过。
-   * `added` 是这次识别新加的草稿子任务对象（按引用识别），重新识别同一段文字时据此去重。
    */
   const appliedRef = useRef<{
     title: string;
     due: string | null;
     start: string | null;
-    subtasks: DraftSub[] | null;
-    added: DraftSub[];
     text: string;
   } | null>(null);
   /**
@@ -685,7 +594,7 @@ export function CreateTaskModal({
 
   const fmtDay = (d: Dayjs | null) => (d ? d.format("YYYY-MM-DD HH:mm") : null);
 
-  /** 用户在最近一次识别回填之后是否改过标题 / 时间 / 子任务 */
+  /** 用户在最近一次识别回填之后是否改过标题 / 时间 */
   function formChangedSinceApplied(): boolean {
     const a = appliedRef.current;
     if (!a) return false;
@@ -693,10 +602,6 @@ export function CreateTaskModal({
     if (cur.title !== a.title) return true;
     if (fmtDay(cur.dueDate) !== a.due) return true;
     if (fmtDay(cur.startDate) !== a.start) return true;
-    if (a.subtasks) {
-      if (cur.draftSubtasks.length !== a.subtasks.length) return true;
-      if (cur.draftSubtasks.some((s, i) => s !== a.subtasks![i])) return true;
-    }
     return false;
   }
 
@@ -712,21 +617,13 @@ export function CreateTaskModal({
   /**
    * 开始一次新识别，返回作为回填基准的快照：
    * - 上次识别后表单没动过 → 沿用上次的快照（本次只是替换上次的识别结果，撤销仍回到最初）
-   * - 动过 → 以当前表单为基准重拍，用户在两次识别之间的手动修改不会被吞掉；
-   *   若识别的是同一段文字，先剔除上次识别加进来的子任务，避免重复
+   * - 动过 → 以当前表单为基准重拍，用户在两次识别之间的手动修改不会被吞掉
    */
-  function beginRecognition(text: string): FormSnapshot {
+  function beginRecognition(_text: string): FormSnapshot {
     const prevBase = preRecognizeRef.current;
     const applied = appliedRef.current;
     if (prevBase && applied && !formChangedSinceApplied()) return prevBase;
-    const cur = formRef.current;
-    const base: FormSnapshot = {
-      ...cur,
-      draftSubtasks:
-        applied && applied.text === text
-          ? cur.draftSubtasks.filter((s) => !applied.added.includes(s))
-          : cur.draftSubtasks,
-    };
+    const base: FormSnapshot = { ...formRef.current };
     preRecognizeRef.current = base;
     return base;
   }
@@ -751,7 +648,7 @@ export function CreateTaskModal({
     }
   }
 
-  /** 把识别结果回填表单：只填识别出的项；子任务只在新建时加（编辑时子任务是真实数据） */
+  /** 把识别结果回填表单：只填识别出的项（子任务功能已从任务编辑中移除） */
   function applyRecognition(
     r: RecognizedTask,
     source: RecognizeSource,
@@ -769,25 +666,20 @@ export function CreateTaskModal({
     setRemindBefore(r.due && r.remindBefore != null ? r.remindBefore : base.remindBefore);
     setImportant(r.important || base.important);
     setPriority(r.urgent ? 0 : base.priority);
-    let subtasks: DraftSub[] | null = null;
-    let added: DraftSub[] = [];
-    if (!isEdit) {
-      added = r.subtasks.map((st) => ({
-        title: st.title,
-        due: st.due ? dueToDayjs(st.due).format("YYYY-MM-DD HH:mm:ss") : undefined,
-      }));
-      subtasks = [...base.draftSubtasks, ...added];
-      setDraftSubtasks(subtasks);
-    }
     appliedRef.current = {
       title: nextTitle,
       due: fmtDay(nextDue),
       start: fmtDay(nextStart),
-      subtasks,
-      added,
       text,
     };
-    setRecognized({ r, source, picked: 0, aiNote, text, pendingAi: null });
+    setRecognized({
+      r: { ...r, subtasks: [] },
+      source,
+      picked: 0,
+      aiNote,
+      text,
+      pendingAi: null,
+    });
   }
 
   function undoRecognition() {
@@ -800,7 +692,6 @@ export function CreateTaskModal({
       setRemindBefore(base.remindBefore);
       setImportant(base.important);
       setPriority(base.priority);
-      setDraftSubtasks(base.draftSubtasks);
     }
     resetRecognition();
   }
@@ -912,16 +803,18 @@ export function CreateTaskModal({
   return (
     <>
     <Modal
-      title={isEdit ? "编辑任务" : "新建任务"}
+      title={isEdit ? "编辑待办" : "新建待办"}
       open={open}
       onCancel={onClose}
-      // 720：附件条 / 识别卡片 / 时间区按钮一行放得下，分类与项目可并排；
+      // 820：标题 + 标签 + 项目同一行放得下，附件条 / 识别卡片 / 时间区按钮也宽裕；
       // 再宽在 1280 宽的笔记本上会显得空。高度随窗口走，少滚动
-      width={720}
+      width={820}
       destroyOnHidden
       // 编辑型 Modal 防误关：点遮罩不关闭（避免填到一半误点关 Modal 丢失编辑）；
       // Esc 仍可关（桌面应用预期行为，配合"取消"按钮）
       maskClosable={false}
+      // 标题栏可拖拽移动弹窗
+      modalRender={(node) => <DraggableModalContent>{node}</DraggableModalContent>}
       styles={{
         body: { maxHeight: "calc(100vh - 240px)", overflowY: "auto", paddingRight: 12 },
       }}
@@ -939,9 +832,6 @@ export function CreateTaskModal({
             <Button
               type="primary"
               loading={saving}
-              // 附件条还在读外链 / 本地图片时先等它读完，否则这些图不会随任务保存
-              disabled={attachmentsBusy}
-              title={attachmentsBusy ? "图片读取中…" : undefined}
               onClick={handleSave}
             >
               保存
@@ -988,61 +878,117 @@ export function CreateTaskModal({
             </Button>
           </div>
         )}
-        {/* 标题 */}
-        <div>
-          <div
-            className="text-[11px] mb-1"
-            style={{ color: token.colorTextSecondary }}
-          >
-            标题 <span style={{ color: token.colorError }}>*</span>
-          </div>
-          {/* 标题框随字数自动长高，5 行封顶后内部滚动——长标题不用再在单行里左右拖着看。
-              TextArea 不支持 suffix，麦克风改成绝对定位钉在右下角（paddingRight 给它留位）。 */}
-          <div className="relative">
-            <Input.TextArea
-              autoFocus
-              placeholder="做什么？"
-              value={title}
-              onChange={(e) => setTitle(normalizeTaskTitle(e.target.value))}
-              onKeyDown={(e) => {
-                // Enter 保存，沿用单行框的肌肉记忆；preventDefault 挡掉 TextArea 默认的插入换行。
-                // isComposing 判断不能省：中文输入法选词时的回车不该把半截拼音存成任务。
-                if (
-                  e.key === "Enter" &&
-                  !e.shiftKey &&
-                  !e.nativeEvent.isComposing
-                ) {
+        {/* 标题 + 开始日期 + 结束日期：同一行，日期跟在标题后面 */}
+        <div className="flex items-start gap-3">
+          <div className="flex-1 min-w-0">
+            <div
+              className="flex items-center h-6 mb-1 text-[11px]"
+              style={{ color: token.colorTextSecondary }}
+            >
+              标题 <span style={{ color: token.colorError }}>*</span>
+            </div>
+            {/* 标题框随字数自动长高，5 行封顶后内部滚动——长标题不用再在单行里左右拖着看。
+                TextArea 不支持 suffix，麦克风改成绝对定位钉在右下角（paddingRight 给它留位）。 */}
+            <div className="relative">
+              <Input.TextArea
+                autoFocus
+                placeholder="做什么？"
+                value={title}
+                onChange={(e) => setTitle(normalizeTaskTitle(e.target.value))}
+                onKeyDown={(e) => {
+                  // Enter 保存，沿用单行框的肌肉记忆；preventDefault 挡掉 TextArea 默认的插入换行。
+                  // isComposing 判断不能省：中文输入法选词时的回车不该把半截拼音存成任务。
+                  if (
+                    e.key === "Enter" &&
+                    !e.shiftKey &&
+                    !e.nativeEvent.isComposing
+                  ) {
+                    e.preventDefault();
+                    void handleSave();
+                  }
+                }}
+                // 像快递地址识别：往标题粘一整段通知 → 原文进描述，标题 / 截止时间自动回填
+                onPaste={(e) => {
+                  const text = e.clipboardData.getData("text/plain").trim();
+                  if (text.length < 30 && !text.includes("\n")) return;
                   e.preventDefault();
-                  void handleSave();
-                }
-              }}
-              // 像快递地址识别：往标题粘一整段通知 → 原文进描述，标题 / 截止时间自动回填
-              onPaste={(e) => {
-                const text = e.clipboardData.getData("text/plain").trim();
-                if (text.length < 30 && !text.includes("\n")) return;
-                attachmentsRef.current?.handlePaste(e, { keepText: true });
-                e.preventDefault();
-                setDescription((prev) => (prev.trim() ? `${prev}\n${text}` : text));
-                void runRecognize(text);
-              }}
-              autoSize={{ minRows: 1, maxRows: 5 }}
-              style={{ fontSize: 15, paddingRight: 32, resize: "none" }}
-              // 不用 allowClear：TextArea 的清除图标钉死在右上角，框只有一行高（32px）时
-              // 正好压住右下角的麦克风。标题清空用 Ctrl+A 退格即可，语音入口更值得留。
-            />
-            {/* 定位套在外层 span 上而不是直接给 MicButton 加 .absolute：
-                antd 的 .ant-btn 自带 position:relative（波纹要用），同为单类选择器时
-                谁赢取决于 CSS 注入顺序，不可靠；内联样式没有这个问题。 */}
-            <span style={{ position: "absolute", right: 4, bottom: 4 }}>
-              <MicButton
-                stripTrailingPunctuation
-                onTranscribed={(text) =>
-                  setTitle((prev) =>
-                    normalizeTaskTitle(prev ? `${prev} ${text}` : text),
-                  )
-                }
+                  setDescription((prev) => (prev.trim() ? `${prev}\n${text}` : text));
+                  void runRecognize(text);
+                }}
+                autoSize={{ minRows: 1, maxRows: 5 }}
+                style={{ fontSize: 15, paddingRight: 32, resize: "none" }}
+                // 不用 allowClear：TextArea 的清除图标钉死在右上角，框只有一行高（32px）时
+                // 正好压住右下角的麦克风。标题清空用 Ctrl+A 退格即可，语音入口更值得留。
               />
-            </span>
+              {/* 定位套在外层 span 上而不是直接给 MicButton 加 .absolute：
+                  antd 的 .ant-btn 自带 position:relative（波纹要用），同为单类选择器时
+                  谁赢取决于 CSS 注入顺序，不可靠；内联样式没有这个问题。 */}
+              <span style={{ position: "absolute", right: 4, bottom: 4 }}>
+                <MicButton
+                  stripTrailingPunctuation
+                  onTranscribed={(text) =>
+                    setTitle((prev) =>
+                      normalizeTaskTitle(prev ? `${prev} ${text}` : text),
+                    )
+                  }
+                />
+              </span>
+            </div>
+          </div>
+
+          {/* 开始日期（对应 start_date，配合甘特图）；仅「时间段」模式显示 */}
+          {dateMode === "range" && (
+            <div className="w-[150px] shrink-0 min-w-0">
+              <div
+                className="flex items-center h-6 mb-1 text-[11px]"
+                style={{ color: token.colorTextSecondary }}
+              >
+                开始日期
+              </div>
+              <DatePicker
+                value={startDate}
+                onChange={(v) => setStartDate(v)}
+                format="YYYY-MM-DD"
+                placeholder="开始日期"
+                style={{ width: "100%" }}
+                allowClear
+                disabledDate={(d) => (dueDate ? d.isAfter(dueDate, "day") : false)}
+              />
+            </div>
+          )}
+
+          {/* 结束日期（对应 due_date）+ 日期/时间段切换 */}
+          <div className="w-[190px] shrink-0 min-w-0">
+            <div className="flex items-center justify-between gap-2 h-6 mb-1">
+              <span
+                className="text-[11px]"
+                style={{ color: token.colorTextSecondary }}
+              >
+                结束日期
+              </span>
+              <Segmented
+                size="small"
+                value={dateMode}
+                onChange={(v) => {
+                  const next = v as "single" | "range";
+                  setDateMode(next);
+                  // 切回「日期」时清掉开始日：否则会留下界面上看不见、
+                  // 却仍然生效（甘特图 / 日历跨天条会用到）的区间左端
+                  if (next === "single") setStartDate(null);
+                }}
+                options={[
+                  { label: "日期", value: "single" },
+                  { label: "时间段", value: "range" },
+                ]}
+              />
+            </div>
+            <DatePicker
+              value={dueDate}
+              onChange={(v) => setDueDate(v ? applyDate(v) : null)}
+              format="YYYY-MM-DD"
+              placeholder="结束日期"
+              style={{ width: "100%" }}
+            />
           </div>
         </div>
 
@@ -1052,7 +998,7 @@ export function CreateTaskModal({
             className="text-[11px] mb-1 flex items-center justify-between"
             style={{ color: token.colorTextSecondary }}
           >
-            <span>描述（可选，可直接粘贴截图）</span>
+            <span>描述（可选）</span>
             <span className="flex items-center gap-1">
               {description.trim() && (
                 <>
@@ -1089,25 +1035,12 @@ export function CreateTaskModal({
             placeholder="备注 / 上下文"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            // 粘贴截图 / 文件 → 进附件条；图文混合（网页、微信）→ 文字进描述、图片进附件条
-            onPaste={(e) => {
-              attachmentsRef.current?.handlePaste(e, { keepText: true });
-            }}
           />
-          <div className="mt-2">
-            <TaskAttachments
-              ref={attachmentsRef}
-              taskId={editing?.id ?? null}
-              drafts={draftAttachments}
-              onDraftsChange={setDraftAttachments}
-              onBusyChange={setAttachmentsBusy}
-            />
-          </div>
         </div>
 
-        {/* 紧急度 + 重要性 */}
-        <div className="flex items-center gap-4">
-          <div>
+        {/* 紧急度 + 重要性 + 标签 + 项目：同一行 */}
+        <div className="flex items-start gap-3">
+          <div className="shrink-0">
             <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
               紧急度
             </div>
@@ -1154,62 +1087,63 @@ export function CreateTaskModal({
               ]}
             />
           </div>
-          <div>
+          <div className="shrink-0">
             <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
               重要性（可选）
             </div>
-            <Checkbox
-              checked={important}
-              onChange={(e) => setImportant(e.target.checked)}
+            <div className="flex items-center h-8">
+              <Checkbox
+                checked={important}
+                onChange={(e) => setImportant(e.target.checked)}
+              >
+                <span className="text-xs">标记为重要</span>
+              </Checkbox>
+            </div>
+          </div>
+          <div className="flex-1 min-w-0">
+            <div
+              className="text-[11px] mb-1"
+              style={{ color: token.colorTextSecondary }}
             >
-              <span className="text-xs">标记为重要</span>
-            </Checkbox>
+              标签（可选）
+            </div>
+            {/* v108：原「分类」与文档标签已合并，这里直接多选统一标签树 */}
+            <TreeSelect
+              value={tagIds}
+              onChange={(v) => setTagIds((v as number[] | undefined) ?? [])}
+              allowClear
+              multiple
+              treeCheckable
+              showCheckedStrategy={TreeSelect.SHOW_PARENT}
+              maxTagCount="responsive"
+              placeholder="未分类"
+              style={{ width: "100%" }}
+              treeDefaultExpandAll
+              treeData={categoryTreeSelectData(categories)}
+              treeTitleRender={(n) => (
+                <span className="inline-flex items-center gap-2">
+                  <span
+                    style={{
+                      display: "inline-block",
+                      width: 10,
+                      height: 10,
+                      borderRadius: 999,
+                      background:
+                        (n as { color?: string | null }).color ??
+                        "var(--kb-text-tertiary)",
+                    }}
+                  />
+                  {String((n as { title?: unknown }).title ?? "")}
+                </span>
+              )}
+            />
           </div>
-        </div>
-
-        {/* 分类 + 项目并排（弹窗加宽后一行放得下，少一屏滚动） */}
-        <div className="grid grid-cols-2 gap-4">
-        <div className="min-w-0">
-          <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-            标签（可选，可多选）
-          </div>
-          {/* v108：原「分类」与文档标签已合并，这里直接多选统一标签树 */}
-          <TreeSelect
-            value={tagIds}
-            onChange={(v) => setTagIds((v as number[] | undefined) ?? [])}
-            allowClear
-            multiple
-            treeCheckable
-            showCheckedStrategy={TreeSelect.SHOW_PARENT}
-            maxTagCount="responsive"
-            placeholder="未分类"
-            style={{ width: "100%" }}
-            treeDefaultExpandAll
-            treeData={categoryTreeSelectData(categories)}
-            treeTitleRender={(n) => (
-              <span className="inline-flex items-center gap-2">
-                <span
-                  style={{
-                    display: "inline-block",
-                    width: 10,
-                    height: 10,
-                    borderRadius: 999,
-                    background:
-                      (n as { color?: string | null }).color ??
-                      "var(--kb-text-tertiary)",
-                  }}
-                />
-                {String((n as { title?: unknown }).title ?? "")}
-              </span>
-            )}
-          />
-        </div>
-
-        {/* 项目（v41）— 配合甘特图。起始日已并入下方「时间」区（时间段模式） */}
-        <div className="min-w-0">
-          <div>
-            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-              项目（可选，配合甘特图）
+          <div className="flex-1 min-w-0">
+            <div
+              className="text-[11px] mb-1"
+              style={{ color: token.colorTextSecondary }}
+            >
+              项目（可选）
             </div>
             <Select
               value={projectId}
@@ -1319,166 +1253,13 @@ export function CreateTaskModal({
             />
           </div>
         </div>
-        </div>
 
-        {/* 时间：日期（单个截止时刻）/ 时间段（起止区间）—— 同一组字段的两种录入形态 */}
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <div className="text-[11px]" style={{ color: token.colorTextSecondary }}>
-              {dateMode === "range" ? "时间段" : "截止时间"}
+        {/* 循环执行 + 是否提醒 + 提醒时间：同一行 */}
+        <div className="flex items-start gap-3">
+          <div className="shrink-0">
+            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
+              循环执行
             </div>
-            <Segmented
-              size="small"
-              value={dateMode}
-              onChange={(v) => {
-                const next = v as "single" | "range";
-                setDateMode(next);
-                // 切回「日期」时清掉开始日：否则会留下一个界面上看不见、
-                // 却仍然生效（甘特图 / 日历跨天条会用到）的区间左端
-                if (next === "single") setStartDate(null);
-              }}
-              options={[
-                { label: "日期", value: "single" },
-                { label: "时间段", value: "range" },
-              ]}
-            />
-          </div>
-
-          {dateMode === "range" && (
-            <div className="flex items-center gap-2 mb-2">
-              <span
-                className="text-xs shrink-0"
-                style={{ color: token.colorTextSecondary, width: 28 }}
-              >
-                开始
-              </span>
-              <DatePicker
-                value={startDate}
-                onChange={(v) => setStartDate(v)}
-                format="YYYY-MM-DD"
-                placeholder="开始日期"
-                style={{ flex: 1, minWidth: 160 }}
-                allowClear
-                // 开始日只存日期（后端 start_date 是 'YYYY-MM-DD'，甘特图条左端）
-                disabledDate={(d) => (dueDate ? d.isAfter(dueDate, "day") : false)}
-              />
-            </div>
-          )}
-
-          <div className="flex items-center gap-2 flex-wrap">
-            {dateMode === "range" && (
-              <span
-                className="text-xs shrink-0"
-                style={{ color: token.colorTextSecondary, width: 28 }}
-              >
-                结束
-              </span>
-            )}
-            <DatePicker
-              value={dueDate}
-              onChange={(v) => setDueDate(v ? applyDate(v) : null)}
-              format="YYYY-MM-DD"
-              placeholder="选择日期"
-              style={{ flex: 1, minWidth: 160 }}
-            />
-            <Button size="small" onClick={() => setDueDate(applyDate(dayjs()))}>
-              今天
-            </Button>
-            <Button
-              size="small"
-              onClick={() => setDueDate(applyDate(dayjs().add(1, "day")))}
-            >
-              明天
-            </Button>
-            <Button
-              size="small"
-              onClick={() =>
-                setDueDate(
-                  applyDate(
-                    dayjs().day(6).isBefore(dayjs())
-                      ? dayjs().day(6).add(7, "day")
-                      : dayjs().day(6),
-                  ),
-                )
-              }
-            >
-              本周末
-            </Button>
-            {dueDate && (
-              <Button size="small" danger type="text" onClick={() => setDueDate(null)}>
-                清空
-              </Button>
-            )}
-          </div>
-          {/* 时间选择器：始终显示，默认填充设置中的"默认提醒时刻" */}
-          {dueDate && (
-            <div className="flex items-center gap-2 flex-wrap mt-2">
-              <span className="text-xs" style={{ color: token.colorTextSecondary }}>
-                时间
-              </span>
-              <DatePicker
-                picker="time"
-                value={dueDate}
-                onChange={(v) => v && setDueDate(v)}
-                format="HH:mm"
-                minuteStep={5}
-                allowClear={false}
-                style={{ width: 120 }}
-              />
-              <span className="text-[11px]" style={{ color: token.colorTextTertiary }}>
-                默认 {defaultTime}（
-                <Typography.Link
-                  onClick={handleGoSettingsTaskReminder}
-                  style={{ fontSize: 11 }}
-                >
-                  去设置中修改
-                </Typography.Link>
-                ）
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* 提醒 */}
-        <div>
-          <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-            提醒
-          </div>
-          <Select
-            value={remindBefore}
-            onChange={setRemindBefore}
-            disabled={!dueDate}
-            style={{ width: 200 }}
-            options={[
-              { value: null, label: "不提醒" },
-              { value: 0, label: "准时提醒" },
-              { value: 15, label: "提前 15 分钟" },
-              { value: 30, label: "提前 30 分钟" },
-              { value: 60, label: "提前 1 小时" },
-              { value: 180, label: "提前 3 小时" },
-              { value: 1440, label: "提前 1 天" },
-              { value: 10080, label: "提前 1 周" },
-            ]}
-          />
-          {reminderAt && (
-            <div className="text-[11px] mt-1" style={{ color: token.colorTextTertiary }}>
-              {reminderAt.isBefore(dayjs()) ? (
-                <span style={{ color: token.colorWarning }}>
-                  提醒时刻 {formatReminderAt(reminderAt)} 已过，保存后不会再提醒
-                </span>
-              ) : (
-                <>将于 <strong style={{ color: token.colorText }}>{formatReminderAt(reminderAt)}</strong> 提醒</>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 重复 */}
-        <div>
-          <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-            重复
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
             <Select
               value={repeatMode}
               onChange={setRepeatMode}
@@ -1493,124 +1274,198 @@ export function CreateTaskModal({
                 { value: "custom", label: "自定义" },
               ]}
             />
-            {repeatMode === "custom" && (
-              <>
-                <span className="text-xs" style={{ color: token.colorTextSecondary }}>
-                  每
+          </div>
+          <div className="shrink-0">
+            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
+              是否提醒
+            </div>
+            <Select
+              value={remindBefore}
+              onChange={setRemindBefore}
+              disabled={!dueDate}
+              style={{ width: 150 }}
+              options={[
+                { value: null, label: "不提醒" },
+                { value: 0, label: "准时提醒" },
+                { value: 15, label: "提前 15 分钟" },
+                { value: 30, label: "提前 30 分钟" },
+                { value: 60, label: "提前 1 小时" },
+                { value: 180, label: "提前 3 小时" },
+                { value: 1440, label: "提前 1 天" },
+                { value: 10080, label: "提前 1 周" },
+              ]}
+            />
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
+              提醒时间
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <DatePicker
+                picker="time"
+                value={dueDate}
+                onChange={(v) => v && setDueDate(v)}
+                format="HH:mm"
+                minuteStep={5}
+                allowClear={false}
+                disabled={!dueDate}
+                style={{ width: 120 }}
+              />
+              {dueDate && (
+                <span className="text-[11px]" style={{ color: token.colorTextTertiary }}>
+                  默认 {defaultTime}（
+                  <Typography.Link
+                    onClick={handleGoSettingsTaskReminder}
+                    style={{ fontSize: 11 }}
+                  >
+                    去设置中修改
+                  </Typography.Link>
+                  ）
                 </span>
-                <InputNumber
-                  min={1}
-                  max={365}
-                  value={customInterval}
-                  onChange={(v) => setCustomInterval(Math.max(1, Number(v) || 1))}
-                  style={{ width: 70 }}
-                />
-                <Select
-                  value={customUnit}
-                  onChange={setCustomUnit}
-                  style={{ width: 70 }}
-                  options={[
-                    { value: "day", label: "天" },
-                    { value: "week", label: "周" },
-                    { value: "month", label: "月" },
-                  ]}
-                />
-              </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {reminderAt && (
+          <div className="text-[11px]" style={{ color: token.colorTextTertiary }}>
+            {reminderAt.isBefore(dayjs()) ? (
+              <span style={{ color: token.colorWarning }}>
+                提醒时刻 {formatReminderAt(reminderAt)} 已过，保存后不会再提醒
+              </span>
+            ) : (
+              <>将于 <strong style={{ color: token.colorText }}>{formatReminderAt(reminderAt)}</strong> 提醒</>
             )}
           </div>
-          {/* 自定义 + 周：星期多选 */}
-          {repeatMode === "custom" && customUnit === "week" && (
-            <div className="mt-2">
-              <Checkbox.Group
-                value={customWeekdays}
-                onChange={(v) => setCustomWeekdays(v as number[])}
-                options={WEEKDAY_OPTIONS}
-              />
-              <div className="text-[10px] mt-1" style={{ color: token.colorTextTertiary }}>
-                不选则沿用截止日的星期
-              </div>
-            </div>
-          )}
-          {/* 结束条件 */}
-          {repeatMode !== "none" && (
-            <div className="mt-2 flex items-center gap-2 flex-wrap">
-              <span className="text-xs" style={{ color: token.colorTextSecondary }}>
-                结束：
-              </span>
-              <Segmented
-                size="small"
-                value={endMode}
-                onChange={(v) => setEndMode(v as EndMode)}
-                options={[
-                  { value: "never", label: "永不" },
-                  { value: "until", label: "截至日期" },
-                  { value: "count", label: "重复 N 次" },
-                ]}
-              />
-              {endMode === "until" && (
-                <DatePicker
-                  size="small"
-                  value={repeatUntil}
-                  onChange={setRepeatUntil}
-                  format="YYYY-MM-DD"
-                  placeholder="YYYY-MM-DD"
-                  style={{ width: 140 }}
-                />
-              )}
-              {endMode === "count" && (
-                <Space size={4}>
-                  <InputNumber
-                    size="small"
-                    min={1}
-                    max={9999}
-                    value={repeatCount}
-                    onChange={(v) => setRepeatCount(Math.max(1, Number(v) || 1))}
-                    style={{ width: 80 }}
-                  />
-                  <span className="text-xs" style={{ color: token.colorTextSecondary }}>
-                    次
-                  </span>
-                </Space>
-              )}
-            </div>
-          )}
-          {!dueDate && repeatMode === "none" && (
+        )}
+
+        {/* 自定义重复的详细设置 */}
+        {repeatMode === "custom" && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs" style={{ color: token.colorTextSecondary }}>
+              每
+            </span>
+            <InputNumber
+              min={1}
+              max={365}
+              value={customInterval}
+              onChange={(v) => setCustomInterval(Math.max(1, Number(v) || 1))}
+              style={{ width: 70 }}
+            />
+            <Select
+              value={customUnit}
+              onChange={setCustomUnit}
+              style={{ width: 70 }}
+              options={[
+                { value: "day", label: "天" },
+                { value: "week", label: "周" },
+                { value: "month", label: "月" },
+              ]}
+            />
+          </div>
+        )}
+        {/* 自定义 + 周：星期多选 */}
+        {repeatMode === "custom" && customUnit === "week" && (
+          <div>
+            <Checkbox.Group
+              value={customWeekdays}
+              onChange={(v) => setCustomWeekdays(v as number[])}
+              options={WEEKDAY_OPTIONS}
+            />
             <div className="text-[10px] mt-1" style={{ color: token.colorTextTertiary }}>
-              需先选择截止时间才能设置重复
+              不选则沿用截止日的星期
             </div>
-          )}
-        </div>
+          </div>
+        )}
+        {/* 结束条件 */}
+        {repeatMode !== "none" && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs" style={{ color: token.colorTextSecondary }}>
+              结束：
+            </span>
+            <Segmented
+              size="small"
+              value={endMode}
+              onChange={(v) => setEndMode(v as EndMode)}
+              options={[
+                { value: "never", label: "永不" },
+                { value: "until", label: "截至日期" },
+                { value: "count", label: "重复 N 次" },
+              ]}
+            />
+            {endMode === "until" && (
+              <DatePicker
+                size="small"
+                value={repeatUntil}
+                onChange={setRepeatUntil}
+                format="YYYY-MM-DD"
+                placeholder="YYYY-MM-DD"
+                style={{ width: 140 }}
+              />
+            )}
+            {endMode === "count" && (
+              <Space size={4}>
+                <InputNumber
+                  size="small"
+                  min={1}
+                  max={9999}
+                  value={repeatCount}
+                  onChange={(v) => setRepeatCount(Math.max(1, Number(v) || 1))}
+                  style={{ width: 80 }}
+                />
+                <span className="text-xs" style={{ color: token.colorTextSecondary }}>
+                  次
+                </span>
+              </Space>
+            )}
+          </div>
+        )}
+        {!dueDate && repeatMode === "none" && (
+          <div className="text-[10px]" style={{ color: token.colorTextTertiary }}>
+            需先选择截止时间才能设置重复
+          </div>
+        )}
 
         {/* 关联 */}
         <div>
           <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
             关联
           </div>
-          <div className="flex flex-wrap items-center gap-1">
-            {links.map((l, idx) => {
-              const icon =
-                l.kind === "note" ? (
-                  <NotebookText size={10} />
-                ) : l.kind === "path" ? (
-                  <FolderIcon size={10} />
-                ) : (
-                  <LinkIcon size={10} />
-                );
-              const color =
-                l.kind === "note" ? "blue" : l.kind === "path" ? "purple" : "green";
-              return (
+          <div className="flex flex-wrap items-center gap-2">
+            {links.map((l, idx) =>
+              l.kind === "path" ? (
+                <TaskLinkFileItem
+                  key={`${l.kind}-${l.target}-${idx}`}
+                  link={l}
+                  onRemove={() => removeLink(idx)}
+                />
+              ) : (
                 <Tag
                   key={idx}
-                  color={color}
+                  color={l.kind === "note" ? "blue" : "green"}
                   closable
                   onClose={() => removeLink(idx)}
-                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest(".ant-tag-close-icon")) return;
+                    handleOpenLink(l);
+                  }}
+                  title={l.kind === "note" ? "打开文档" : "打开链接"}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 4,
+                    cursor: "pointer",
+                  }}
                 >
-                  {icon}
+                  {l.kind === "note" ? (
+                    <NotebookText size={10} />
+                  ) : (
+                    <LinkIcon size={10} />
+                  )}
                   <span className="truncate max-w-[240px]">{l.label || l.target}</span>
                 </Tag>
-              );
-            })}
+              ),
+            )}
             {notePickerOpen ? (
               <Select
                 ref={noteSelectRef}
@@ -1717,98 +1572,6 @@ export function CreateTaskModal({
             )}
           </div>
         </div>
-
-        {/* 子任务区：
-            - 编辑现有主任务：用 SubtaskList 直接操作真实子任务
-            - 新建主任务：草稿模式（本地数组，主任务落库后批量创建）
-            - 编辑子任务（parent_task_id != null）：不展示（子任务不嵌套） */}
-        {isEdit && editing && !editing.parent_task_id && (
-          <SubtaskList
-            parentTaskId={editing.id}
-            onChanged={onSubtaskChanged}
-          />
-        )}
-        {!isEdit && (
-          <div className="flex flex-col gap-1">
-            <div
-              className="text-[11px]"
-              style={{ color: token.colorTextSecondary }}
-            >
-              子任务（可选，主任务保存后一并创建）
-              {draftSubtasks.length > 0 && (
-                <span
-                  className="ml-1"
-                  style={{ color: token.colorTextTertiary }}
-                >
-                  · {draftSubtasks.length} 条
-                </span>
-              )}
-            </div>
-            {draftSubtasks.length > 0 && (
-              <div className="flex flex-col gap-1">
-                {draftSubtasks.map((sub, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center gap-2 group"
-                    style={{
-                      padding: "2px 6px",
-                      borderRadius: 4,
-                      background: token.colorFillQuaternary,
-                    }}
-                  >
-                    <span
-                      className="flex-1 truncate"
-                      style={{ fontSize: 13 }}
-                      title={sub.title}
-                    >
-                      {sub.title}
-                    </span>
-                    {sub.due && (
-                      <span style={{ fontSize: 11, color: token.colorTextTertiary }}>
-                        {sub.due.slice(5, 16).replace("-", "/")}
-                      </span>
-                    )}
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<X size={12} />}
-                      onClick={() =>
-                        setDraftSubtasks((prev) =>
-                          prev.filter((_, i) => i !== idx),
-                        )
-                      }
-                      className="opacity-0 group-hover:opacity-100"
-                      style={{ color: token.colorTextTertiary }}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-            <Input
-              ref={draftSubInputRef}
-              size="small"
-              value={draftSubInput}
-              onChange={(e) => setDraftSubInput(e.target.value)}
-              onPressEnter={(e) => {
-                // 阻止冒泡到 Modal 标题 onPressEnter 触发保存
-                e.stopPropagation();
-                const t = draftSubInput.trim();
-                if (!t) return;
-                setDraftSubtasks((prev) => [...prev, { title: t }]);
-                setDraftSubInput("");
-                // 保险：保持焦点在输入框，回车可连续录入
-                requestAnimationFrame(() =>
-                  draftSubInputRef.current?.focus(),
-                );
-              }}
-              placeholder="新增子任务（回车连续录入）"
-              prefix={
-                <Plus size={12} style={{ color: token.colorTextTertiary }} />
-              }
-              allowClear
-            />
-          </div>
-        )}
       </div>
     </Modal>
     {/* 项目管理弹窗：从项目下拉 footer 的"管理"打开；关闭后刷新项目列表（改名/删除/归档需即时反映到下拉） */}

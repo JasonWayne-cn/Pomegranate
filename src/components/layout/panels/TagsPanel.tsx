@@ -22,12 +22,13 @@ import {
   ChevronsUp,
   CornerDownRight,
 } from "lucide-react";
-import { tagApi } from "@/lib/api";
+import { projectApi, tagApi } from "@/lib/api";
 import { buildTagTreeSelectData } from "@/lib/tagTree";
 import { useAppStore } from "@/store";
 import { TagColorPicker, TAG_COLORS } from "@/components/TagColorPicker";
 import { MicButton } from "@/components/MicButton";
-import type { Tag } from "@/types";
+import { ProjectSection } from "@/components/tags/ProjectSection";
+import type { Project, Tag } from "@/types";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
   ContextMenuOverlay,
@@ -57,10 +58,18 @@ export function TagsPanel() {
     const n = Number(raw);
     return Number.isFinite(n) && n > 0 ? n : null;
   })();
+  const selectedProjectId = (() => {
+    const raw = searchParams.get("projectId");
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  })();
   const tagsRefreshTick = useAppStore((s) => s.tagsRefreshTick);
   const { token } = antdTheme.useToken();
 
   const [tags, setTags] = useState<Tag[]>([]);
+  /** 项目（kind='project' 的标签），在下方独立分区展示 */
+  const [projects, setProjects] = useState<Project[]>([]);
   const [filter, setFilter] = useState("");
   const [modalOpen, setModalOpen] = useState(false);
   const [form] = Form.useForm<{
@@ -82,8 +91,12 @@ export function TagsPanel() {
 
   async function load() {
     try {
-      const list = await tagApi.list();
-      setTags(list);
+      const [tagList, projectList] = await Promise.all([
+        tagApi.list("tag"),
+        projectApi.list(true).catch(() => [] as Project[]),
+      ]);
+      setTags(tagList);
+      setProjects(projectList);
     } catch (e) {
       message.error(String(e));
     }
@@ -638,7 +651,7 @@ export function TagsPanel() {
           size="small"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
-          placeholder="筛选标签..."
+          placeholder="筛选标签 / 项目..."
           allowClear
           suffix={
             <MicButton
@@ -652,46 +665,53 @@ export function TagsPanel() {
         />
       </div>
 
-      {/* 标签树 */}
-      <div
-        className="flex-1 overflow-auto"
-        style={{ minHeight: 0, padding: "2px 8px 8px" }}
-      >
-        {filteredTreeData.length === 0 ? (
-          <div
-            className="text-center py-6"
-            style={{ color: token.colorTextQuaternary, fontSize: 12 }}
-          >
-            {tags.length === 0 ? (
-              <>
-                暂无标签
-                <br />
-                <span
-                  className="cursor-pointer"
-                  style={{ color: token.colorPrimary, fontSize: 11 }}
-                  onClick={() => openCreateModal(null)}
-                >
-                  + 新建标签
-                </span>
-              </>
-            ) : (
-              "无匹配标签"
-            )}
-          </div>
-        ) : (
-          <Tree
-            treeData={filteredTreeData}
-            titleRender={renderTitle}
-            draggable={{ icon: false }}
-            blockNode
-            selectable={false}
-            expandedKeys={expandedKeys}
-            onExpand={(keys) => setExpandedKeys(keys.map(String))}
-            onDrop={handleDrop}
-            // antd Tree 默认会把每行 padding 弄得很宽，压缩一下
-            style={{ background: "transparent" }}
-          />
-        )}
+      {/* 标签树 + 项目分区（标签在上弹性滚动，项目固定在下方） */}
+      <div className="flex-1 min-h-0 flex flex-col" style={{ overflow: "hidden" }}>
+        <div
+          className="flex-1 overflow-auto"
+          style={{ minHeight: 0, padding: "2px 8px 8px" }}
+        >
+          {filteredTreeData.length === 0 ? (
+            <div
+              className="text-center py-6"
+              style={{ color: token.colorTextQuaternary, fontSize: 12 }}
+            >
+              {tags.length === 0 ? (
+                <>
+                  暂无标签
+                  <br />
+                  <span
+                    className="cursor-pointer"
+                    style={{ color: token.colorPrimary, fontSize: 11 }}
+                    onClick={() => openCreateModal(null)}
+                  >
+                    + 新建标签
+                  </span>
+                </>
+              ) : (
+                "无匹配标签"
+              )}
+            </div>
+          ) : (
+            <Tree
+              treeData={filteredTreeData}
+              titleRender={renderTitle}
+              draggable={{ icon: false }}
+              blockNode
+              selectable={false}
+              expandedKeys={expandedKeys}
+              onExpand={(keys) => setExpandedKeys(keys.map(String))}
+              onDrop={handleDrop}
+              // antd Tree 默认会把每行 padding 弄得很宽，压缩一下
+              style={{ background: "transparent" }}
+            />
+          )}
+        </div>
+        <ProjectSection
+          projects={projects}
+          filterLower={filter.trim().toLowerCase()}
+          selectedProjectId={selectedProjectId}
+        />
       </div>
 
       {/* 新建标签弹窗 */}

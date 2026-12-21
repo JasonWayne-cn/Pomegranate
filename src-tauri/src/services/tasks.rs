@@ -338,6 +338,7 @@ fn into_task_query(f: &PluginTaskFilter) -> TaskQuery {
         keyword: None,
         priority: None,
         tag_id: f.tag_id,
+        project_id: None,
         untagged: None,
         day: None,
         include_overdue: None,

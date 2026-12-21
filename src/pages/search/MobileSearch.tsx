@@ -100,7 +100,7 @@ export function MobileSearch() {
 
   useEffect(() => {
     folderApi.list().then(setFolders).catch(() => {});
-    tagApi.list().then(setAllTags).catch(() => {});
+    tagApi.list("tag").then(setAllTags).catch(() => {});
   }, []);
 
   const filters = useMemo(

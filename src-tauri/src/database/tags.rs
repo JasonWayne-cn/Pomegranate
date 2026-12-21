@@ -128,41 +128,52 @@ impl Database {
     /// 排序：先按 parent_id（让同级相邻便于前端组树），再按 sort_order 自定义顺序，
     /// 最后 name 字母序兜底（sort_order 全 0 的旧库 / 同 sort_order 时稳定输出）。
     /// 由前端在内存中重组成树（避免后端做递归 CTE，前端组装更灵活）。
-    pub fn list_tags(&self) -> Result<Vec<Tag>, AppError> {
+    /// `kind` 为 `Some("tag")` / `Some("project")` 时只返回该类型；`None` 返回全部。
+    pub fn list_tags(&self, kind: Option<&str>) -> Result<Vec<Tag>, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
-        let mut stmt = conn.prepare(
-            // 数 n.id 而不是 nt.note_id：关联行在回收站 / 隐藏 / 临时笔记身上也还在，
-            // 数关联行会把它们算进去，和点进标签看到的「关联 N 篇」（list_notes_by_tag）对不上
+        // 数 n.id 而不是 nt.note_id：关联行在回收站 / 隐藏 / 临时笔记身上也还在，
+        // 数关联行会把它们算进去，和点进标签看到的「关联 N 篇」（list_notes_by_tag）对不上
+        let kind_clause = if kind.is_some() { " AND t.kind = ?1" } else { "" };
+        let sql = format!(
             "SELECT t.id, t.name, t.color, t.parent_id, COUNT(n.id) as note_count,
                     t.kind, t.description, t.start_date, t.end_date, t.archived
              FROM tags t
              LEFT JOIN note_tags nt ON t.id = nt.tag_id
              LEFT JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
-             WHERE t.is_deleted = 0
+             WHERE t.is_deleted = 0{}
              GROUP BY t.id
              ORDER BY COALESCE(t.parent_id, -1), t.sort_order, t.name COLLATE NOCASE",
-        )?;
+            kind_clause
+        );
+        let mut stmt = conn.prepare(&sql)?;
 
-        let tags = stmt
-            .query_map([], |row| {
-                Ok(Tag {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    color: row.get(2)?,
-                    parent_id: row.get(3)?,
-                    note_count: row.get(4)?,
-                    kind: row.get::<_, Option<String>>(5)?.unwrap_or_else(|| "tag".into()),
-                    description: row.get(6)?,
-                    start_date: row.get(7)?,
-                    end_date: row.get(8)?,
-                    archived: row.get::<_, i32>(9)? != 0,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        fn map_tag(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tag> {
+            Ok(Tag {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color: row.get(2)?,
+                parent_id: row.get(3)?,
+                note_count: row.get(4)?,
+                kind: row.get::<_, Option<String>>(5)?.unwrap_or_else(|| "tag".into()),
+                description: row.get(6)?,
+                start_date: row.get(7)?,
+                end_date: row.get(8)?,
+                archived: row.get::<_, i32>(9)? != 0,
+            })
+        }
+
+        let tags = match kind {
+            Some(k) => stmt
+                .query_map(params![k], map_tag)?
+                .collect::<Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map([], map_tag)?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
 
         Ok(tags)
     }
@@ -1111,7 +1122,7 @@ mod sync_tag_tests {
     fn tag_path_creates_nested() {
         let db = fresh();
         let leaf_id = db.get_or_create_tag_path("工作/项目A/周报").unwrap();
-        let listed = db.list_tags().unwrap();
+        let listed = db.list_tags(None).unwrap();
         // 应该有 3 个标签：工作（顶层）/ 项目A（工作下）/ 周报（项目A下）
         assert_eq!(listed.len(), 3);
         let leaf = listed.iter().find(|t| t.id == leaf_id).unwrap();
@@ -1136,7 +1147,7 @@ mod sync_tag_tests {
         let b = db.get_or_create_tag_path("工作/周报").unwrap();
         assert_eq!(a, b);
         // 同名兄弟不应重复建
-        let listed = db.list_tags().unwrap();
+        let listed = db.list_tags(None).unwrap();
         assert_eq!(listed.len(), 2);
     }
 
@@ -1169,7 +1180,7 @@ mod sync_tag_tests {
             .create_tag("周报", None, Some(parent.id))
             .unwrap();
         assert_eq!(child.parent_id, Some(parent.id));
-        let listed = db.list_tags().unwrap();
+        let listed = db.list_tags(None).unwrap();
         let found = listed.iter().find(|t| t.id == child.id).unwrap();
         assert_eq!(found.parent_id, Some(parent.id));
     }
@@ -1201,7 +1212,7 @@ mod sync_tag_tests {
         let c2 = db.create_tag("C2", None, Some(p.id)).unwrap();
         db.delete_tag(p.id).unwrap();
         // 父被删后，子标签应该还在，parent_id 变 NULL
-        let listed = db.list_tags().unwrap();
+        let listed = db.list_tags(None).unwrap();
         let f1 = listed.iter().find(|t| t.id == c1.id).unwrap();
         let f2 = listed.iter().find(|t| t.id == c2.id).unwrap();
         assert_eq!(f1.parent_id, None);
@@ -1242,5 +1253,35 @@ mod sync_tag_tests {
         assert_eq!(n1_tags, vec!["x".to_string(), "y".to_string()]);
         assert_eq!(map.get(&n2.id).cloned().unwrap_or_default(), vec!["x".to_string()]);
         assert!(map.get(&n3.id).is_none(), "无标签的 note_id 不该出现在 map 里");
+    }
+
+    /// list_tags 按 kind 过滤：None 返回全部；"tag"/"project" 各只返回对应类型
+    #[test]
+    fn list_tags_filters_by_kind() {
+        use crate::models::CreateProjectInput;
+        let db = fresh();
+        let tag = db.create_tag("普通标签", Some("#ff0000"), None).unwrap();
+        let pid = db
+            .create_project(CreateProjectInput {
+                name: "项目A".into(),
+                description: None,
+                color: None,
+                start_date: None,
+                end_date: None,
+            })
+            .unwrap();
+
+        assert_eq!(db.list_tags(None).unwrap().len(), 2, "不传 kind 返回全部");
+
+        let tags_only = db.list_tags(Some("tag")).unwrap();
+        assert_eq!(tags_only.len(), 1);
+        assert_eq!(tags_only[0].id, tag.id);
+        assert_eq!(tags_only[0].kind, "tag");
+
+        let projects_only = db.list_tags(Some("project")).unwrap();
+        assert_eq!(projects_only.len(), 1);
+        assert_eq!(projects_only[0].id, pid);
+        assert_eq!(projects_only[0].kind, "project");
+        assert_eq!(projects_only[0].name, "项目A");
     }
 }

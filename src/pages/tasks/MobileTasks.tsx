@@ -115,7 +115,7 @@ export function MobileTasks() {
   }, [load, listTick]);
 
   useEffect(() => {
-    tagApi.list().then(setCategories).catch(() => {});
+    tagApi.list("tag").then(setCategories).catch(() => {});
   }, []);
 
   // 从「新建」带 ?new=1 进来：自动弹出新建面板，随后删掉参数（返回 / 刷新不会重复弹）

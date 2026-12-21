@@ -102,6 +102,11 @@ impl super::Database {
             where_clauses
                 .push("NOT EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id)".into());
         }
+        // 按项目筛选（项目 = kind='project' 的标签，tasks.project_id 存其 id）
+        if let Some(pid) = query.project_id {
+            where_clauses.push("t.project_id = ?".into());
+            binds.push(Box::new(pid));
+        }
         // 日记页「当天待办」：due_date / completed_at 可能带时分，取前 10 位比日期
         if let Some(day) = query.day.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
             // 时间段任务覆盖这一天且未完成 → 也算当天待办
@@ -1849,5 +1854,35 @@ mod tests {
             })
             .unwrap();
         assert!(with_overdue.iter().any(|t| t.title == "已逾期"));
+    }
+
+    /// 按项目筛选：只返回 project_id 匹配的主任务
+    #[test]
+    fn task_query_filters_by_project() {
+        use crate::models::{CreateProjectInput, TaskQuery};
+        let db = fresh();
+        let pid = db
+            .create_project(CreateProjectInput {
+                name: "项目A".into(),
+                description: None,
+                color: None,
+                start_date: None,
+                end_date: None,
+            })
+            .unwrap();
+        let mut in_project = task_input("项目内任务", None, None, None);
+        in_project.project_id = Some(pid);
+        db.create_task(in_project).unwrap();
+        db.create_task(task_input("无项目任务", None, None, None)).unwrap();
+
+        let list = db
+            .list_tasks(TaskQuery {
+                project_id: Some(pid),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "项目内任务");
+        assert_eq!(list[0].project_id, Some(pid));
     }
 }

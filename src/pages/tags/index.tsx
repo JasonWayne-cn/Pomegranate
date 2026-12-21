@@ -10,12 +10,13 @@ import {
 } from "antd";
 import { Tags, FileText, Edit3, Trash2 } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { folderApi, tagApi } from "@/lib/api";
+import { folderApi, projectApi, tagApi } from "@/lib/api";
 import { relativeTime } from "@/lib/utils";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { TagColorPicker } from "@/components/TagColorPicker";
+import { ProjectDetailPanel } from "@/components/tags/ProjectDetailPanel";
 import { useAppStore } from "@/store";
-import type { Tag, Note, PageResult, Folder } from "@/types";
+import type { Tag, Note, PageResult, Folder, Project } from "@/types";
 
 /** 文档列表单行高度估算（标题 + 文件夹路径两行 + 上下 padding） */
 const NOTE_ROW_HEIGHT = 62;
@@ -56,9 +57,17 @@ function DesktopTagsPage() {
     const n = Number(raw);
     return Number.isFinite(n) && n > 0 ? n : null;
   })();
+  const selectedProjectId = (() => {
+    const raw = searchParams.get("projectId");
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  })();
   const tagsRefreshTick = useAppStore((s) => s.tagsRefreshTick);
 
   const [allTags, setAllTags] = useState<Tag[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [listsLoaded, setListsLoaded] = useState(false);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [notes, setNotes] = useState<PageResult<Note>>({
     items: [],
@@ -82,10 +91,23 @@ function DesktopTagsPage() {
     () => allTags.find((t) => t.id === selectedId) ?? null,
     [allTags, selectedId],
   );
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
 
   useEffect(() => {
     loadAllTags();
   }, [tagsRefreshTick]);
+
+  // 旧链接兼容：/tags?tagId=<项目id> → 重定向到 /tags?projectId=<项目id>
+  useEffect(() => {
+    if (!listsLoaded || selectedId == null) return;
+    if (allTags.some((t) => t.id === selectedId)) return;
+    if (projects.some((p) => p.id === selectedId)) {
+      navigate(`/tags?projectId=${selectedId}`, { replace: true });
+    }
+  }, [listsLoaded, selectedId, allTags, projects, navigate]);
 
   // 关联文档行要显示文件夹路径
   useEffect(() => {
@@ -103,9 +125,16 @@ function DesktopTagsPage() {
 
   async function loadAllTags() {
     try {
-      setAllTags(await tagApi.list());
+      const [tags, projectList] = await Promise.all([
+        tagApi.list("tag"),
+        projectApi.list(true).catch(() => [] as Project[]),
+      ]);
+      setAllTags(tags);
+      setProjects(projectList);
     } catch (e) {
       message.error(String(e));
+    } finally {
+      setListsLoaded(true);
     }
   }
 
@@ -167,6 +196,16 @@ function DesktopTagsPage() {
     return chain.join(" / ");
   }, [selectedTag, allTags]);
 
+  // 选中项目 → 项目详情视图（/tags?projectId=N）
+  if (selectedProject) {
+    return (
+      <ProjectDetailPanel
+        project={selectedProject}
+        onDeleted={() => navigate("/tags")}
+      />
+    );
+  }
+
   if (!selectedTag) {
     return (
       <div className="kb-tags-page">
@@ -176,15 +215,17 @@ function DesktopTagsPage() {
           </span>
           <div>
             <h1>标签</h1>
-            <div className="kb-tag-sub">共 {allTags.length} 个标签</div>
+            <div className="kb-tag-sub">
+              共 {allTags.length} 个标签 · {projects.length} 个项目
+            </div>
           </div>
         </div>
         <section className="kb-cards-panel">
           <EmptyState
             description={
-              allTags.length === 0
-                ? "还没有任何标签。左侧面板点 + 新建一个。"
-                : "在左侧选择一个标签，查看它关联的文档"
+              allTags.length === 0 && projects.length === 0
+                ? "还没有任何标签或项目。左侧面板点 + 新建一个。"
+                : "在左侧选择标签或项目，查看其关联内容"
             }
           />
         </section>

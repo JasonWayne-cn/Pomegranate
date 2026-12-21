@@ -117,7 +117,7 @@ export function MobileHome() {
       systemApi.getWritingTrend(30).catch(() => [] as DailyWritingStat[]),
       folderApi.list().catch(() => [] as Folder[]),
       taskApi.list({ status: 1 }).catch(() => [] as Task[]),
-      tagApi.list().catch(() => [] as Tag[]),
+      tagApi.list("tag").catch(() => [] as Tag[]),
     ]);
     const today = ymd(new Date());
     setData({

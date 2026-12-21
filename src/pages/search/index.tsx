@@ -324,7 +324,7 @@ export function DesktopSearchPage({
   useEffect(() => {
     if (!showFilters || folders.length > 0 || tags.length > 0) return;
     folderApi.list().then(setFolders).catch(() => {});
-    tagApi.list().then(setTags).catch(() => {});
+    tagApi.list("tag").then(setTags).catch(() => {});
   }, [showFilters, folders.length, tags.length]);
 
   // 空关键词发现区：标签 / 文件夹 / 最近修改文档。三者并行拉取，任一失败不阻塞其他列。

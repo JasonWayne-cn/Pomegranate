@@ -33,10 +33,13 @@ pub fn reorder_tags(
     TagService::reorder(&state.db, &ordered_ids).map_err(|e| e.to_string())
 }
 
-/// 获取所有标签
+/// 获取标签；`kind` 为 "tag" / "project" 时只返回该类型，不传返回全部
 #[tauri::command]
-pub fn list_tags(state: tauri::State<'_, AppState>) -> Result<Vec<Tag>, String> {
-    TagService::list(&state.db).map_err(|e| e.to_string())
+pub fn list_tags(
+    state: tauri::State<'_, AppState>,
+    kind: Option<String>,
+) -> Result<Vec<Tag>, String> {
+    TagService::list(&state.db, kind.as_deref()).map_err(|e| e.to_string())
 }
 
 /// 重命名标签

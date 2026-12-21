@@ -86,7 +86,7 @@ export function TaskCreateSheet({ open, onClose, onCreated }: TaskCreateSheetPro
     setRepeat(NO_REPEAT);
     setRemind(null);
     setPicker(null);
-    tagApi.list().then(setCategories).catch(() => {});
+    tagApi.list("tag").then(setCategories).catch(() => {});
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     // 延迟聚焦：Android WebView 里面板尚未完成入场动画时 focus() 拉不起键盘

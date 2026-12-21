@@ -1397,6 +1397,8 @@ pub struct TaskQuery {
     pub priority: Option<i32>,
     /// 某个标签（v108 起标签即原分类；筛选含其所有子孙标签）
     pub tag_id: Option<i64>,
+    /// 只看归属该项目（tags.id，kind='project'）的任务
+    pub project_id: Option<i64>,
     /// true 时只返回没有任何标签的任务（"未分类"虚拟分类）
     pub untagged: Option<bool>,
     /// 日记页「当天待办」：'YYYY-MM-DD'，只返回截止在这天或在这天完成的待办（不含已放弃）

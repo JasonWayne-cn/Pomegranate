@@ -1317,7 +1317,7 @@ fn run_query_dataset(db: &Database, args: &str) -> Result<String, AppError> {
 }
 
 fn run_list_tags(db: &Database) -> Result<String, AppError> {
-    let tags = db.list_tags()?;
+    let tags = db.list_tags(None)?;
     let arr: Vec<Value> = tags
         .into_iter()
         .map(|t| json!({ "id": t.id, "name": t.name, "note_count": t.note_count }))
@@ -1377,6 +1377,7 @@ fn run_get_today_tasks(db: &Database) -> Result<String, AppError> {
         keyword: None,
         priority: None,
         tag_id: None,
+        project_id: None,
         untagged: None,
         day: None,
         include_overdue: None,

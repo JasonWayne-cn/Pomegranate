@@ -46,7 +46,7 @@ export function MobileTags() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await tagApi.list();
+      const list = await tagApi.list("tag");
       setTags(list);
       // 面板开着时同步最新数据（改颜色后勾选要跟着变）
       setEditing((cur) => (cur ? list.find((t) => t.id === cur.id) ?? null : null));

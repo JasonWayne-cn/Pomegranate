@@ -166,7 +166,7 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
       ),
       // 新建按钮：仅在 todo / doing 列显示——把任务直接建进 done 列没意义
       onNewClick: c.key !== "done" ? () => onNew() : undefined,
-      newTitle: "新建任务",
+      newTitle: "新建待办",
       emptyText:
         c.key === "todo"
           ? "拖任务到此，或点 + 新建"

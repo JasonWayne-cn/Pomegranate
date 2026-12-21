@@ -227,7 +227,7 @@ const TOOL_LABELS: Record<string, string> = {
   delete_note: "删除文档",
   remove_tag_from_note: "移除标签",
   add_tag_to_note: "添加标签",
-  create_task: "新建任务",
+  create_task: "新建待办",
   update_task: "更新任务",
   create_note: "新建文档",
   update_note: "修改文档",

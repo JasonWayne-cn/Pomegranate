@@ -31,9 +31,9 @@ impl TagService {
         db.set_tag_sort_orders(ordered_ids)
     }
 
-    /// 获取所有标签
-    pub fn list(db: &Database) -> Result<Vec<Tag>, AppError> {
-        db.list_tags()
+    /// 获取标签；`kind` 为 Some 时只返回该类型（"tag" / "project"）
+    pub fn list(db: &Database, kind: Option<&str>) -> Result<Vec<Tag>, AppError> {
+        db.list_tags(kind)
     }
 
     /// 重命名标签
