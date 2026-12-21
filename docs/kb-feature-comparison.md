@@ -152,6 +152,13 @@ POM 移动端基本停留在 KB 旧版；KB 已 v4 重写：
 - 失败用例：`pptx_spike::validate_rejects_non_pptx_extension` 改用 `.txt`（docx/xlsx/pdf 已是 genoffice 支持格式）；`data_dir` 指针丢失测试改断言 `missing_dir` 且 `pending_dir` 为 None
 - 门禁：`cargo check --lib` ✅；`tsc` ✅；`vitest` 78 文件 / 773 测试全过；相关 Rust 测试（first_run_hint 2、mass_delete 1、sync_scheduler 3、pptx_spike 3）全过；全量 cargo test 曾达 1335 通过/2 失败（即上述两处，已修），再次全量运行时与并行会话并发出现挂起而中止
 
+
+### 2026-12-21 第七批：视频 HEVC 自动转 H.264（freshVideos）+ notePreview 替换
+- 后端：移植 `services/video_probe.rs`（MP4 box 头解析，8 测试）与 `services/video_transcode.rs`（Windows 按需下载 ffmpeg + SHA-256 校验 + H.264 编码器回退），`commands/videos.rs` 增加 `probe_video` / `transcode_video` 并注册；`video-transcode-progress` 事件回报进度
+- 前端：`videoApi.probe/transcode`；`VideoNodeView` 同步 KB v4（HEVC 无画面提示、一键转换、进度条、刚插入自动转换、转码去重）；`.tiptap-video-issue*` 样式
+- notePreview：`pages/notes/index.tsx` 列表预览由 `stripHtml` 换为 `notePreviewText`（剥 Markdown/双链/白板 JSON），`pages/graph/index.tsx` 摘要同步改用；移动端此前已用
+- 门禁：`cargo check --lib` ✅；`services::video_*` 测试 8 passed（1 ignored）；`tsc` ✅；`vitest` 78 文件全过（770 tests）
+
 ### 待办（按优先级）
 
 - [x] 1\. `ai_import` 全链路 + `citations` 引用校验与 `RefSourceCards`（`get_ai_conversation_markdown` 仍未实现）
