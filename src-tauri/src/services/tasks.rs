@@ -4,38 +4,10 @@ use tauri::{AppHandle, Emitter};
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::{
-    CreateTaskCategoryInput, CreateTaskInput, PluginCreateTaskInput, PluginTaskFilter,
-    PluginTaskView, PluginUpdateTaskInput, Task, TaskCategory, TaskLinkInput, TaskQuery,
-    TaskSearchHit, TaskStats, UpdateTaskCategoryInput, UpdateTaskInput,
+    CreateTaskInput, PluginCreateTaskInput, PluginTaskFilter, PluginTaskView,
+    PluginUpdateTaskInput, Task, TaskLinkInput, TaskQuery, TaskSearchHit, TaskStats,
+    UpdateTaskInput,
 };
-
-fn validate_category_parent(
-    all: &[TaskCategory],
-    self_id: Option<i64>,
-    parent_id: i64,
-) -> Result<(), AppError> {
-    if !all.iter().any(|c| c.id == parent_id) {
-        return Err(AppError::InvalidInput("父分类不存在".into()));
-    }
-    let Some(me) = self_id else {
-        return Ok(());
-    };
-    let mut cur = Some(parent_id);
-    let mut guard = 0;
-    while let Some(id) = cur {
-        if id == me {
-            return Err(AppError::InvalidInput(
-                "不能把分类移到它自己或它的子分类下".into(),
-            ));
-        }
-        cur = all.iter().find(|c| c.id == id).and_then(|c| c.parent_id);
-        guard += 1;
-        if guard > 1000 {
-            break;
-        }
-    }
-    Ok(())
-}
 
 pub struct TaskService;
 
@@ -187,52 +159,6 @@ impl TaskService {
         db.snooze_task(id, minutes)
     }
 
-    // ─── 分类 CRUD ────────────────────────────────
-
-    pub fn list_categories(db: &Database) -> Result<Vec<TaskCategory>, AppError> {
-        db.list_task_categories()
-    }
-
-    pub fn create_category(
-        db: &Database,
-        mut input: CreateTaskCategoryInput,
-    ) -> Result<i64, AppError> {
-        input.name = input.name.trim().to_string();
-        if input.name.is_empty() {
-            return Err(AppError::InvalidInput("分类名称不能为空".into()));
-        }
-        if input.name.chars().count() > 30 {
-            return Err(AppError::InvalidInput("分类名称不能超过 30 字".into()));
-        }
-        db.create_task_category(input)
-    }
-
-    pub fn update_category(
-        db: &Database,
-        id: i64,
-        mut input: UpdateTaskCategoryInput,
-    ) -> Result<bool, AppError> {
-        if let Some(n) = input.name.as_mut() {
-            *n = n.trim().to_string();
-            if n.is_empty() {
-                return Err(AppError::InvalidInput("分类名称不能为空".into()));
-            }
-            if n.chars().count() > 30 {
-                return Err(AppError::InvalidInput("分类名称不能超过 30 字".into()));
-            }
-        }
-        if !input.clear_parent.unwrap_or(false) {
-            if let Some(pid) = input.parent_id {
-                validate_category_parent(&db.list_task_categories()?, Some(id), pid)?;
-            }
-        }
-        db.update_task_category(id, input)
-    }
-
-    pub fn delete_category(db: &Database, id: i64) -> Result<bool, AppError> {
-        db.delete_task_category(id)
-    }
-
     /// 完成本次（循环任务）：推进 due 到下一次；若循环已到终止条件则自动结束整条。
     /// 非循环任务走普通完成（切换 status）。
     pub fn complete_occurrence(
@@ -337,7 +263,7 @@ impl TaskService {
             repeat_until: None,
             repeat_count: None,
             source_batch_id: None,
-            category_id: input.category_id,
+            tag_ids: input.tag_ids,
             parent_task_id: input.parent_task_id,
             project_id: None,
             start_date: None,
@@ -369,8 +295,7 @@ impl TaskService {
             clear_repeat_until: None,
             repeat_count: None,
             clear_repeat_count: None,
-            category_id: input.category_id,
-            clear_category_id: input.clear_category_id,
+            tag_ids: input.tag_ids,
             project_id: None,
             clear_project_id: None,
             start_date: None,
@@ -412,8 +337,10 @@ fn into_task_query(f: &PluginTaskFilter) -> TaskQuery {
         }),
         keyword: None,
         priority: None,
-        category_id: f.category_id,
-        uncategorized: None,
+        tag_id: f.tag_id,
+        untagged: None,
+        day: None,
+        include_overdue: None,
     }
 }
 
@@ -660,7 +587,7 @@ mod tests {
             repeat_count: None,
             repeat_done_count: 0,
             source_batch_id: Some("batch-abc-123".into()),
-            category_id: Some(5),
+            tag_ids: vec![5],
             parent_task_id: None,
             kanban_stage: "todo".into(),
             project_id: None,
@@ -708,13 +635,13 @@ mod tests {
     }
 
     #[test]
-    fn test_into_task_query_category_id() {
+    fn test_into_task_query_tag_id() {
         let f = PluginTaskFilter {
-            category_id: Some(3),
+            tag_id: Some(3),
             ..Default::default()
         };
         let q = into_task_query(&f);
-        assert_eq!(q.category_id, Some(3));
+        assert_eq!(q.tag_id, Some(3));
     }
 
     // ─── PluginTaskView::from(Task) 脱敏 ──────

@@ -25,11 +25,12 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { taskCategoryApi } from "@/lib/api";
-import type { TaskCategory } from "@/types";
+import { tagApi } from "@/lib/api";
+import type { Tag } from "@/types";
 import {
   categoryTreeSelectData,
   flattenCategoryTree,
+  type CategoryNode,
   type CategoryTreeNode,
 } from "@/lib/categoryTree";
 
@@ -78,7 +79,7 @@ function toHex(value: unknown): string {
  *   3. transform/transition 来自 dnd-kit，按 vertical 策略平移其他兄弟节点。
  */
 interface SortableCategoryItemProps {
-  category: TaskCategory;
+  category: CategoryNode;
   /** 层级深度（0 = 顶层），用于缩进 */
   depth: number;
   isEditing: boolean;
@@ -249,7 +250,7 @@ function SortableCategoryItem({
                   width: 12,
                   height: 12,
                   borderRadius: 999,
-                  background: c.color,
+                  background: c.color ?? "var(--kb-text-tertiary)",
                   flexShrink: 0,
                 }}
               />
@@ -266,7 +267,7 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
   const { message } = AntdApp.useApp();
   const { token } = antdTheme.useToken();
 
-  const [categories, setCategories] = useState<TaskCategory[]>([]);
+  const [categories, setCategories] = useState<Tag[]>([]);
   const [loading, setLoading] = useState(false);
 
   // 新建态
@@ -288,7 +289,7 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
   async function load() {
     setLoading(true);
     try {
-      const list = await taskCategoryApi.list();
+      const list = (await tagApi.list()).filter((c) => c.kind !== "project");
       setCategories(list);
     } catch (e) {
       message.error(`加载分类失败: ${e}`);
@@ -322,17 +323,13 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
       return;
     }
     if (newNameDup) {
-      message.warning(`分类名称「${name}」已存在`);
+      message.warning(`名称「${name}」已被现有分类/标签占用`);
       return;
     }
     try {
-      await taskCategoryApi.create({
-        name,
-        color: newColor,
-        // 排到同级末尾
-        sort_order: categories.filter((c) => (c.parent_id ?? null) === newParent).length,
-        parent_id: newParent,
-      });
+      // v108：待办分类与文档标签合并为统一标签（tags 表），新增走 tagApi；
+      // 后端会自动排到同级末尾
+      await tagApi.create(name, newColor, newParent);
       setNewName("");
       setNewColor("var(--kb-primary)");
       await load();
@@ -345,10 +342,10 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
     }
   }
 
-  function startEdit(c: TaskCategory) {
+  function startEdit(c: CategoryNode) {
     setEditingId(c.id);
     setEditName(c.name);
-    setEditColor(c.color);
+    setEditColor(c.color ?? "var(--kb-primary)");
     setEditParent(c.parent_id ?? null);
   }
   function cancelEdit() {
@@ -364,15 +361,11 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
     try {
       const original = categories.find((c) => c.id === id);
       const parentChanged = (original?.parent_id ?? null) !== editParent;
-      await taskCategoryApi.update(id, {
-        name,
-        color: editColor,
-        ...(parentChanged
-          ? editParent == null
-            ? { clear_parent: true }
-            : { parent_id: editParent }
-          : {}),
-      });
+      if (original?.name !== name) await tagApi.rename(id, name);
+      if ((original?.color ?? "var(--kb-primary)") !== editColor) {
+        await tagApi.setColor(id, editColor);
+      }
+      if (parentChanged) await tagApi.setParent(id, editParent);
       setEditingId(null);
       await load();
       onChanged?.();
@@ -384,10 +377,10 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
 
   async function handleDelete(id: number) {
     try {
-      await taskCategoryApi.delete(id);
+      await tagApi.delete(id);
       await load();
       onChanged?.();
-      message.success("已删除（原任务回落到「未分类」）");
+      message.success("已删除（原任务/文档上的该标签已解除，任务回落到「未分类」）");
     } catch (e) {
       message.error(`删除失败: ${e}`);
     }
@@ -398,11 +391,7 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
   );
 
-  /** 拖完后把当前数组顺序 broadcast 到 sort_order：
-   *  1. 乐观更新本地 state，UI 立刻反映新顺序
-   *  2. 并行调多个 update_task_category 写后端 sort_order（分类条数极少，并行成本可忽略）
-   *  3. 任一失败 → 提示 + reload 兜底回滚
-   *  不新增 batch reorder API，复用现有 update Command，零后端改动 */
+  /** 拖完后把同级顺序写回后端：统一标签用 tagApi.reorder（按 idx*1000 重排 sort_order） */
   async function handleDragEnd(event: DragEndEvent) {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
@@ -421,20 +410,9 @@ export function TaskCategoryManageModal({ open, onClose, onChanged }: Props) {
     const oldIdx = siblings.findIndex((c) => c.id === from.id);
     const newIdx = siblings.findIndex((c) => c.id === to.id);
     const reordered = arrayMove(siblings, oldIdx, newIdx);
-    const orderOf = new Map(reordered.map((c, idx) => [c.id, idx]));
-    // 乐观更新
-    setCategories((prev) =>
-      prev.map((c) => (orderOf.has(c.id) ? { ...c, sort_order: orderOf.get(c.id)! } : c)),
-    );
-
     try {
-      await Promise.all(
-        reordered.map((c, idx) =>
-          c.sort_order === idx
-            ? Promise.resolve(true)
-            : taskCategoryApi.update(c.id, { sort_order: idx }),
-        ),
-      );
+      await tagApi.reorder(reordered.map((c) => c.id));
+      await load();
       onChanged?.();
     } catch (e) {
       message.error(`排序保存失败：${e}`);

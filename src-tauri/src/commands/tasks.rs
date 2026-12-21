@@ -1,8 +1,7 @@
 use tauri::{Emitter, State};
 
 use crate::models::{
-    CreateTaskCategoryInput, CreateTaskInput, Task, TaskCategory, TaskLinkInput, TaskQuery,
-    TaskSearchHit, TaskStats, UpdateTaskCategoryInput, UpdateTaskInput,
+    CreateTaskInput, Task, TaskLinkInput, TaskQuery, TaskSearchHit, TaskStats, UpdateTaskInput,
 };
 use crate::services::tasks::TaskService;
 use crate::state::AppState;
@@ -221,35 +220,6 @@ pub fn search_tasks(
     limit: Option<usize>,
 ) -> Result<Vec<TaskSearchHit>, String> {
     TaskService::search(&state.db, &query, limit).map_err(|e| e.to_string())
-}
-
-// ─── 分类 CRUD ────────────────────────────────
-
-#[tauri::command]
-pub fn list_task_categories(state: State<'_, AppState>) -> Result<Vec<TaskCategory>, String> {
-    TaskService::list_categories(&state.db).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn create_task_category(
-    state: State<'_, AppState>,
-    input: CreateTaskCategoryInput,
-) -> Result<i64, String> {
-    TaskService::create_category(&state.db, input).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn update_task_category(
-    state: State<'_, AppState>,
-    id: i64,
-    input: UpdateTaskCategoryInput,
-) -> Result<bool, String> {
-    TaskService::update_category(&state.db, id, input).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn delete_task_category(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
-    TaskService::delete_category(&state.db, id).map_err(|e| e.to_string())
 }
 
 /// 完成本次（循环任务）：推进到下一次；非循环任务等同于 toggle 到完成。

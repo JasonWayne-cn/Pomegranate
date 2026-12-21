@@ -7,7 +7,7 @@ import {
 } from "antd";
 import { ChevronDown, ChevronLeft, ChevronRight, Inbox } from "lucide-react";
 import dayjs, { type Dayjs } from "dayjs";
-import type { Task, TaskCategory } from "@/types";
+import type { Tag, Task } from "@/types";
 import { isAbandoned } from "@/types";
 import { taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
@@ -24,7 +24,7 @@ interface Props {
    * 同一天的几条任务看不出分属哪条线；分类色能一眼区分。
    * 不传时「按分类」模式回退成灰色，不会报错。
    */
-  categoryMap?: Map<number, TaskCategory>;
+  categoryMap?: Map<number, Tag>;
 }
 
 const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -71,11 +71,17 @@ function withAlpha(color: string, alphaHex: string) {
 function resolveTaskColor(
   t: Task,
   mode: "priority" | "category",
-  categoryMap: Map<number, TaskCategory> | undefined,
+  categoryMap: Map<number, Tag> | undefined,
   token: ReturnType<typeof antdTheme.useToken>["token"],
 ) {
   if (mode === "category") {
-    const c = t.category_id != null ? categoryMap?.get(t.category_id) : undefined;
+    // v108：分类=统一标签；一条任务可能有多个标签，取第一个带颜色的画色条
+    const c = t.tag_ids?.length
+      ? [...t.tag_ids]
+          .sort((a, b) => a - b)
+          .map((id) => categoryMap?.get(id))
+          .find((x) => x != null)
+      : undefined;
     return c?.color || token.colorTextQuaternary;
   }
   return priorityColor(t.priority, token);
@@ -139,7 +145,7 @@ export function CalendarView({
     const counter = new Map<number | null, number>();
     for (const t of tasks) {
       if (t.status !== 0) continue; // 与紧急度图例口径一致：只数未完成
-      const key = t.category_id ?? null;
+      const key = t.tag_ids && t.tag_ids.length > 0 ? t.tag_ids[0] : null;
       counter.set(key, (counter.get(key) ?? 0) + 1);
     }
     return [...counter.entries()]

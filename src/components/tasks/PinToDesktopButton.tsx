@@ -9,11 +9,11 @@ import { Check, StickyNote } from "lucide-react";
 
 import { taskWidgetApi } from "@/lib/api";
 import { WIDGET_COLOR_OPTIONS, WIDGET_PALETTES, WIDGET_VIEW_LABELS } from "@/lib/taskWidget";
-import type { TaskCategory, TaskWidgetColor, TaskWidgetView } from "@/types";
+import type { Tag, TaskWidgetColor, TaskWidgetView } from "@/types";
 
 interface Props {
   /** 待办页当前选中的分类（侧栏点了某分类时）；有就多一个「当前分类」选项并默认选它 */
-  currentCategory: TaskCategory | null;
+  currentCategory: Pick<Tag, "id" | "name"> | null;
 }
 
 type Choice = Exclude<TaskWidgetView, "category"> | "category";

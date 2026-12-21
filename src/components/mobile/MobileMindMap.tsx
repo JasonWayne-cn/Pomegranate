@@ -28,7 +28,7 @@ interface Props {
   onClose: () => void;
   /** 传了才能编辑：改动以 Markdown 交回（父组件写进正文并自动保存） */
   onMarkdownChange?: (markdown: string) => void;
-  /** 改中心主题 = 改文档标题 */
+  /** 改中心主题 = 改笔记标题 */
   onTitleChange?: (title: string) => void;
   /** 打开时直接进编辑（「新建思维导图」用） */
   defaultEditing?: boolean;
@@ -40,10 +40,10 @@ interface Props {
 const TIP_KEY = "kb.mindmap.mobileTipShown";
 
 /**
- * 手机端思维导图（全屏）：只读时沿用 markmap 视图；纯大纲文档可点「编辑」切到自研编辑器的触屏模式。
+ * 手机端思维导图（全屏）：只读时沿用 markmap 视图；纯大纲笔记可点「编辑」切到自研编辑器的触屏模式。
  *
  * 手机没有键盘快捷键和右键，所以：顶栏放撤销 / 重做 / 布局 / 适应，底部操作栏放加子节点 / 加同级 /
- * 改文字 / 删除 / 更多（更多 = 长按节点出的同一个面板）。见 docs/tasks/mindmap-plan.md
+ * 改文字 / 删除 / 更多（更多 = 长按节点出的同一个面板）。见 docs/tasks/mindmap-editor-tasks.md
  */
 export function MobileMindMap({
   markdown,
@@ -103,49 +103,40 @@ export function MobileMindMap({
 
   return (
     <div className="flex h-full flex-col">
-      <header
-        className="flex h-12 shrink-0 items-center gap-0.5 pr-1.5 pl-1"
-        style={{ borderBottom: `1px solid ${token.colorBorderSecondary}` }}
-      >
-        <IconBtn label="关闭思维导图" onClick={close}>
+      <header className="flex h-12 shrink-0 items-center gap-0.5 pr-1.5 pl-1">
+        <button type="button" aria-label="关闭思维导图" className="m-icon-btn" onClick={close}>
           <X size={22} />
-        </IconBtn>
-        <span
-          className="min-w-0 flex-1 truncate text-[15px] font-semibold"
-          style={{ color: token.colorText }}
-        >
-          思维导图
-        </span>
+        </button>
+        <span className="m-t-title min-w-0 flex-1 truncate">思维导图</span>
         {editing && (
           <>
-            <IconBtn label="撤销" disabled={!st?.canUndo} onClick={() => editorRef.current?.undo()}>
+            <button type="button" aria-label="撤销" className="m-icon-btn" disabled={!st?.canUndo} onClick={() => editorRef.current?.undo()}>
               <Undo2 size={20} />
-            </IconBtn>
-            <IconBtn label="重做" disabled={!st?.canRedo} onClick={() => editorRef.current?.redo()}>
+            </button>
+            <button type="button" aria-label="重做" className="m-icon-btn" disabled={!st?.canRedo} onClick={() => editorRef.current?.redo()}>
               <Redo2 size={20} />
-            </IconBtn>
-            <IconBtn
-              label={layoutMode === "both" ? "布局：左右分布，点按改为全部向右" : "布局：全部向右，点按改为左右分布"}
+            </button>
+            <button
+              type="button"
+              aria-label={layoutMode === "both" ? "布局：左右分布，点按改为全部向右" : "布局：全部向右，点按改为左右分布"}
+              className="m-icon-btn"
               onClick={toggleLayout}
             >
               {layoutMode === "both" ? <Columns2 size={20} /> : <ArrowRightToLine size={20} />}
-            </IconBtn>
-            <IconBtn label="适应屏幕" onClick={() => editorRef.current?.fit()}>
+            </button>
+            <button type="button" aria-label="适应屏幕" className="m-icon-btn" onClick={() => editorRef.current?.fit()}>
               <Maximize2 size={20} />
-            </IconBtn>
+            </button>
           </>
         )}
         {canEdit && (
           <button
             type="button"
-            className="ml-1 h-[32px] shrink-0 rounded-lg px-3 text-[14px] font-semibold"
+            className="m-tapx ml-1 h-[32px] shrink-0 rounded-[var(--m-r-m)] px-3 text-[14px] font-semibold"
             style={
               editing
-                ? { background: "var(--kb-primary)", color: "var(--kb-primary-contrast)" }
-                : {
-                    background: "var(--kb-surface-hover)",
-                    color: disabledReason ? "var(--kb-text-tertiary)" : "var(--kb-text-primary)",
-                  }
+                ? { background: "var(--m-accent)", color: "var(--m-on-accent)" }
+                : { background: "var(--m-well)", color: disabledReason ? "var(--m-ink4)" : "var(--m-ink)" }
             }
             onClick={toggleEditing}
           >
@@ -184,11 +175,7 @@ export function MobileMindMap({
       {editing && (
         <nav
           className="flex shrink-0"
-          style={{
-            borderTop: `1px solid ${token.colorBorderSecondary}`,
-            background: "var(--kb-bg-card)",
-            paddingBottom: "env(safe-area-inset-bottom, 0px)",
-          }}
+          style={{ borderTop: "1px solid var(--m-hair)", background: "var(--m-surface)" }}
         >
           <BarBtn label="子节点" icon={<Plus size={20} />} onClick={act("child")} />
           <BarBtn label="同级" icon={<CornerDownRight size={20} />} disabled={isRoot} onClick={act("sibling")} />
@@ -198,32 +185,6 @@ export function MobileMindMap({
         </nav>
       )}
     </div>
-  );
-}
-
-function IconBtn({
-  label,
-  disabled,
-  onClick,
-  children,
-}: {
-  label: string;
-  disabled?: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg active:bg-black/5 disabled:opacity-35"
-      style={{ color: "var(--kb-text-primary)" }}
-      disabled={disabled}
-      onClick={onClick}
-    >
-      {children}
-    </button>
   );
 }
 
@@ -243,8 +204,8 @@ function BarBtn({
   return (
     <button
       type="button"
-      className="flex flex-1 flex-col items-center gap-0.5 py-2 text-[12px] disabled:opacity-35"
-      style={{ color: danger ? "#d4380d" : "var(--kb-text-secondary)" }}
+      className="m-tapx flex flex-1 flex-col items-center gap-0.5 py-2 text-[12px]"
+      style={{ color: danger ? "var(--m-bad)" : "var(--m-ink2)", opacity: disabled ? 0.35 : 1 }}
       disabled={disabled}
       // 按下不让焦点挪到按钮上：否则「子节点 / 改文字」弹出的输入框虽然拿到焦点，键盘却不出来（真机实测）
       onPointerDown={(e) => e.preventDefault()}

@@ -471,6 +471,11 @@ fn own_db_path(state: &AppState) -> std::path::PathBuf {
 pub async fn tool_schemas_with_mcp(app: &AppHandle) -> Vec<Value> {
     let mut schemas = tool_schemas(); // 内置高层 skills（含网络检索）
 
+    // 请用户确认导入本地文件夹（仅桌面端：移动端没有本地文件夹导入）。
+    // 执行不走 dispatch —— 它要挂起等用户、还得响应「停止」，见 agent/turn_loop.rs
+    #[cfg(desktop)]
+    schemas.push(crate::services::ai_import::tool_schema());
+
     let state = match app.try_state::<AppState>() {
         Some(s) => s,
         None => {
@@ -1371,8 +1376,10 @@ fn run_get_today_tasks(db: &Database) -> Result<String, AppError> {
         status: Some(0),
         keyword: None,
         priority: None,
-        category_id: None,
-        uncategorized: None,
+        tag_id: None,
+        untagged: None,
+        day: None,
+        include_overdue: None,
     };
     let tasks = db.list_tasks(query)?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();

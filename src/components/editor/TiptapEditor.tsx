@@ -34,11 +34,19 @@ import {
 // tiptap-markdown 未提供 TS 声明，用 import 后以 any 访问
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 import { Markdown } from "tiptap-markdown";
+import { repairBrokenImgTags } from "@/lib/imgAltRepair";
+import { escapeBlockMarkersAfterHardBreak } from "@/lib/hardBreakEscape";
 
 /** 从编辑器读出 Markdown 字符串（tiptap-markdown 注入的 storage 无类型） */
 function getEditorMarkdown(editor: { storage: unknown }): string {
   const storage = editor.storage as { markdown?: { getMarkdown: () => string } };
-  return storage.markdown?.getMarkdown() ?? "";
+  // 段内换行后面的「1.」「-」等转义掉，否则重开时会变成真列表、行尾多出「\」
+  return escapeBlockMarkersAfterHardBreak(storage.markdown?.getMarkdown() ?? "");
+}
+
+/** 正文读入编辑器前的修复：被截断的 <img>、段内换行后被误当成列表的行（已存坏的旧笔记也能显示对） */
+function prepareMarkdown(md: string): string {
+  return escapeBlockMarkersAfterHardBreak(repairBrokenImgTags(md));
 }
 
 /**
@@ -700,6 +708,14 @@ interface TiptapEditorProps {
   readOnly?: boolean;
   /** 外部工具栏槽位（页面顶部吸顶条）：提供时用 portal 把工具栏渲染过去 */
   toolbarSlot?: HTMLElement | null;
+  /** 隐藏内置工具栏（手机端用自绘格式条直接调 editor 命令） */
+  hideToolbar?: boolean;
+  /** 阅读模式：只读 + 隐藏工具栏/AI 浮条；可运行时切换 */
+  readingMode?: boolean;
+  /** 初次打开查找栏时预填的关键词 */
+  initialSearch?: string;
+  /** 外部请求打开查找/替换（seq 变化触发；replace=true 带替换行） */
+  openSearchRequest?: { seq: number; replace: boolean };
 }
 
 export function TiptapEditor({
@@ -715,7 +731,12 @@ export function TiptapEditor({
   onStats,
   readOnly = false,
   toolbarSlot,
+  hideToolbar = false,
+  readingMode = false,
+  initialSearch,
+  openSearchRequest,
 }: TiptapEditorProps) {
+  const effectiveReadOnly = readOnly || readingMode;
   const isExternalUpdate = useRef(false);
 
   // 用 ref 保持 onWikiLinkClick 最新引用，避免 Tiptap 扩展闭包过期
@@ -1270,8 +1291,8 @@ export function TiptapEditor({
       // 必须放在 Markdown 之后：onBeforeCreate 时依赖 markdown.parser 已初始化
       AllowFileLink,
     ],
-    content,
-    editable: !readOnly,
+    content: prepareMarkdown(content),
+    editable: !(readOnly || readingMode),
     onCreate: ({ editor }) => {
       // T-011: 初始内容里如果含 $..$ / $$..$$ 字面量，编辑器创建后立即升级为 math 节点
       // 用自定义 migrate 而非官方 `migrateMathStrings`：官方只处理单行 $..$ 且会
@@ -1653,8 +1674,8 @@ export function TiptapEditor({
 
   // 阅读模式切换：实时改 editable，无需重建编辑器
   useEffect(() => {
-    if (editor) editor.setEditable(!readOnly);
-  }, [editor, readOnly]);
+    if (editor) editor.setEditable(!(readOnly || readingMode));
+  }, [editor, readOnly, readingMode]);
 
   // 外部 content 变化时同步（如初次加载）
   useEffect(() => {
@@ -1662,7 +1683,7 @@ export function TiptapEditor({
     const current = getEditorMarkdown(editor);
     if (content !== current) {
       isExternalUpdate.current = true;
-      editor.commands.setContent(content, { emitUpdate: false });
+      editor.commands.setContent(prepareMarkdown(content), { emitUpdate: false });
       // T-011: 把刚 setContent 进来的 markdown 里的 $..$ / $$..$$ 升级成 math 节点
       // tiptap-markdown 解析后是普通文本，自定义 migrate 同时处理行内 + 多行块级
       try {
@@ -1809,11 +1830,20 @@ export function TiptapEditor({
       document.removeEventListener("kb:find-replace", onFind as EventListener);
   }, []);
 
+  // 外部请求打开查找/替换（手机端「更多 → 查找和替换」）
+  useEffect(() => {
+    if (!openSearchRequest) return;
+    setSearchInitial(initialSearch);
+    setSearchShowReplace(!!openSearchRequest.replace);
+    setSearchOpen(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSearchRequest?.seq]);
+
   if (!editor) return null;
 
   return (
     <div ref={wrapperRef} className="tiptap-wrapper" style={{ position: "relative" }}>
-      {!readOnly &&
+      {!effectiveReadOnly && !hideToolbar &&
         (toolbarSlot ? (
           // 页面提供吸顶槽位时，工具栏搬到卡片外、贴在页面上方
           createPortal(
@@ -1828,7 +1858,7 @@ export function TiptapEditor({
       <SearchReplaceBar
         editor={editor}
         open={searchOpen}
-        showReplace={searchShowReplace && !readOnly}
+        showReplace={searchShowReplace && !effectiveReadOnly}
         onClose={() => setSearchOpen(false)}
         initialQuery={searchInitial}
       />
@@ -1836,11 +1866,11 @@ export function TiptapEditor({
       {/* 图片双击放大：事件委托覆盖正文 / 表格 / figure 内所有图片 */}
       <ImageLightbox containerRef={wrapperRef} />
       {/* 表格浮动菜单：光标在 table 内时在表格上方显示加列/加行/删列/删行/合并/拆分/删表 */}
-      {!readOnly && <TableBubbleMenu editor={editor} />}
+      {!effectiveReadOnly && <TableBubbleMenu editor={editor} />}
       {/* 「问 AI 这段」与续写/总结/改写等工具按钮共享同一个浮动菜单：
           AiWriteMenu 接 onAskAi prop 后会在按钮行最前面渲染蓝色 CTA，
           整个菜单跟随鼠标位置出现，零重叠，无需独立定位逻辑 */}
-      {!readOnly && (
+      {!effectiveReadOnly && (
         <AiWriteMenu editor={editor} noteId={noteId} onAskAi={onAskAi} />
       )}
       {/* 右键双链 →「修改链接」的目标选择器 */}

@@ -348,6 +348,7 @@ pub struct NoteQuery {
     /// - "custom" → is_pinned DESC, sort_order ASC, updated_at DESC（用户自定义）
     /// - "created" → is_pinned DESC, created_at DESC
     /// - "title" → is_pinned DESC, title ASC
+    /// - "tasks" → is_pinned DESC, 未完成任务数（document 正文里 `- [ ]` 数量）排序
     pub sort_by: Option<String>,
     /// 排序方向：true = 倒序。None 时按每种排序模式的自然方向
     /// （标题升序；修改 / 创建时间降序；自定义升序）。
@@ -437,6 +438,9 @@ pub struct WikiLinkSuggestItem {
 // ─── 标签 ─────────────────────────────────────
 
 /// 标签（返回给前端，含关联文档数）
+///
+/// v109 起待办「项目」并入同一张 tags 表：`kind = "project"` 的标签即项目，
+/// 额外携带 description / start_date / end_date / archived 四个项目专属字段。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Tag {
     pub id: i64,
@@ -445,6 +449,21 @@ pub struct Tag {
     pub note_count: usize,
     #[serde(default)]
     pub parent_id: Option<i64>,
+    /// 标签类型："tag"（普通标签）/ "project"（项目）
+    #[serde(default = "default_tag_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+fn default_tag_kind() -> String {
+    "tag".to_string()
 }
 
 /// 文档列表「标签」列用的轻量标签。
@@ -1255,8 +1274,9 @@ pub struct Task {
     pub repeat_done_count: i32,
     /// 批次来源标识（AI 批量导入用，同次生成共享同一个 UUID）；手动创建为 NULL
     pub source_batch_id: Option<String>,
-    /// 一级分类 ID；None = 未分类
-    pub category_id: Option<i64>,
+    /// 标签 ID 列表（v108 起与文档标签共用 tags 表；旧「分类」已合并为此）
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
     /// 父任务 ID；None = 主任务，Some(id) = 子任务
     pub parent_task_id: Option<i64>,
     /// 工作流看板列：'todo' / 'doing' / 'done'
@@ -1311,8 +1331,9 @@ pub struct CreateTaskInput {
     pub repeat_count: Option<i32>,
     /// AI 批量导入时同批次共享一个 UUID，用于一键撤销整批
     pub source_batch_id: Option<String>,
-    /// 一级分类 ID；None = 未分类
-    pub category_id: Option<i64>,
+    /// 标签 ID 列表（v108 起与文档标签共用 tags 表）
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
     /// 父任务 ID（创建子任务时传）；None = 创建主任务
     pub parent_task_id: Option<i64>,
     /// 所属项目 ID；None = 无项目
@@ -1343,10 +1364,10 @@ pub struct UpdateTaskInput {
     pub clear_repeat_until: Option<bool>,
     pub repeat_count: Option<i32>,
     pub clear_repeat_count: Option<bool>,
-    /// 一级分类 ID（None 不动；传 Some(id) 改）
-    pub category_id: Option<i64>,
-    /// 传 true 显式清空 category_id（落到"未分类"）
-    pub clear_category_id: Option<bool>,
+    /// 标签 ID 列表（v108 起与文档标签共用 tags 表）。
+    /// None = 不动；Some(vec) 整体替换该任务的标签（空数组 = 清空）
+    #[serde(default)]
+    pub tag_ids: Option<Vec<i64>>,
     /// 所属项目 ID；None 不动；传 Some(id) 改
     pub project_id: Option<i64>,
     /// 传 true 显式清空 project_id（落到"无项目"）
@@ -1374,10 +1395,14 @@ pub struct TaskQuery {
     pub keyword: Option<String>,
     /// 某个优先级
     pub priority: Option<i32>,
-    /// 某个分类（与 uncategorized 互斥，同时传 category_id 优先生效）
-    pub category_id: Option<i64>,
-    /// true 时只返回 category_id IS NULL 的任务（"未分类"虚拟分类）
-    pub uncategorized: Option<bool>,
+    /// 某个标签（v108 起标签即原分类；筛选含其所有子孙标签）
+    pub tag_id: Option<i64>,
+    /// true 时只返回没有任何标签的任务（"未分类"虚拟分类）
+    pub untagged: Option<bool>,
+    /// 日记页「当天待办」：'YYYY-MM-DD'，只返回截止在这天或在这天完成的待办（不含已放弃）
+    pub day: Option<String>,
+    /// 配合 `day`：再带上截止早于这天、仍未完成的（看今天时把逾期的一起列出来）
+    pub include_overdue: Option<bool>,
 }
 
 /// 顶栏 Ctrl+K 搜索的任务命中（轻量）
@@ -1395,50 +1420,6 @@ pub struct TaskSearchHit {
     /// 0=urgent / 1=normal / 2=low
     pub priority: i32,
     pub due_date: Option<String>,
-}
-
-/// 待办分类（一级，扁平）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TaskCategory {
-    pub id: i64,
-    pub name: String,
-    /// 圆点颜色，如 "#1677ff"
-    pub color: String,
-    /// 可选 emoji 或 lucide 图标名
-    pub icon: Option<String>,
-    pub sort_order: i32,
-    pub created_at: String,
-    /// 跨端同步稳定标识
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stable_uuid: Option<String>,
-    /// 父分类 id（多级分类）；None = 顶层
-    #[serde(default)]
-    pub parent_id: Option<i64>,
-}
-
-/// 创建分类入参
-#[derive(Debug, Clone, Deserialize)]
-pub struct CreateTaskCategoryInput {
-    pub name: String,
-    pub color: Option<String>,
-    pub icon: Option<String>,
-    pub sort_order: Option<i32>,
-    #[serde(default)]
-    pub parent_id: Option<i64>,
-}
-
-/// 更新分类入参（字段缺省 = 不改）
-#[derive(Debug, Clone, Deserialize)]
-pub struct UpdateTaskCategoryInput {
-    pub name: Option<String>,
-    pub color: Option<String>,
-    pub icon: Option<String>,
-    pub clear_icon: Option<bool>,
-    pub sort_order: Option<i32>,
-    #[serde(default)]
-    pub parent_id: Option<i64>,
-    #[serde(default)]
-    pub clear_parent: Option<bool>,
 }
 
 /// 任务统计（首页卡片 / 侧边栏徽章）
@@ -2085,9 +2066,6 @@ pub struct SyncManifestV1 {
     /// 任务跨端同步条目
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskManifestEntry>,
-    /// 任务分类条目
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub task_categories: Vec<TaskCategoryManifestEntry>,
     /// 文件夹树（含 tombstone；空 Vec 不序列化，旧客户端忽略）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<FolderManifestEntry>,
@@ -2146,6 +2124,13 @@ pub struct SyncPullResult {
     /// 因 vault meta 不匹配而跳过的加密文档数
     #[serde(default)]
     pub encrypted_skipped: usize,
+    /// 远端要求删除、但数量异常大而暂停执行的文档数（见 pull::is_mass_delete）。
+    /// >0 时本次没有删任何文档，前端问用户确认后带 allow_mass_delete 再拉一次
+    #[serde(default)]
+    pub deletions_held: usize,
+    /// 拉取前本机未删除的文档数（给「要删 N 篇，占 X%」的提示用）
+    #[serde(default)]
+    pub local_notes: usize,
     /// 错误清单
     pub errors: Vec<String>,
 }
@@ -2484,7 +2469,7 @@ pub struct CardStats {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginTaskFilter {
-    pub category_id: Option<i64>,
+    pub tag_id: Option<i64>,
     pub status: Option<String>,
     pub parent_task_id: Option<i64>,
     pub due_before: Option<String>,
@@ -2505,7 +2490,7 @@ pub struct PluginTaskView {
     pub important: bool,
     pub due_at: Option<String>,
     pub remind_before_minutes: Option<i32>,
-    pub category_id: Option<i64>,
+    pub tag_ids: Vec<i64>,
     pub parent_task_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
@@ -2527,7 +2512,7 @@ impl From<Task> for PluginTaskView {
             important: t.important,
             due_at: t.due_date,
             remind_before_minutes: t.remind_before_minutes,
-            category_id: t.category_id,
+            tag_ids: t.tag_ids,
             parent_task_id: t.parent_task_id,
             created_at: t.created_at,
             updated_at: t.updated_at,
@@ -2545,7 +2530,8 @@ pub struct PluginCreateTaskInput {
     pub important: Option<bool>,
     pub due_at: Option<String>,
     pub remind_before_minutes: Option<i32>,
-    pub category_id: Option<i64>,
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
     pub parent_task_id: Option<i64>,
 }
 
@@ -2559,10 +2545,10 @@ pub struct PluginUpdateTaskInput {
     pub important: Option<bool>,
     pub due_at: Option<String>,
     pub remind_before_minutes: Option<i32>,
-    pub category_id: Option<i64>,
+    #[serde(default)]
+    pub tag_ids: Option<Vec<i64>>,
     pub clear_due_at: Option<bool>,
     pub clear_remind_before_minutes: Option<bool>,
-    pub clear_category_id: Option<bool>,
 }
 
 // ─── Claude Code Agent Runner ────────────────────
@@ -3033,6 +3019,8 @@ pub struct DailyEntry {
     /// YYYY-MM-DD
     pub daily_date: String,
     pub updated_at: String,
+    /// 正文字数（notes.word_count，与编辑器状态栏同口径）；加密日记为 0
+    pub word_count: usize,
 }
 
 /// 搜索筛选条件（fail-closed 语义）。
@@ -3137,8 +3125,10 @@ pub struct TaskManifestEntry {
     pub parent_task_uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_uuid: Option<String>,
+    /// 任务标签名列表（v108 起与文档标签共用 tags 表，按名称跨端同步；
+    /// None = 旧端 manifest 未携带 / 墓碑，不覆盖本地）
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category_uuid: Option<String>,
+    pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub repeat_kind: String,
     #[serde(default)]
@@ -3154,21 +3144,6 @@ pub struct TaskManifestEntry {
     /// 截止前多少分钟提醒（None = 不提醒）。提醒时间是任务属性，随同步传递。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind_before_minutes: Option<i32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TaskCategoryManifestEntry {
-    pub stable_id: String,
-    pub name: String,
-    pub content_hash: String,
-    pub color: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    #[serde(default)]
-    pub sort_order: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_stable_id: Option<String>,
 }
 
 /// Claude Code CLI 安装与版本信息（POM 专有）。

@@ -20,7 +20,7 @@ import { listen } from "@tauri-apps/api/event";
 import dayjs from "dayjs";
 import { Check, ChevronRight, MoreHorizontal, Plus, Repeat, Star, X } from "lucide-react";
 
-import { taskApi, taskCategoryApi, taskWidgetApi } from "@/lib/api";
+import { tagApi, taskApi, taskWidgetApi } from "@/lib/api";
 import {
   WIDGET_COLOR_OPTIONS,
   WIDGET_LAYER_OPTIONS,
@@ -32,7 +32,7 @@ import {
   widgetTitle,
   type WidgetPalette,
 } from "@/lib/taskWidget";
-import type { Task, TaskCategory, TaskWidget, TaskWidgetPatch, TaskWidgetView } from "@/types";
+import type { Tag, Task, TaskWidget, TaskWidgetPatch, TaskWidgetView } from "@/types";
 
 const HEADER_H = 36;
 /** 每分钟兜底重拉一次（同步拉取 / 跨 0 点 / 逾期状态变化） */
@@ -42,7 +42,7 @@ async function loadWidgetTasks(w: TaskWidget): Promise<{ active: Task[]; done: T
   const today = dayjs().format("YYYY-MM-DD");
   const category =
     w.view === "category" && w.categoryId != null
-      ? { category_id: w.categoryId }
+      ? { tag_id: w.categoryId }
       : {};
   // 一次拿未完成 + 已完成，在本地按便签筛选条件过滤；
   // 「今天已完成」用 completed_at 判定，不需要额外的 day 查询参数。
@@ -75,7 +75,7 @@ export default function TaskWidgetPage() {
   const { message } = AntdApp.useApp();
 
   const [widget, setWidget] = useState<TaskWidget | null>(null);
-  const [categories, setCategories] = useState<TaskCategory[]>([]);
+  const [categories, setCategories] = useState<Tag[]>([]);
   const [active, setActive] = useState<Task[]>([]);
   const [done, setDone] = useState<Task[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -109,7 +109,7 @@ export default function TaskWidgetPage() {
   // 首次：读配置 + 分类
   useEffect(() => {
     if (!Number.isFinite(id)) return;
-    Promise.all([taskWidgetApi.get(id), taskCategoryApi.list()])
+    Promise.all([taskWidgetApi.get(id), tagApi.list()])
       .then(([w, cats]) => {
         setWidget(w);
         setCategories(cats);
@@ -157,7 +157,7 @@ export default function TaskWidgetPage() {
       .onFocusChanged(({ payload: focused }) => {
         if (!focused) return;
         soon();
-        void taskCategoryApi.list().then(setCategories).catch(() => {});
+        void tagApi.list().then(setCategories).catch(() => {});
       })
       .then(keep);
     const poll = window.setInterval(() => void reload(), POLL_MS);
@@ -321,7 +321,7 @@ export default function TaskWidgetPage() {
         style={{ height: HEADER_H, background: palette.head, padding: "0 4px 0 12px", cursor: "move" }}
       >
         {widget?.view === "category" && category && (
-          <span aria-hidden style={{ width: 8, height: 8, borderRadius: 4, background: category.color }} />
+          <span aria-hidden style={{ width: 8, height: 8, borderRadius: 4, background: category.color ?? "var(--kb-text-tertiary)" }} />
         )}
         {widget?.view === "important" && <Star size={13} aria-hidden style={{ color: palette.sub }} />}
         <strong className="truncate" style={{ fontSize: 14 }}>
@@ -547,7 +547,7 @@ function SettingsPanel({
   onClose,
 }: {
   widget: TaskWidget;
-  categories: TaskCategory[];
+  categories: Tag[];
   onPatch: (p: TaskWidgetPatch) => Promise<void>;
   onOpenMain: () => void;
   onClose: () => void;

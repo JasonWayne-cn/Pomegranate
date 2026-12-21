@@ -38,6 +38,20 @@ import { TiptapEditor } from "@/components/editor";
 import { AboutDetails, CommunitySection, SponsorSection } from "@/pages/about";
 import { FeedbackSection } from "@/components/feedback/FeedbackSection";
 import { SettingsNav } from "@/components/settings/SettingsNav";
+import { ThemePicker } from "@/components/settings/ThemePicker";
+import { HiddenPinSection } from "@/components/hidden/HiddenPinSection";
+import { EditorTypographySection } from "@/components/settings/EditorTypographySection";
+import { ImportSection } from "@/components/settings/ImportSection";
+import { ExportSection } from "@/components/settings/ExportSection";
+import { AiModelsSection } from "@/components/settings/AiModelsSection";
+import { EmbeddingSection } from "@/components/settings/EmbeddingSection";
+import { WebSearchSection } from "@/components/settings/WebSearchSection";
+import { AsrSection } from "@/components/settings/AsrSection";
+import { MCPServerSection } from "@/components/settings/MCPServerSection";
+import { OcrSection } from "@/components/settings/OcrSection";
+import { ReminderSoundSection } from "@/components/settings/ReminderSoundSection";
+import { SnapshotSection } from "@/components/settings/SnapshotSection";
+import OrphanAssetsPanel from "@/components/settings/OrphanAssetsPanel";
 
 // 扩展 / 模板库按需加载：只有切到对应 Tab 才拉取，不影响设置页首屏
 const ExtensionsView = lazy(() =>
@@ -197,9 +211,15 @@ function AppearanceSection() {
       title={<span className="flex items-center gap-2"><Palette size={16} />外观自定义</span>}
       extra={<Button size="small" type="link" onClick={resetThemeOverrides} disabled={!hasOverrides}>重置</Button>}
     >
-      <div className="flex items-center justify-between py-1">
-        <div><div>启用自定义</div><Text type="secondary" style={{ fontSize: 12 }}>关闭后回到当前主题预设；下方调整不会丢失。</Text></div>
-        <Switch checked={themeOverridesEnabled} onChange={setThemeOverridesEnabled} />
+      <div className="py-1">
+        <div className="mb-2">主题</div>
+        <ThemePicker />
+      </div>
+      <div className="py-1 mt-2" style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}>
+        <div className="flex items-center justify-between">
+          <div><div>启用自定义</div><Text type="secondary" style={{ fontSize: 12 }}>关闭后回到当前主题预设；下方调整不会丢失。</Text></div>
+          <Switch checked={themeOverridesEnabled} onChange={setThemeOverridesEnabled} />
+        </div>
       </div>
       <div className="py-1 mt-2" style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}>
         <div className="flex items-center justify-between">
@@ -498,6 +518,11 @@ function DesktopSettingsPage() {
             <AppLockSection />
           </div>
 
+          {/* ─── 隐藏文档 PIN ─────────────────────────── */}
+          <div id="settings-hidden-pin">
+            <HiddenPinSection />
+          </div>
+
           {/* ─── 扩展与组件（统一管理组件 / 扩展 / 模板库）────── */}
           <div id="settings-extensions">
             <Card
@@ -568,14 +593,21 @@ function DesktopSettingsPage() {
           {/* ─── 文档 ──────────────────────────────────── */}
           <DocumentSettingsSection />
 
+          {/* ─── 导入文档 / 导出文档 ─────────────────────── */}
+          <ImportSection />
+          <ExportSection />
+
           {/* ─── 同步备份 ──────────────────────────────── */}
           <div id="settings-sync">
             <SyncTabs />
           </div>
 
-          {/* ─── 笔记列表 / 外观自定义 ───────────────────── */}
+          {/* ─── 笔记列表 / 外观自定义 / 编辑器外观 ────────── */}
           <NotesListSection />
           <AppearanceSection />
+          <div id="settings-editor">
+            <EditorTypographySection />
+          </div>
 
           {/* ─── 文档模板 ──────────────────────────────── */}
           <Card
@@ -636,6 +668,35 @@ function DesktopSettingsPage() {
           {/* ─── 全局快捷键 ────────────────────────────── */}
           <div id="settings-shortcuts">
             <ShortcutsSection />
+          </div>
+
+          {/* ─── 模型服务（AI 模型 / Embedding / 网络检索）── */}
+          <AiModelsSection />
+          <EmbeddingSection />
+          <WebSearchSection />
+
+          {/* ─── 语音识别 ──────────────────────────────── */}
+          <AsrSection />
+
+          {/* ─── MCP 服务器 ────────────────────────────── */}
+          <MCPServerSection />
+
+          {/* ─── 本地 OCR ──────────────────────────────── */}
+          <OcrSection />
+
+          {/* ─── 待办提醒 ──────────────────────────────── */}
+          <div id="settings-task-reminder">
+            <ReminderSoundSection />
+          </div>
+
+          {/* ─── 历史版本 ──────────────────────────────── */}
+          <div id="settings-snapshots">
+            <SnapshotSection />
+          </div>
+
+          {/* ─── 孤儿素材清理 ──────────────────────────── */}
+          <div id="settings-orphan-assets">
+            <OrphanAssetsPanel />
           </div>
 
           {/* ─── 社区&支持（HTTP 服务 / 问题反馈 / 社区 / 赞赏）── */}

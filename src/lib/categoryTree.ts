@@ -1,24 +1,26 @@
 /**
- * 待办分类树工具（v66 多级分类）。后端只给平铺列表 + parent_id，树在前端拼。
+ * 待办分类树工具（v108 起分类=统一标签 Tag）。后端只给平铺列表 + parent_id，树在前端拼。
  *
  * 侧栏、分类管理、新建待办的分类选择都用这一份，排序与层级口径一致：
  * 同级按 sort_order → id，父级在前、子级紧跟其后（深度优先）。
  */
-import type { TaskCategory } from "@/types";
+import type { Tag } from "@/types";
+
+/** 统一标签（v108 起待办分类与文档标签共用 tags 表）里本工具需要的字段 */
+export type CategoryNode = Pick<Tag, "id" | "name" | "color" | "parent_id"> & {
+  /** 可选：仅测试/旧数据携带；后端 list_tags 已按 sort_order 排好直接给有序数组 */
+  sort_order?: number;
+};
 
 export interface CategoryRow {
-  category: TaskCategory;
+  category: CategoryNode;
   depth: number;
   hasChildren: boolean;
 }
 
-function byOrder(a: TaskCategory, b: TaskCategory): number {
-  return a.sort_order - b.sort_order || a.id - b.id;
-}
-
-function childrenMap(cats: TaskCategory[]): Map<number | null, TaskCategory[]> {
+function childrenMap(cats: CategoryNode[]): Map<number | null, CategoryNode[]> {
   const ids = new Set(cats.map((c) => c.id));
-  const map = new Map<number | null, TaskCategory[]>();
+  const map = new Map<number | null, CategoryNode[]>();
   for (const c of cats) {
     // 父级不存在（被删 / 还没同步到）就当顶层显示，别让它在树里消失
     const pid =
@@ -27,7 +29,15 @@ function childrenMap(cats: TaskCategory[]): Map<number | null, TaskCategory[]> {
     arr.push(c);
     map.set(pid, arr);
   }
-  for (const arr of map.values()) arr.sort(byOrder);
+  // 后端 list_tags 已按 (parent, sort_order, name) 排好，默认保持输入顺序；
+  // 只有调用方显式带了 sort_order（测试 / 旧数据）时才按它排序
+  if (cats.some((c) => c.sort_order !== undefined)) {
+    for (const arr of map.values()) {
+      arr.sort(
+        (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id,
+      );
+    }
+  }
   return map;
 }
 
@@ -36,7 +46,7 @@ function childrenMap(cats: TaskCategory[]): Map<number | null, TaskCategory[]> {
  * `collapsed` 里的分类不展开子级（侧栏折叠用）。
  */
 export function flattenCategoryTree(
-  cats: TaskCategory[],
+  cats: CategoryNode[],
   collapsed: ReadonlySet<number> = new Set(),
 ): CategoryRow[] {
   const map = childrenMap(cats);
@@ -57,7 +67,7 @@ export function flattenCategoryTree(
 
 /** 某分类自身 + 所有子孙的 id */
 export function collectCategorySubtree(
-  cats: TaskCategory[],
+  cats: CategoryNode[],
   rootId: number,
 ): Set<number> {
   const map = childrenMap(cats);
@@ -75,7 +85,7 @@ export function collectCategorySubtree(
 export interface CategoryTreeNode {
   value: number;
   title: string;
-  color: string;
+  color: string | null;
   children?: CategoryTreeNode[];
 }
 
@@ -84,7 +94,7 @@ export interface CategoryTreeNode {
  * `excludeSubtreeOf`：编辑某分类的上级时，排除它自己和它的子孙（选了就成环）。
  */
 export function categoryTreeSelectData(
-  cats: TaskCategory[],
+  cats: CategoryNode[],
   excludeSubtreeOf?: number,
 ): CategoryTreeNode[] {
   const excluded =
@@ -110,7 +120,7 @@ export function categoryTreeSelectData(
 
 /** 每个分类的「自身 + 子孙」任务数（侧栏计数：点父分类看到的就是这么多） */
 export function subtreeCounts(
-  cats: TaskCategory[],
+  cats: CategoryNode[],
   ownCounts: ReadonlyMap<number, number>,
 ): Map<number, number> {
   const out = new Map<number, number>();

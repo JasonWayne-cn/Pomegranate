@@ -1,9 +1,9 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 107;
+pub const SCHEMA_VERSION: i32 = 109;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -144,6 +144,8 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             104 => migrate_v104_to_v105(conn)?,
             105 => migrate_v105_to_v106(conn)?,
             106 => migrate_v106_to_v107(conn)?,
+            107 => migrate_v107_to_v108(conn)?,
+            108 => migrate_v108_to_v109(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -3861,6 +3863,418 @@ fn migrate_v106_to_v107(conn: &Connection) -> Result<(), AppError> {
             ON note_archify_diagrams(note_id) WHERE status = 'draft';",
     )?;
     set_version(conn, 107)?;
+    Ok(())
+}
+
+/// v107 -> v108：待办「分类」与文档「标签」完全合并
+///
+/// - `tags` 补 `icon` 列（待办分类原有字段）
+/// - 新增 `task_tags`（任务-标签多对多，跟随 tasks/tags 级联删除）
+/// - `task_categories` 全部迁入 `tags`：同名标签复用（保留标签原色/层级），
+///   其余按原 color/icon/sort_order/created_at 新建；父分类关系二次回填
+/// - `tasks.category_id` 的归属迁入 `task_tags`（每条任务每个旧分类一条边）
+/// - 旧列 `tasks.category_id` 与旧表 `task_categories` 清空后保留（外键占位，不再有读写方）
+fn migrate_v107_to_v108(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v107 -> v108 (task_categories 合并进 tags)");
+
+    if !list_columns(conn, "tags")?.iter().any(|c| c == "icon") {
+        conn.execute_batch("ALTER TABLE tags ADD COLUMN icon TEXT;")?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS task_tags (
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (task_id, tag_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_tags_tag ON task_tags(tag_id);",
+    )?;
+
+    let has_old_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_categories')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !has_old_table {
+        set_version(conn, 108)?;
+        return Ok(());
+    }
+
+    struct OldCat {
+        id: i64,
+        name: String,
+        color: String,
+        icon: Option<String>,
+        sort_order: i32,
+        created_at: String,
+        parent_id: Option<i64>,
+    }
+    let mut cats: Vec<OldCat> = Vec::new();
+    {
+        let has_parent = list_columns(conn, "task_categories")?
+            .iter()
+            .any(|c| c == "parent_id");
+        let sql = if has_parent {
+            "SELECT id, name, color, icon, sort_order, created_at, parent_id FROM task_categories ORDER BY id"
+        } else {
+            "SELECT id, name, color, icon, sort_order, created_at, NULL FROM task_categories ORDER BY id"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok(OldCat {
+                id: row.get(0)?,
+                name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                color: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                icon: row.get(3)?,
+                sort_order: row.get::<_, Option<i32>>(4)?.unwrap_or(0),
+                created_at: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                parent_id: row.get(6)?,
+            })
+        })?;
+        for r in rows {
+            cats.push(r?);
+        }
+    }
+
+    // 第一轮：建标签 / 复用同名标签
+    let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for c in &cats {
+        let name = c.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let existing: Option<i64> = conn
+            .query_row("SELECT id FROM tags WHERE name = ?1", [name], |row| row.get(0))
+            .optional()?;
+        let tag_id = match existing {
+            Some(id) => id,
+            None => {
+                let color: Option<&str> = {
+                    let t = c.color.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                };
+                conn.execute(
+                    "INSERT INTO tags (name, color, icon, sort_order, created_at)
+                     VALUES (?1, ?2, ?3, ?4, COALESCE(NULLIF(?5, ''), datetime('now','localtime')))",
+                    rusqlite::params![name, color, c.icon, c.sort_order, c.created_at],
+                )?;
+                conn.last_insert_rowid()
+            }
+        };
+        id_map.insert(c.id, tag_id);
+    }
+    // 第二轮：回填父子关系（父分类可能排在子分类之后）
+    for c in &cats {
+        let (Some(old_parent), Some(tag_id)) = (c.parent_id, id_map.get(&c.id).copied()) else {
+            continue;
+        };
+        let Some(parent_tag) = id_map.get(&old_parent).copied() else {
+            continue;
+        };
+        if parent_tag != tag_id {
+            conn.execute(
+                "UPDATE tags SET parent_id = ?1 WHERE id = ?2",
+                rusqlite::params![parent_tag, tag_id],
+            )?;
+        }
+    }
+    // 任务归属迁移到 task_tags
+    {
+        let mut stmt =
+            conn.prepare("SELECT id, category_id FROM tasks WHERE category_id IS NOT NULL")?;
+        let pairs = stmt
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (task_id, old_cat) in pairs {
+            if let Some(tag_id) = id_map.get(&old_cat).copied() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
+                    rusqlite::params![task_id, tag_id],
+                )?;
+            }
+        }
+    }
+    // 旧列 tasks.category_id 有外键指向 task_categories：
+    // - 不能 DROP COLUMN（SQLite 拒绝删除带外键定义的列）
+    // - 也不能 DROP TABLE task_categories：tasks 表定义里的 REFERENCES 仍会解析父表，
+    //   丢掉父表后对 tasks 的任何写入都会报 "no such table: main.task_categories"
+    // 因此旧列清空后保留、旧表清空后保留（不再有任何代码读写，纯外键占位）；
+    // 归属关系已完整迁入 task_tags。
+    conn.execute_batch(
+        "UPDATE tasks SET category_id = NULL;
+         DELETE FROM task_categories;
+         DROP INDEX IF EXISTS idx_tasks_category;",
+    )?;
+    set_version(conn, 108)?;
+    Ok(())
+}
+
+/// v108 -> v109：待办「项目」并入统一标签（项目 = kind='project' 的标签）
+///
+/// - `tags` 扩展项目所需列：kind / description / start_date / end_date /
+///   archived / is_deleted / updated_at / stable_uuid
+/// - `projects` 全部迁入 `tags`（同名标签直接升级为 kind='project'，保留原标签颜色与
+///   文档关联；否则按原项目字段新建）
+/// - `tasks.project_id` 的值重映射为对应 tag id（任务仍单选项目）
+/// - 重建 `tasks` 表：去掉 `project_id` 对 `projects(id)` 的外键（改为逻辑关联
+///   tags.id，不再依赖旧表）；废弃的 `category_id` 列保持原样（仍有查询读取占位）
+/// - 删除 `projects` 与 `task_categories` 旧表
+fn migrate_v108_to_v109(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v108 -> v109 (projects 合并进 tags)");
+
+    // 迁移期间关闭外键校验：tasks.project_id 要重映射到 tags.id（旧 FK 仍指向 projects），
+    // 且随后要重建 tasks 表。全流程结束后恢复 ON。
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+
+    // 1) tags 扩展列（幂等）
+    let tag_cols = list_columns(conn, "tags")?;
+    for (col, ddl) in [
+        ("kind", "ALTER TABLE tags ADD COLUMN kind TEXT NOT NULL DEFAULT 'tag';"),
+        ("description", "ALTER TABLE tags ADD COLUMN description TEXT;"),
+        ("start_date", "ALTER TABLE tags ADD COLUMN start_date TEXT;"),
+        ("end_date", "ALTER TABLE tags ADD COLUMN end_date TEXT;"),
+        ("archived", "ALTER TABLE tags ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;"),
+        ("is_deleted", "ALTER TABLE tags ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;"),
+        ("updated_at", "ALTER TABLE tags ADD COLUMN updated_at TEXT;"),
+        ("stable_uuid", "ALTER TABLE tags ADD COLUMN stable_uuid TEXT;"),
+    ] {
+        if !tag_cols.iter().any(|c| c == col) {
+            conn.execute_batch(ddl)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tags_kind ON tags(kind);
+         CREATE INDEX IF NOT EXISTS idx_tags_stable_uuid
+            ON tags(stable_uuid) WHERE stable_uuid IS NOT NULL;",
+    )?;
+
+    // 2) projects → tags(kind='project')
+    let has_projects: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_projects {
+        struct OldProj {
+            id: i64,
+            name: String,
+            description: Option<String>,
+            color: String,
+            start_date: Option<String>,
+            end_date: Option<String>,
+            archived: i32,
+            sort_order: i32,
+            created_at: String,
+            updated_at: String,
+            stable_uuid: Option<String>,
+            is_deleted: i32,
+        }
+        let mut projs: Vec<OldProj> = Vec::new();
+        {
+            let pcols = list_columns(conn, "projects")?;
+            if pcols.iter().any(|c| c == "is_deleted") {
+                let mut stmt = conn.prepare(
+                    "SELECT id, name, description, color, start_date, end_date, archived,
+                            sort_order, created_at, updated_at, stable_uuid, is_deleted
+                     FROM projects ORDER BY id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(OldProj {
+                        id: row.get(0)?,
+                        name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        description: row.get(2)?,
+                        color: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        start_date: row.get(4)?,
+                        end_date: row.get(5)?,
+                        archived: row.get::<_, Option<i32>>(6)?.unwrap_or(0),
+                        sort_order: row.get::<_, Option<i32>>(7)?.unwrap_or(0),
+                        created_at: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                        updated_at: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        stable_uuid: row.get(10)?,
+                        is_deleted: row.get::<_, Option<i32>>(11)?.unwrap_or(0),
+                    })
+                })?;
+                for r in rows {
+                    projs.push(r?);
+                }
+            }
+        }
+        let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        for p in &projs {
+            let name = p.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let existing: Option<(i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, color FROM tags WHERE name = ?1",
+                    [name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let color = {
+                let t = p.color.trim();
+                if t.is_empty() { "#1677ff" } else { t }
+            };
+            let updated_at = {
+                let t = p.updated_at.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
+            let tag_id = match existing {
+                Some((tid, tcolor)) => {
+                    // 同名标签升级为项目：保留标签已有颜色/关联，补齐项目专属字段
+                    conn.execute(
+                        "UPDATE tags SET kind = 'project',
+                            description = COALESCE(description, ?2),
+                            start_date = ?3, end_date = ?4,
+                            archived = ?5, is_deleted = ?6,
+                            updated_at = COALESCE(?7, updated_at),
+                            stable_uuid = COALESCE(stable_uuid, ?8),
+                            color = COALESCE(color, ?9)
+                         WHERE id = ?1",
+                        rusqlite::params![
+                            tid,
+                            p.description,
+                            p.start_date,
+                            p.end_date,
+                            p.archived,
+                            p.is_deleted,
+                            updated_at,
+                            p.stable_uuid,
+                            color,
+                        ],
+                    )?;
+                    let _ = tcolor;
+                    tid
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO tags (name, color, icon, sort_order, created_at,
+                                           kind, description, start_date, end_date, archived,
+                                           is_deleted, updated_at, stable_uuid)
+                         VALUES (?1, ?2, NULL, ?3,
+                                 COALESCE(NULLIF(?4, ''), datetime('now','localtime')),
+                                 'project', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        rusqlite::params![
+                            name,
+                            color,
+                            p.sort_order,
+                            p.created_at,
+                            p.description,
+                            p.start_date,
+                            p.end_date,
+                            p.archived,
+                            p.is_deleted,
+                            updated_at,
+                            p.stable_uuid,
+                        ],
+                    )?;
+                    conn.last_insert_rowid()
+                }
+            };
+            id_map.insert(p.id, tag_id);
+        }
+        // 3) 任务归属：旧 project id → 新 tag id
+        {
+            let mut stmt =
+                conn.prepare("SELECT id, project_id FROM tasks WHERE project_id IS NOT NULL")?;
+            let pairs = stmt
+                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (task_id, old_pid) in pairs {
+                match id_map.get(&old_pid).copied() {
+                    Some(new_id) => {
+                        conn.execute(
+                            "UPDATE tasks SET project_id = ?1 WHERE id = ?2",
+                            rusqlite::params![new_id, task_id],
+                        )?;
+                    }
+                    None => {
+                        conn.execute(
+                            "UPDATE tasks SET project_id = NULL WHERE id = ?1",
+                            rusqlite::params![task_id],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) 重建 tasks：去掉项目外键（逻辑指向 tags.id）
+    let rebuild = conn.execute_batch(
+        "CREATE TABLE tasks_new (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            title                 TEXT NOT NULL,
+            description           TEXT,
+            priority              INTEGER NOT NULL DEFAULT 1,
+            important             INTEGER NOT NULL DEFAULT 0,
+            status                INTEGER NOT NULL DEFAULT 0,
+            due_date              TEXT,
+            completed_at          TEXT,
+            created_at            TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            updated_at            TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            remind_before_minutes INTEGER,
+            reminded_at           TEXT,
+            repeat_kind           TEXT NOT NULL DEFAULT 'none',
+            repeat_interval       INTEGER NOT NULL DEFAULT 1,
+            repeat_weekdays       TEXT,
+            repeat_until          TEXT,
+            repeat_count          INTEGER,
+            repeat_done_count     INTEGER NOT NULL DEFAULT 0,
+            source_batch_id       TEXT,
+            category_id           INTEGER,
+            parent_task_id        INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            kanban_stage          TEXT NOT NULL DEFAULT 'todo',
+            project_id            INTEGER,
+            start_date            TEXT,
+            stable_uuid           TEXT,
+            is_deleted            INTEGER NOT NULL DEFAULT 0,
+            snooze_until          TEXT
+        );
+        INSERT INTO tasks_new (
+            id, title, description, priority, important, status, due_date, completed_at,
+            created_at, updated_at, remind_before_minutes, reminded_at, repeat_kind,
+            repeat_interval, repeat_weekdays, repeat_until, repeat_count, repeat_done_count,
+            source_batch_id, category_id, parent_task_id, kanban_stage, project_id, start_date,
+            stable_uuid, is_deleted, snooze_until
+        )
+        SELECT id, title, description, priority, important, status, due_date, completed_at,
+               created_at, updated_at, remind_before_minutes, reminded_at, repeat_kind,
+               repeat_interval, repeat_weekdays, repeat_until, repeat_count, repeat_done_count,
+               source_batch_id, category_id, parent_task_id, kanban_stage, project_id, start_date,
+               stable_uuid, is_deleted, snooze_until
+        FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_new RENAME TO tasks;
+        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+        CREATE INDEX IF NOT EXISTS idx_tasks_due_date ON tasks(due_date);
+        CREATE INDEX IF NOT EXISTS idx_tasks_priority ON tasks(priority);
+        CREATE INDEX IF NOT EXISTS idx_tasks_source_batch
+            ON tasks(source_batch_id) WHERE source_batch_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_tasks_parent
+            ON tasks(parent_task_id) WHERE parent_task_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_tasks_kanban_stage ON tasks(kanban_stage);
+        CREATE INDEX IF NOT EXISTS idx_tasks_project
+            ON tasks(project_id) WHERE project_id IS NOT NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_stable_uuid
+            ON tasks(stable_uuid) WHERE stable_uuid IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_tasks_is_deleted ON tasks(is_deleted);
+        DROP TABLE IF EXISTS projects;
+        DROP TABLE IF EXISTS task_categories;",
+    );
+    // 无论重建成败都要恢复外键开关；失败则向上返回
+    let restore = conn.pragma_update(None, "foreign_keys", "ON");
+    rebuild?;
+    restore?;
+
+    set_version(conn, 109)?;
     Ok(())
 }
 

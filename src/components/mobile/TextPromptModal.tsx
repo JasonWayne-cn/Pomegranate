@@ -1,90 +1,65 @@
-import { useEffect, useRef, useState } from "react";
-import { MSheet } from "./MSheet";
+import { useEffect, useState } from "react";
+import { Input, Modal } from "antd";
 
 /**
- * 移动端单行文本输入面板。
- *
- * 替代 `window.prompt`（Android WebView 里样式突兀、可被环境禁用、无法校验）。
- * 用于：新建子任务、新建标签名等「一句话输入」场景。
+ * 手机端单行输入弹窗：新建文件夹 / 重命名等。
+ * 取代 window.prompt —— 系统弹框在安卓 WebView 里样式割裂，也没法预填、没法限长。
+ * 空值不能提交；Enter 直接提交；打开时自动聚焦并全选预填内容。
  */
-export interface TextPromptModalProps {
+interface Props {
   open: boolean;
   title: string;
-  placeholder?: string;
   initialValue?: string;
+  placeholder?: string;
+  okText?: string;
   maxLength?: number;
-  confirmText?: string;
+  onOk: (value: string) => Promise<void> | void;
   onClose: () => void;
-  onSubmit: (value: string) => void | Promise<void>;
 }
 
-export function TextPromptModal({
-  open,
-  title,
-  placeholder,
-  initialValue = "",
-  maxLength = 80,
-  confirmText = "确定",
-  onClose,
-  onSubmit,
-}: TextPromptModalProps) {
+export function TextPromptModal({ open, title, initialValue = "", placeholder, okText = "确定", maxLength = 100, onOk, onClose }: Props) {
   const [value, setValue] = useState(initialValue);
-  const [submitting, setSubmitting] = useState(false);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
-    setValue(initialValue);
-    setSubmitting(false);
-    // 等入场动画结束再 focus，否则部分 Android WebView 拉不起键盘
-    const t = window.setTimeout(() => inputRef.current?.focus(), 140);
-    return () => window.clearTimeout(t);
+    if (open) setValue(initialValue);
   }, [open, initialValue]);
 
   async function submit() {
     const v = value.trim();
-    if (!v || submitting) return;
-    setSubmitting(true);
+    if (!v || busy) return;
+    setBusy(true);
     try {
-      await onSubmit(v);
+      await onOk(v);
       onClose();
     } finally {
-      setSubmitting(false);
+      setBusy(false);
     }
   }
 
   return (
-    <MSheet open={open} title={title} onClose={onClose} keyboardAware maxHeight="55vh">
-      <div className="px-4 pb-3">
-        <input
-          ref={inputRef}
-          value={value}
-          maxLength={maxLength}
-          onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") void submit();
-          }}
-          placeholder={placeholder}
-          className="w-full rounded-xl bg-[var(--m-well)] px-4 py-3 text-base text-[var(--m-ink-1)] outline-none placeholder:text-[var(--m-ink-3)]"
-        />
-      </div>
-      <div className="flex gap-3 px-4 pb-3">
-        <button
-          onClick={onClose}
-          className="flex-1 rounded-xl bg-[var(--m-well)] text-base font-medium text-[var(--m-ink-2)] active:opacity-70"
-          style={{ minHeight: 48 }}
-        >
-          取消
-        </button>
-        <button
-          onClick={() => void submit()}
-          disabled={!value.trim() || submitting}
-          className="flex-[2] rounded-xl bg-[var(--m-primary)] text-base font-medium text-[var(--m-on-primary)] active:opacity-80 disabled:opacity-40"
-          style={{ minHeight: 48 }}
-        >
-          {confirmText}
-        </button>
-      </div>
-    </MSheet>
+    <Modal
+      open={open}
+      title={title}
+      okText={okText}
+      cancelText="取消"
+      onOk={submit}
+      onCancel={onClose}
+      okButtonProps={{ disabled: !value.trim(), loading: busy }}
+      destroyOnHidden
+      centered
+    >
+      <Input
+        autoFocus
+        value={value}
+        maxLength={maxLength}
+        placeholder={placeholder}
+        onChange={(e) => setValue(e.target.value)}
+        onFocus={(e) => e.target.select()}
+        onPressEnter={submit}
+        // 16px：iOS 输入框字号小于 16 会在聚焦时自动放大页面
+        style={{ fontSize: 16 }}
+      />
+    </Modal>
   );
 }

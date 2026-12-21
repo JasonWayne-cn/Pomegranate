@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef, startTransition, type ReactNode } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import {
   Table,
@@ -72,6 +73,7 @@ import {
   mountApi,
   pdfApi,
   searchApi,
+  noteTaskApi,
 } from "@/lib/api";
 import { highlightSnippet, highlightText } from "@/lib/highlight";
 import { importWordFiles } from "@/lib/wordImport";
@@ -99,7 +101,8 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { useTabsStore } from "@/store/tabs";
 import { useAppStore } from "@/store";
-import { stripHtml, relativeTime } from "@/lib/utils";
+import { relativeTime } from "@/lib/utils";
+import { notePreviewText } from "@/lib/notePreview";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { FolderCreateButton } from "@/components/FolderCreateButton";
 import { NewNoteButton } from "@/components/NewNoteButton";
@@ -107,6 +110,7 @@ import { createBlankAndOpen } from "@/lib/noteCreator";
 import { startAiChatWithNotes } from "@/lib/aiAttach";
 import { officePathForNote } from "@/lib/office/resolveOffice";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
+import { NoteDocTasksPopover } from "@/components/tasks/NoteDocTasksPopover";
 import { parseMindMap } from "@/components/mindmap/tree";
 import { ArchifyAnalysisBadge } from "@/components/notes/ArchifyAnalysisBadge";
 import { detectArchifyBlocks } from "@/lib/archifyAnalysis";
@@ -150,14 +154,15 @@ const NOTE_FILE_FILTERS = [
 
 const NOTE_FILE_FILTER_VALUES = NOTE_FILE_FILTERS.map((f) => f.value);
 
-type SortMode = "default" | "custom" | "created" | "title";
+type SortMode = "default" | "custom" | "created" | "title" | "tasks";
 
-/** 每种排序模式的自然方向：标题升序、时间降序（最新在前）、自定义升序 */
+/** 每种排序模式的自然方向：标题升序、时间降序（最新在前）、自定义升序、按任务未完成数降序 */
 const SORT_DEFAULT_DESC: Record<SortMode, boolean> = {
   title: false,
   default: true,
   created: true,
   custom: false,
+  tasks: true,
 };
 
 /** 源文件类型 → 列表「类型」列文案 */
@@ -783,6 +788,12 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   });
   const [loading, setLoading] = useState(false);
   /** 当前页文档的 LLM 抽取状态（note_id -> status；未抽取的不在 map 中） */
+  /** 文档任务统计（完成任务数 / 总任务数）；正文 `- [ ]` 不落库，按 note_id 聚合一次全量扫描 */
+  const [noteTaskStats, setNoteTaskStats] = useState<
+    Record<number, { done: number; total: number }>
+  >({});
+  /** 弹出层里勾选任务后触发统计刷新 */
+  const [noteTaskStatsTick, setNoteTaskStatsTick] = useState(0);
   const [llmStatusMap, setLlmStatusMap] = useState<Record<number, LlmExtractionStatus>>({});
   /** 当前页文档的 Archify 适用性分析状态（仅已分析过的在 map 中） */
   const [archifyStatusMap, setArchifyStatusMap] = useState<
@@ -1218,6 +1229,43 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     loadNotes(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notesRefreshTick, active]);
+
+  // 文档任务统计：一次扫全量笔记任务按 note_id 汇总「完成/总数」；
+  // 文档保存 / 任务勾选（note:updated）后防抖刷新
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      noteTaskApi
+        .list(true)
+        .then((list) => {
+          if (cancelled) return;
+          const map: Record<number, { done: number; total: number }> = {};
+          for (const t of list) {
+            const cur = map[t.note_id] ?? { done: 0, total: 0 };
+            cur.total += 1;
+            if (t.checked) cur.done += 1;
+            map[t.note_id] = cur;
+          }
+          setNoteTaskStats(map);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    listen("note:updated", () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(refresh, 800);
+    })
+      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [active, notesRefreshTick, noteTaskStatsTick]);
 
   // 列表内全文检索：复用全局 search_notes（FTS5），按当前文件夹 / 未分类限定范围。
   // 仅 searchMode = fulltext 时启用；防抖 300ms；清空关键词恢复普通分页列表。
@@ -1982,6 +2030,53 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         },
       },
       {
+        title: "任务",
+        key: "note_tasks",
+        width: 64,
+        align: "center" as const,
+        render: (_: unknown, record: Note) => {
+          const st = noteTaskStats[record.id];
+          const done = st?.done ?? 0;
+          const total = st?.total ?? 0;
+          if (total === 0) {
+            // 无任务：蓝色
+            return (
+              <span style={{ color: token.colorPrimary, fontSize: 12 }}>
+                0/0
+              </span>
+            );
+          }
+          const openCount = total - done;
+          return (
+            <NoteDocTasksPopover
+              noteId={record.id}
+              noteTitle={record.title}
+              onChanged={() => setNoteTaskStatsTick((n) => n + 1)}
+            >
+              <Tooltip
+                title={`已完成 ${done} 条 / 共 ${total} 条任务，未完成 ${openCount} 条；点击查看该文档的任务列表`}
+              >
+                <span
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    fontSize: 12,
+                    fontVariantNumeric: "tabular-nums",
+                    // 有未完成 → 红色；全部完成 → 绿色
+                    color:
+                      openCount > 0 ? token.colorError : token.colorSuccess,
+                    cursor: "pointer",
+                    textDecoration: "underline dotted",
+                    textUnderlineOffset: 2,
+                  }}
+                >
+                  {done}/{total}
+                </span>
+              </Tooltip>
+            </NoteDocTasksPopover>
+          );
+        },
+      },
+      {
         title: "图谱",
         key: "llm_graph",
         width: 76,
@@ -2112,17 +2207,18 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         ),
       },
     ],
-    [navigate, token.colorWarning, token.colorSuccess, token.colorTextQuaternary, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, llmStatusMap, archifyStatusMap, savedDiagramCountMap],
+    [navigate, token.colorWarning, token.colorError, token.colorSuccess, token.colorTextQuaternary, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, llmStatusMap, archifyStatusMap, savedDiagramCountMap, noteTaskStats],
   );
 
   // 时间线分组（缓存）
   const dateGroups = useMemo(() => groupByDate(data.items), [data.items]);
 
-  // 文档纯文本预览（缓存：仅当 data.items 变化才重算 stripHtml，避免每次 render 都跑）
+  // 文档纯文本预览（缓存：仅当 data.items 变化才重算，避免每次 render 都跑）
+  // 用 notePreviewText 而非 stripHtml：剥掉 Markdown / 双链 / 白板 JSON 等语法噪声
   const notePreviews = useMemo(() => {
     const map = new Map<number, string>();
     for (const n of data.items) {
-      map.set(n.id, n.content ? stripHtml(n.content) : "");
+      map.set(n.id, notePreviewText(n.content, { title: n.title, noteType: n.note_type }));
     }
     return map;
   }, [data.items]);
@@ -2299,6 +2395,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
               label: (
                 <Tooltip title="自定义排序（列表视图可上下拖拽调整顺序）">
                   <span>自定义</span>
+                </Tooltip>
+              ),
+            },
+            {
+              value: "tasks",
+              label: (
+                <Tooltip title="按未完成任务数量排序">
+                  <span>任务</span>
                 </Tooltip>
               ),
             },

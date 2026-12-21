@@ -786,8 +786,8 @@ export interface NoteQuery {
   uncategorized?: boolean;
   /** true 时点父文件夹连同所有子孙文件夹的文档一起返回（默认 true，符合"文件夹=容器"直觉） */
   include_descendants?: boolean;
-  /** 排序模式：默认按 is_pinned DESC, updated_at DESC */
-  sort_by?: "default" | "custom" | "created" | "title";
+  /** 排序模式：默认按 is_pinned DESC, updated_at DESC；"tasks" = 按未完成任务数 */
+  sort_by?: "default" | "custom" | "created" | "title" | "tasks";
   /** 排序方向：true = 倒序；省略时标题升序、时间降序、自定义升序 */
   sort_desc?: boolean;
   /** 是否包含外部二进制文档（PDF/Word/Excel）；文档树传 true */
@@ -849,6 +849,12 @@ export interface Tag {
   note_count: number;
   /** 父标签 id，null = 顶层。v39 schema 引入的树形层级 */
   parent_id: number | null;
+  /** v109：'tag' 普通标签 / 'project' 项目类标签（待办项目已并入统一标签） */
+  kind?: "tag" | "project";
+  description?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  archived?: boolean;
 }
 
 /** 文档列表「标签」列用的轻量标签（不含 note_count），与 Rust `NoteTagBrief` 对齐 */
@@ -2073,6 +2079,8 @@ export interface DailyEntry {
   /** YYYY-MM-DD */
   daily_date: string;
   updated_at: string;
+  /** 正文字数（notes.word_count）；加密日记为 0 */
+  word_count: number;
 }
 
 // ─── 写作趋势 ─────────────────────────────────
@@ -2311,8 +2319,8 @@ export interface Task {
   repeat_done_count: number;
   /** AI 智能规划批次 ID（手动创建为 null） */
   source_batch_id: string | null;
-  /** 一级分类 ID；null = 未分类 */
-  category_id: number | null;
+  /** 标签 ID 列表（v108 起与文档标签共用 tags 表；旧「分类」已合并至此）；空 = 未分类 */
+  tag_ids: number[];
   /** 父任务 ID；null = 主任务，非 null = 子任务 */
   parent_task_id: number | null;
   /** 已完成子任务数（仅主任务有意义；子任务恒为 0） */
@@ -2430,8 +2438,8 @@ export interface CreateTaskInput {
   repeat_count?: number | null;
   /** AI 智能规划批次 ID（同次生成共享一个 UUID，可一键撤销整批） */
   source_batch_id?: string | null;
-  /** 一级分类 ID；不传或 null = 未分类 */
-  category_id?: number | null;
+  /** 标签 ID 列表（v108 起与文档标签共用 tags 表）；不传 = 无标签 */
+  tag_ids?: number[];
   /** 父任务 ID；传则创建为该任务的子任务，不传 = 创建主任务 */
   parent_task_id?: number | null;
   /** 所属项目 ID（v41 引入）；不传或 null = 无项目 */
@@ -2457,10 +2465,8 @@ export interface UpdateTaskInput {
   clear_repeat_until?: boolean;
   repeat_count?: number | null;
   clear_repeat_count?: boolean;
-  /** 改分类；不传 = 不动 */
-  category_id?: number | null;
-  /** 传 true 显式清空，落到"未分类" */
-  clear_category_id?: boolean;
+  /** 整体替换任务的标签；不传 = 不动，空数组 = 清空（落到未分类） */
+  tag_ids?: number[];
   /** 改所属项目；不传 = 不动 */
   project_id?: number | null;
   /** 传 true 显式清空 project_id（落到"无项目"） */
@@ -2475,15 +2481,19 @@ export interface TaskQuery {
   status?: TaskStatus;
   keyword?: string;
   priority?: TaskPriority;
-  /** 某个分类（与 uncategorized 互斥，category_id 优先） */
-  category_id?: number | null;
-  /** true 时只看 category_id IS NULL 的任务 */
-  uncategorized?: boolean;
+  /** 某个标签（含其所有子孙标签）过滤 */
+  tag_id?: number | null;
+  /** true 时只看没有任何标签的任务（"未分类"） */
+  untagged?: boolean;
+  /** 日记页「当天待办」：'YYYY-MM-DD'，截止在这天或这天完成的待办（不含已放弃） */
+  day?: string;
+  /** 配合 day：再带上截止早于这天、仍未完成的 */
+  include_overdue?: boolean;
 }
 
-// ─── 笔记任务 ─────────────────────────────────
+// ─── 文档任务（正文 - [ ] / - [x] 汇总） ─────────
 
-/** 笔记正文里的一条 Markdown 任务（Rust services::note_tasks::NoteTask） */
+/** 文档正文里的一条 Markdown 任务（Rust services::note_tasks::NoteTask） */
 export interface NoteTask {
   note_id: number;
   note_title: string;
@@ -2503,41 +2513,7 @@ export interface NoteTaskToggleResult {
   writeback: WriteBackResult | null;
 }
 
-// ─── 待办分类 ─────────────────────────────────
-
-export interface TaskCategory {
-  id: number;
-  name: string;
-  /** 圆点颜色，如 "#1677ff" */
-  color: string;
-  /** 可选 emoji 或 lucide 图标名 */
-  icon: string | null;
-  sort_order: number;
-  created_at: string;
-  /** 父分类 id（v66 多级分类）；null = 顶层 */
-  parent_id?: number | null;
-}
-
-export interface CreateTaskCategoryInput {
-  name: string;
-  color?: string | null;
-  icon?: string | null;
-  sort_order?: number | null;
-  /** 父分类 id；缺省 = 顶层 */
-  parent_id?: number | null;
-}
-
-export interface UpdateTaskCategoryInput {
-  name?: string;
-  color?: string;
-  icon?: string | null;
-  clear_icon?: boolean;
-  sort_order?: number;
-  /** 移到某个父分类下 */
-  parent_id?: number;
-  /** true = 移到顶层 */
-  clear_parent?: boolean;
-}
+// ─── 待办分类（v108 已合并进文档「标签」tags 表，使用 Tag 类型 + tagApi） ───
 
 export interface TaskStats {
   totalTodo: number;
@@ -2761,6 +2737,10 @@ export interface SyncPullResult {
    * 旧后端无此字段 → undefined，按 0 处理。
    */
   encryptedSkipped?: number;
+  /** 远端要求删除但数量异常大而暂停的文档数；>0 时问用户确认后带 allowMassDelete 再拉一次 */
+  deletionsHeld?: number;
+  /** 拉取前本机未删除的文档数 */
+  localNotes?: number;
   errors: string[];
 }
 
@@ -2839,6 +2819,8 @@ export interface ResolvedDataDir {
   source: DataDirSource;
   /** 指针文件里写的路径（可能与 current 不一致：env 临时覆盖时；portable 模式下为 null） */
   pendingDir: string | null;
+  /** 指针指向的目录不存在时回落默认目录，并在此返回丢失的路径 */
+  missingDir?: string | null;
 }
 
 /** 启动期数据库恢复提示 */
@@ -3098,7 +3080,7 @@ export interface CardStats {
 
 /** 插件可见的任务过滤条件 */
 export interface PluginTaskFilter {
-  categoryId?: number | null;
+  tagId?: number | null;
   status?: 'pending' | 'completed' | 'archived';
   parentTaskId?: number | null;
   dueBefore?: string;
@@ -3117,7 +3099,7 @@ export interface PluginTaskView {
   important: boolean;
   dueAt: string | null;
   remindBeforeMinutes: number | null;
-  categoryId: number | null;
+  tagIds: number[];
   parentTaskId: number | null;
   createdAt: string;
   updatedAt: string;
@@ -3142,7 +3124,7 @@ export interface PluginCreateTaskInput {
   important?: boolean;
   dueAt?: string | null;
   remindBeforeMinutes?: number | null;
-  categoryId?: number | null;
+  tagIds?: number[];
   parentTaskId?: number | null;
 }
 
@@ -3215,10 +3197,9 @@ export interface PluginUpdateTaskInput {
   important?: boolean;
   dueAt?: string | null;
   remindBeforeMinutes?: number | null;
-  categoryId?: number | null;
+  tagIds?: number[];
   clearDueAt?: boolean;
   clearRemindBeforeMinutes?: boolean;
-  clearCategoryId?: boolean;
 }
 
 // ─── 项目文件夹会话 ─────────────────────────────────
@@ -3736,4 +3717,27 @@ export interface TaskWidgetPatch {
   layer?: TaskWidgetLayer;
   showDone?: boolean;
   edgeHide?: boolean;
+}
+
+// ─── AI 导入请求（AI 调 request_import 工具 → 前端弹窗确认） ─────
+
+export interface AiImportRequest {
+  requestId: string;
+  conversationId: number;
+  /** 本地绝对路径（文件夹或单个 .md 文件） */
+  path: string;
+  isDir: boolean;
+  /** 导入到哪个文件夹；null = 根目录 */
+  folderId: number | null;
+}
+
+/** 回传给 `ai_resolve_import` 的处理结果，与 Rust `ai_import::ImportOutcome` 对齐 */
+export interface AiImportOutcome {
+  status: "done" | "cancelled" | "error";
+  imported?: number;
+  duplicated?: number;
+  skipped?: number;
+  noteIds?: number[];
+  errors?: string[];
+  message?: string;
 }

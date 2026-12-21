@@ -157,10 +157,8 @@ const TEXT_TARGETS: &[(&str, &str, &[&str])] = &[
         ],
     ),
     ("folders", "id", &["name", "created_at", "updated_at"]),
-    ("tags", "id", &["name", "created_at"]),
+    ("tags", "id", &["name", "color", "icon", "created_at", "description", "start_date", "end_date", "updated_at", "stable_uuid"]),
     ("tasks", "id", &["title", "note", "created_at", "updated_at"]),
-    ("projects", "id", &["name", "description", "created_at", "updated_at"]),
-    ("task_categories", "id", &["name", "color", "icon", "created_at"]),
     ("app_config", "rowid", &["key", "value"]),
 ];
 

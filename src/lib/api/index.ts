@@ -75,6 +75,7 @@ import type {
   VerifyOutcome,
   AiConversation,
   AiMessage,
+  AiImportOutcome,
   ImportConflictPolicy,
   ImportResult,
   MarkdownFilePreview,
@@ -118,9 +119,6 @@ import type {
   TaskQuery,
   TaskStats,
   TaskSearchHit,
-  TaskCategory,
-  CreateTaskCategoryInput,
-  UpdateTaskCategoryInput,
   Project,
   CreateProjectInput,
   UpdateProjectInput,
@@ -826,6 +824,9 @@ export const folderApi = {
   cleanupEmpty: (ids: number[]) =>
     invoke<{ deleted: number }>("cleanup_empty_folders", { ids }),
   list: () => invoke<Folder[]>("list_folders"),
+  /** 按时间给某层文件夹排一次序（mode: "updated" / "created"），返回排好的 id 列表 */
+  sortChildrenByTime: (parentId: number | null, mode: "updated" | "created") =>
+    invoke<number[]>("sort_child_folders", { parentId, mode }),
   move: (id: number, newParentId: number | null) =>
     invoke<void>("move_folder", { id, newParentId }),
   reorder: (orderedIds: number[]) =>
@@ -905,6 +906,9 @@ export const linkApi = {
     invoke<void>("sync_note_links", { sourceId, targetIds }),
   getBacklinks: (noteId: number) =>
     invoke<NoteLink[]>("get_backlinks", { noteId }),
+  /** 批量入链数 [[noteId, 入链数], ...]（文档列表「链入 N」用） */
+  getBacklinkCounts: (noteIds: number[]) =>
+    invoke<[number, number][]>("get_backlink_counts", { noteIds }),
   /** 出链 + 入链 + 断链一次取回（编辑器底部链接状态条用，避免打三次 IPC） */
   getLinkSummary: (noteId: number) =>
     invoke<NoteLinkSummary>("get_note_link_summary", { noteId }),
@@ -1199,6 +1203,12 @@ export const aiChatApi = {
   /** 置顶 / 取消置顶会话 */
   pinConversation: (id: number, pinned: boolean) =>
     invoke<void>("pin_ai_conversation", { id, pinned }),
+  /** 置顶 / 取消置顶会话（KB v4 命名） */
+  setPinned: (id: number, pinned: boolean) =>
+    invoke<void>("pin_ai_conversation", { id, pinned }),
+  /** 整个会话导出为 Markdown 文本 */
+  getConversationMarkdown: (conversationId: number) =>
+    invoke<string>("get_ai_conversation_markdown", { conversationId }),
   /** 克隆会话（复制全部消息） */
   cloneConversation: (id: number) =>
     invoke<AiConversation>("clone_ai_conversation", { id }),
@@ -1341,6 +1351,12 @@ export const aiAttachmentApi = {
 };
 
 /** 导入 API */
+/** AI 导入请求 API：前端回传用户确认结果，唤醒挂起中的 request_import 工具调用 */
+export const aiImportApi = {
+  resolve: (requestId: string, outcome: AiImportOutcome) =>
+    invoke<void>("ai_resolve_import", { requestId, outcome }),
+};
+
 export const importApi = {
   /**
    * 扫描文件夹，返回每个 .md 文件的分桶结果（new / path / fuzzy）。
@@ -1740,6 +1756,11 @@ export const videoApi = {
     invoke<void>("delete_note_videos", { noteId }),
   /** 获取视频存储目录（设置页"打开目录"用） */
   getVideosDir: () => invoke<string>("get_videos_dir"),
+  /** 探测视频编码（只读文件头，判断当前平台是否需要转 H.264） */
+  probe: (rel: string) =>
+    invoke<{ codec: string | null; needsTranscode: boolean }>("probe_video", { rel }),
+  /** 把 HEVC 视频转成 H.264，返回新文件相对路径 */
+  transcode: (rel: string) => invoke<string>("transcode_video", { rel }),
 };
 
 /** 模板 API */
@@ -1889,8 +1910,8 @@ export const syncApi = {
   webdavTest: (url: string, username: string, password: string) =>
     invoke<void>("sync_webdav_test", { url, username, password }),
   /** 推送到 WebDAV。backupPassword 非空时上传加密包（kb-sync-<host>.zip.enc） */
-  webdavPush: (scope: SyncScope, config: WebDavConfig, backupPassword?: string) =>
-    invoke<SyncResult>("sync_webdav_push", { scope, config, backupPassword }),
+  webdavPush: (scope: SyncScope, config: WebDavConfig, backupPassword?: string, force?: boolean) =>
+    invoke<SyncResult>("sync_webdav_push", { scope, config, backupPassword, force: force ?? false }),
   /** 从 WebDAV 拉取。云端是加密包时需提供 backupPassword */
   webdavPull: (
     mode: SyncImportMode,
@@ -1974,7 +1995,8 @@ export const syncV1Api = {
   readRemoteManifest: (id: number) =>
     invoke<SyncManifestV1 | null>("sync_v1_read_remote_manifest", { id }),
   push: (id: number) => invoke<SyncPushResult>("sync_v1_push", { id }),
-  pull: (id: number) => invoke<SyncPullResult>("sync_v1_pull", { id }),
+  pull: (id: number, allowMassDelete?: boolean) =>
+    invoke<SyncPullResult>("sync_v1_pull", { id, allowMassDelete: allowMassDelete ?? false }),
   /** 后台同步：立即返回，先拉后推在后台跑，完成/失败通过 sync_v1:auto-triggered 事件回报 */
   triggerBackgroundSync: (id: number) =>
     invoke<void>("sync_v1_trigger_background_sync", { id }),
@@ -2034,6 +2056,9 @@ export const dataDirApi = {
   getDbRecoveryNotice: () =>
     invoke<DbRecoveryNotice | null>("get_db_recovery_notice"),
   clearDbRecoveryNotice: () => invoke<void>("clear_db_recovery_notice"),
+  /** 默认目录空库时是否该问「之前有数据吗」（只问一次） */
+  getFirstRunHint: () => invoke<boolean>("get_first_run_data_hint"),
+  dismissFirstRunHint: () => invoke<void>("dismiss_first_run_data_hint"),
 };
 
 /** 待办任务 API */
@@ -2200,17 +2225,6 @@ export const asrApi = {
   localModelDownload: () => invoke<void>("asr_local_model_download"),
   /** 删除本地引擎与模型 */
   localModelRemove: () => invoke<boolean>("asr_local_model_remove"),
-};
-
-/** 待办分类 API（一级扁平分类） */
-export const taskCategoryApi = {
-  list: () => invoke<TaskCategory[]>("list_task_categories"),
-  create: (input: CreateTaskCategoryInput) =>
-    invoke<number>("create_task_category", { input }),
-  update: (id: number, input: UpdateTaskCategoryInput) =>
-    invoke<boolean>("update_task_category", { id, input }),
-  /** 删除分类。任务的 category_id 会因 ON DELETE SET NULL 自动落到未分类 */
-  delete: (id: number) => invoke<boolean>("delete_task_category", { id }),
 };
 
 /** 任务执行会话 API */

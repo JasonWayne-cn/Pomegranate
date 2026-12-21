@@ -758,6 +758,76 @@ impl Database {
         // 置顶文档永远优先（is_pinned DESC），二级排序由 sort_by 决定。
         // 兜底全部带上 updated_at DESC 防止同值时顺序抖动。
         let mode = sort_by.unwrap_or("default");
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Note> {
+            Ok(Note {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                content: row.get(2)?,
+                folder_id: row.get(3)?,
+                is_daily: row.get::<_, i32>(4)? != 0,
+                daily_date: row.get(5)?,
+                is_pinned: row.get::<_, i32>(6)? != 0,
+                is_hidden: row.get::<_, i32>(7)? != 0,
+                is_encrypted: row.get::<_, i32>(8)? != 0,
+                word_count: row.get(9)?,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+                source_file_path: row.get(12)?,
+                source_file_type: row.get(13)?,
+                sort_order: row.get(14)?,
+                note_type: row.get(15)?,
+                is_scratch: row.get::<_, i32>(16)? != 0,
+            })
+        };
+        // 按「任务」排序（tasks）。任务不落库，只能在 Rust 侧扫正文解析：
+        // 拉出满足筛选条件的全部文档 → 按 `- [ ]`/`- [x]` 统计完成/未完成数 → 内存排序后分页。
+        // 倒序：未完成多的在前；正序：有任务的在前，完成任务数多的在前。
+        if mode == "tasks" {
+            let desc = sort_desc.unwrap_or(true);
+            let list_sql = format!(
+                "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+                 FROM notes {} ORDER BY is_pinned DESC, updated_at DESC",
+                where_clause,
+            );
+            let mut stmt = conn.prepare(&list_sql)?;
+            let mut all = stmt
+                .query_map(params_ref.as_slice(), map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            // 统计每篇文档的（未完成数, 已完成数）
+            let task_stats: std::collections::HashMap<i64, (usize, usize)> = all
+                .iter()
+                .map(|n| {
+                    let tasks = crate::services::note_tasks::parse_tasks(&n.content);
+                    let done = tasks.iter().filter(|t| t.checked).count();
+                    (n.id, (tasks.len() - done, done))
+                })
+                .collect();
+            all.sort_by(|a, b| {
+                let (au, ad) = task_stats.get(&a.id).copied().unwrap_or((0, 0));
+                let (bu, bd) = task_stats.get(&b.id).copied().unwrap_or((0, 0));
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| {
+                        if desc {
+                            // 倒序：未完成任务数量多的在前
+                            bu.cmp(&au)
+                        } else {
+                            // 正序：有任务的文档在前，完成任务数量多的在前
+                            (bu + bd > 0)
+                                .cmp(&(au + ad > 0))
+                                .then_with(|| bd.cmp(&ad))
+                        }
+                    })
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            let all_total = all.len();
+            let page_notes = all
+                .into_iter()
+                .skip(offset)
+                .take(page_size)
+                .collect::<Vec<_>>();
+            return Ok((page_notes, all_total));
+        }
         // 自然方向：标题升序，时间降序，自定义升序；None 时保持旧行为
         let desc = sort_desc.unwrap_or(matches!(mode, "default" | "created"));
         let dir = if desc { "DESC" } else { "ASC" };
@@ -792,27 +862,7 @@ impl Database {
 
         let mut stmt = conn.prepare(&data_sql)?;
         let notes = stmt
-            .query_map(all_params_ref.as_slice(), |row| {
-                Ok(Note {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    content: row.get(2)?,
-                    folder_id: row.get(3)?,
-                    is_daily: row.get::<_, i32>(4)? != 0,
-                    daily_date: row.get(5)?,
-                    is_pinned: row.get::<_, i32>(6)? != 0,
-                    is_hidden: row.get::<_, i32>(7)? != 0,
-                    is_encrypted: row.get::<_, i32>(8)? != 0,
-                    word_count: row.get(9)?,
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
-                    source_file_path: row.get(12)?,
-                    source_file_type: row.get(13)?,
-                    sort_order: row.get(14)?,
-                    note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
-                })
-            })?
+            .query_map(all_params_ref.as_slice(), map_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((notes, total))
@@ -1884,6 +1934,26 @@ impl Database {
     /// 通常 ~1k 级别，前端 group 开销可忽略）。
     ///
     /// 过滤：`is_daily=1 AND is_deleted=0 AND is_hidden=0`（隐藏日记走隐藏视图）。
+    /// 全部文档数（含回收站）—— 用来判断「这个库是不是空的」
+    pub fn count_all_notes(&self) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))?;
+        Ok(n as usize)
+    }
+
+    /// 全部待办数（含已删除）
+    pub fn count_all_tasks(&self) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))?;
+        Ok(n as usize)
+    }
+
     pub fn list_all_dailies(&self) -> Result<Vec<DailyEntry>, AppError> {
         let conn = self
             .conn
@@ -1891,7 +1961,7 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, title, daily_date, updated_at
+            "SELECT id, title, daily_date, updated_at, word_count
              FROM notes
              WHERE is_daily = 1 AND is_deleted = 0 AND is_hidden = 0
                    AND daily_date IS NOT NULL
@@ -1905,6 +1975,7 @@ impl Database {
                     title: row.get(1)?,
                     daily_date: row.get(2)?,
                     updated_at: row.get(3)?,
+                    word_count: row.get::<_, i64>(4)? as usize,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

@@ -143,9 +143,9 @@ mod tests {
     #[test]
     fn validate_rejects_non_pptx_extension() {
         let path = if cfg!(windows) {
-            r"C:\temp\deck.docx"
+            r"C:\temp\deck.txt"
         } else {
-            "/tmp/deck.docx"
+            "/tmp/deck.txt"
         };
         assert!(validate(path).is_err());
     }

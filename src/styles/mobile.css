@@ -1,123 +1,720 @@
 /* ═══════════════════════════════════════════════════════════
-   移动端 v4 令牌与工具类
+   手机端 v4 设计令牌（原型：docs/design/mobile-v4/index.html，任务：docs/tasks/mobile-v4-redesign-tasks.md）
 
-   原则：
-   - 真源仍是 themes.css 的 --kb-*（九套主题自动生效）；
-   - --m-* 只做移动语义别名，禁止页面直接写 slate/blue 等色板；
-   - 动画/工具类在此定义，避免 Tailwind 生成"幽灵类名"。
+   - 一律从 PC 主题变量 --kb-* 推出来，9 套主题手机端自动可用；手机页面不再写死颜色
+   - 定义在 :root 而不是 MobileLayout 根节点：任务详情 / AI 对话 / 同步是顶层路由，不在布局里面
+   - 统一 --m- 前缀、.m- 类名，桌面端不引用，零影响
+   - color-mix 需要 Android WebView 111+：每个用到的变量先写一个淡紫主题的固定值兜底，
+     老 WebView 不认 color-mix 时整条声明被丢弃，退回兜底值，不会出现透明 / 黑色
    ═══════════════════════════════════════════════════════════ */
 
 :root {
-  --m-page: var(--kb-bg-app);
-  --m-surface: var(--kb-bg-card);
-  --m-elevated: var(--kb-bg-elevated);
-  --m-well: var(--kb-bg-hover);
+  /* ── 顶部安全区 ── 所有让状态栏的地方都用它，别再直接写 env(safe-area-inset-top)：
+     旧版 Android WebView 的 env 只算刘海不算状态栏，澎湃 OS 3 上取到 0，页面头部压在状态栏上（用户反馈）。
+     --kb-native-sat 是原生层报的真实状态栏高度（src/lib/systemBars.ts），取较大者；桌面端两者都是 0 */
+  --kb-safe-top: max(env(safe-area-inset-top, 0px), var(--kb-native-sat, 0px));
 
-  --m-line: var(--kb-border);
-  --m-line-weak: var(--kb-border-card);
+  /* ── 底色 ── */
+  --m-page: var(--kb-bg-panel, #F6F3FD);
+  --m-surface: var(--kb-bg-raised, #FFFFFF);
+  --m-well: #F1EEF8;
+  /* 凹陷底（输入框、分段控件底槽、胶囊）：原来混在卡片白上，结果和页面底色几乎一样（#F5F3FC vs #F6F3FD），
+     放在页面上的分段控件底槽完全看不出来。改为混在页面底色上，淡紫下 ≈ 原型 #F1EEF8 */
+  --m-well: color-mix(in srgb, var(--kb-primary) 6%, var(--m-page));
 
-  --m-ink-1: var(--kb-text-primary);
-  --m-ink-2: var(--kb-text-secondary);
-  --m-ink-3: var(--kb-text-tertiary);
+  /* ── 文字：PC 的三级文字色里，tertiary 对比度不够正文用（淡紫白底 2.9:1），
+        手机端辅助文字一律用 secondary，tertiary 只给图标、分隔这类非文字元素 ── */
+  --m-ink: var(--kb-text-primary, #27233B);
+  --m-ink2: var(--kb-ink2, #4A4462);
+  --m-ink3: #6A6484;
+  --m-ink3: color-mix(in oklab, var(--kb-text-secondary) 86%, var(--kb-text-primary));
+  --m-ink4: #857F9F;
+  --m-ink4: color-mix(in oklab, var(--kb-text-tertiary) 50%, var(--kb-text-secondary));
+  --m-hair: var(--kb-border, rgba(110, 85, 200, 0.14));
 
-  --m-primary: var(--kb-primary);
-  --m-primary-soft: var(--kb-primary-light);
-  --m-primary-strong: color-mix(in srgb, var(--kb-primary) 78%, #000);
-  --m-on-primary: var(--kb-primary-contrast);
-  --m-accent: var(--kb-accent);
-  --m-accent-strong: color-mix(in srgb, var(--kb-accent) 78%, #000);
+  /* ── 主色：填充用主题原色；做文字时往正文色混一点 ——
+        亮色主题正文是深色 → 主色字变深；暗色主题正文是浅色 → 主色字变亮，两头都过 4.5:1 ── */
+  --m-accent: var(--kb-primary, #7C63DC);
+  --m-accent-ink: #6A50CE;
+  --m-accent-ink: color-mix(in oklab, var(--kb-primary) 70%, var(--kb-text-primary));
+  --m-accent-soft: rgba(124, 99, 220, 0.09);
+  --m-accent-soft: color-mix(in srgb, var(--kb-primary) 10%, transparent);
+  --m-accent-soft2: rgba(124, 99, 220, 0.15);
+  --m-accent-soft2: color-mix(in srgb, var(--kb-primary) 17%, transparent);
 
-  /* 主题化浅色底：用于图标胶囊 / 数据卡 */
-  --m-tint-primary: color-mix(in srgb, var(--kb-primary) 14%, var(--kb-bg-card));
-  --m-tint-accent: color-mix(in srgb, var(--kb-accent) 14%, var(--kb-bg-card));
+  /* ── 主按钮：主色往按钮字的反方向压一点，保证按钮字 ≥ 4.5:1。
+        默认白字 → 往黑混；香槟 / 琥珀是深色按钮字 → 往白混（见下方主题覆盖） ── */
+  --m-on-accent: var(--kb-on-primary, #FFFFFF);
+  --m-btn-deepen: #000000;
+  --m-btn-mix: 14%;
+  --m-btn: #6448D6;
+  --m-btn: color-mix(in oklab, var(--kb-primary), var(--m-btn-deepen) var(--m-btn-mix));
+  /* 主按钮 / FAB / 我发出的气泡 / 新建大卡：深渐变（原型「深渐变主按钮」，淡紫下为 #7A5FE2 → #6448D6 → #5B3FD0）。
+     以 --m-btn 为中段往浅、往深各推一点，9 套主题自动跟随；浅端仍压得住白字（≥ 4.5） */
+  --m-grad: linear-gradient(135deg, #7A5FE2 0%, #6448D6 55%, #5B3FD0 100%);
+  --m-grad: linear-gradient(135deg, color-mix(in oklab, var(--m-btn), #ffffff 10%) 0%, var(--m-btn) 55%, color-mix(in oklab, var(--m-btn), #000000 8%) 100%);
 
-  /* 功能色：跨主题保持语义稳定 */
-  --m-danger: #ff4d4f;
-  --m-warning: #f59e0b;
-  --m-success: #16a34a;
-  --m-tint-danger: color-mix(in srgb, var(--m-danger) 14%, var(--kb-bg-card));
-  --m-tint-warning: color-mix(in srgb, var(--m-warning) 16%, var(--kb-bg-card));
-  --m-tint-success: color-mix(in srgb, var(--m-success) 14%, var(--kb-bg-card));
+  /* ── 语义色（亮色主题值；暗色见下方覆盖） ── */
+  --m-ok: #24704F;
+  --m-ok-soft: #E6F3EC;
+  --m-bad: #B83D53;
+  --m-bad-soft: #FBEBEE;
+  --m-warn: #8F6214;
+  --m-warn-soft: #FBF1DF;
+  --m-info: #3C66BF;
+  --m-info-soft: #E8EFFB;
+  /* 计数角标：白字压红底，所有主题固定用深红（暗色主题的 --m-bad 偏亮，白字只有 2.4:1） */
+  --m-badge-bg: #B83D53;
+  /* 左滑操作按钮底色（白字）：同理固定深色，不随暗色主题提亮 */
+  --m-swipe-info: #3C66BF;
 
-  /* 写作热力图 5 档 */
-  --m-heat-0: var(--kb-bg-hover);
-  --m-heat-1: color-mix(in srgb, var(--kb-primary) 18%, var(--kb-bg-card));
-  --m-heat-2: color-mix(in srgb, var(--kb-primary) 36%, var(--kb-bg-card));
-  --m-heat-3: color-mix(in srgb, var(--kb-primary) 60%, var(--kb-bg-card));
-  --m-heat-4: var(--kb-primary);
+  /* ── 圆角：6 / 8 / 10 / 12 四档，底部面板顶部 16；内层比外层小一档 ── */
+  --m-r-xs: 4px;
+  --m-r-s: 6px;
+  --m-r-m: 8px;
+  --m-r-l: 10px;
+  --m-r-xl: 12px;
+  --m-r-sheet: 16px;
 
-  --m-radius-card: var(--kb-radius-card);
-  --m-radius-sheet: 20px;
-  --m-gutter: 16px;
-  --m-tap: 44px;
+  /* ── 浮起卡片（只有继续编辑 / 日记当天 / AI 回复这类用）；按钮、控件一律无阴影 ── */
+  /* 浮起卡阴影：原型 --sh-float 原值（原来先取 PC 的 --kb-shadow-md，PC 有这个变量就轮不到原型值） */
+  --m-shadow-float: 0 1px 2px rgba(80, 60, 160, 0.05), 0 10px 28px -12px rgba(80, 60, 160, 0.22);
+  /* 跟主题：主色压深 40% 后取同样的透明度（淡紫下≈原型的 rgba(80,60,160)） */
+  --m-shadow-float: 0 1px 2px color-mix(in srgb, color-mix(in srgb, var(--kb-primary), #000 40%) 5%, transparent), 0 10px 28px -12px color-mix(in srgb, color-mix(in srgb, var(--kb-primary), #000 40%) 22%, transparent);
+
+  --m-page-px: 16px;
 }
 
-/* ─── 动画（ActionSheet / TaskCreateSheet / MSheet 共用） ─── */
-@keyframes mSheetUp {
-  from {
-    transform: translateY(100%);
-  }
-  to {
-    transform: translateY(0);
-  }
+/* 深色按钮字的主题：按钮往白色方向提亮 */
+[data-theme="light-gold"],
+[data-theme="dark-amber"] {
+  --m-btn-deepen: #FFFFFF;
 }
 
-@keyframes mFadeIn {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
+/* 暗色主题：主色本身偏亮（如暖炭 #A992FA），白字要压得更深才够对比度 */
+[data-theme-category="dark"] {
+  --m-btn-mix: 34%;
+  --m-ok: #6FCF9F;
+  --m-ok-soft: rgba(111, 207, 159, 0.14);
+  --m-bad: #F59DAB;
+  --m-bad-soft: rgba(240, 138, 155, 0.14);
+  --m-warn: #E7BE6A;
+  --m-warn-soft: rgba(231, 190, 106, 0.14);
+  --m-info: #98BBF8;
+  --m-info-soft: rgba(134, 174, 245, 0.14);
+  /* 紫调阴影压在深色底上发灰，暗色换黑色系 */
+  --m-shadow-float: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px -12px rgba(0, 0, 0, 0.6);
+}
+[data-theme="dark-amber"] {
+  --m-btn-mix: 10%;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .m-anim-sheet,
-  .m-anim-fade {
-    animation: none !important;
-  }
+/* ═══════════════════ 字号阶梯（相邻 ≥ 1.2 倍；标题一律 700，中文没有 500 这一档） ═══════════════════ */
+.m-t-large { font-size: 28px; line-height: 1.2; font-weight: 700; letter-spacing: -0.01em; color: var(--m-ink); }
+.m-t-sec   { font-size: 17px; line-height: 1.35; font-weight: 700; color: var(--m-ink); }
+.m-t-title { font-size: 16px; line-height: 1.45; font-weight: 600; color: var(--m-ink); }
+.m-t-body  { font-size: 15px; line-height: 1.6; color: var(--m-ink); }
+.m-t-meta  { font-size: 13px; line-height: 1.5; color: var(--m-ink3); }
+.m-t-cap   { font-size: 12px; line-height: 1.4; color: var(--m-ink3); }
+.m-num     { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* ═══════════════════ 容器：一个容器只用一种手段 ═══════════════════ */
+.m-page { background: var(--m-page); color: var(--m-ink); }
+/* 手机页面默认行高 1.5（同原型）：antd App 外层给的是 1.615（21/13），往下继承后列表每行都比原型高一截。
+   .m-root = 不在 MobileLayout 里的独立路由页（任务详情 / AI 对话 / 同步）的根 */
+.m-page, .m-root {
+  line-height: 1.5;
+  /* 字体栈同原型（手机端不读桌面的「主题与字体」设置）：苹方 → 鸿蒙 → MiSans → 雅黑 → 系统 */
+  font-family: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+}
+/* 页边距：原名 m-px，和 Tailwind 工具类 m-px（margin: 1px）撞名，所有用到的容器四周多出 1px 外边距 → 改名 */
+.m-gutter { padding-left: var(--m-page-px); padding-right: var(--m-page-px); }
+/* 分组面板只靠白底和页面底色区分 */
+.m-group { background: var(--m-surface); border-radius: var(--m-r-xl); overflow: hidden; }
+/* 浮起卡只靠阴影 */
+.m-float { background: var(--m-surface); border-radius: var(--m-r-xl); box-shadow: var(--m-shadow-float); }
+
+/* 列表行：分隔线从文字处起、不从图标起（--m-inset 由带图标的行设成 52px） */
+.m-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 16px;
+  color: var(--m-ink);
+  text-align: left;
+  width: 100%;
+}
+.m-row + .m-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: var(--m-inset, 16px);
+  height: 0.5px;
+  background: var(--m-hair);
+}
+.m-row.m-row-icon { --m-inset: 52px; }
+.m-row:active { background: var(--m-accent-soft); }
+.m-row.m-row-danger { color: var(--m-bad); font-weight: 600; }
+
+/* 操作格：放在一块面板里分格，不一格一卡 */
+.m-grid-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 0;
+  border-radius: var(--m-r-l);
+  font-size: 12px;
+  color: var(--m-ink2);
+}
+.m-grid-cell:active { background: var(--m-accent-soft); }
+.m-grid-cell.is-on { background: var(--m-accent-soft2); color: var(--m-accent-ink); font-weight: 700; }
+/* 操作格图标统一 20（原型实测；调用方多传的是 22），格高 74 */
+.m-grid-cell svg { width: 20px; height: 20px; }
+.m-grid-cell { line-height: 18px; }
+
+/* ═══════════════════ 小件 ═══════════════════ */
+/* 胶囊：视觉 32 高，透明热区撑到 44 */
+.m-chip {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-width: 44px;
+  padding: 0 13px;
+  border-radius: var(--m-r-m);
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--m-ink2);
+  background: var(--m-surface);
+}
+.m-chip::after { content: ""; position: absolute; inset: -6px 0; }
+.m-chip.is-on { color: var(--m-surface); background: var(--m-ink); font-weight: 600; }
+/* 搜索框聚焦：主色 1.5px 描边（原型 10） */
+.m-search-box:focus-within { box-shadow: 0 0 0 1.5px var(--m-accent); }
+
+.m-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--m-r-s);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
-/* ─── 横滑容器：替代未定义的 scrollbar-none ─── */
-.m-scroll-x {
-  overflow-x: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  -webkit-overflow-scrolling: touch;
-}
-.m-scroll-x::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
+/* 双链记号（功能记号）：链入 / 链出 / 引用笔记 */
+.m-link-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--m-accent-soft);
+  color: var(--m-accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 
-/* ─── 安全区工具类（配合 viewport-fit=cover） ─── */
-.m-safe-top {
-  padding-top: env(safe-area-inset-top, 0px);
+/* 图标按钮：44×44，无阴影 */
+.m-icon-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--m-r-l);
+  color: var(--m-ink2);
 }
-.m-safe-bottom {
+.m-icon-btn:active { background: var(--m-accent-soft); }
+.m-icon-btn:disabled { opacity: 0.35; background: none; }
+.m-icon-btn.is-primary { background: var(--m-grad); color: var(--m-on-accent); }
+
+/* 主按钮：无阴影 */
+.m-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 44px;
+  padding: 0 20px;
+  border-radius: var(--m-r-l);
+  background: var(--m-grad);
+  color: var(--m-on-accent);
+  font-size: 15px;
+  font-weight: 700;
+}
+.m-btn:disabled { opacity: 0.45; }
+
+/* 文字链接 / 小控件：透明热区撑到 44 */
+.m-tapx { position: relative; }
+.m-tapx::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(100%, 44px);
+  height: max(100%, 44px);
+  transform: translate(-50%, -50%);
+}
+
+.m-hscroll { overflow-x: auto; scrollbar-width: none; }
+.m-hscroll::-webkit-scrollbar { display: none; }
+
+/* ═══════════════════ 底部面板 ═══════════════════ */
+.m-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.m-sheet-mask > .m-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(40, 34, 64, 0.36);
+  animation: kbFadeIn 0.15s ease;
+}
+.m-sheet {
+  position: relative;
+  z-index: 1;
+  background: var(--m-page);
+  border-radius: var(--m-r-sheet) var(--m-r-sheet) 0 0;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  max-height: 88vh;
+  overflow-y: auto;
+  animation: kbSheetUp 0.2s ease;
+}
+.m-sheet-grabber {
+  width: 36px;
+  height: 5px;
+  margin: 8px auto 6px;
+  border-radius: 3px;
+  background: var(--m-ink4);
+  opacity: 0.55;
+}
+
+/* ═══════════════════ 底部 Tab：实色 + 细线，不用毛玻璃（安卓 WebView 滚动掉帧） ═══════════════════ */
+.m-tabbar { background: var(--m-surface); border-top: 0.5px solid var(--m-hair); }
+.m-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 56px;
+  font-size: 12px;
+  color: var(--m-ink3);
+}
+.m-tab svg { color: var(--m-ink4); }
+.m-tab.is-on { color: var(--m-accent-ink); font-weight: 700; }
+.m-tab.is-on svg { color: var(--m-accent-ink); }
+.m-tab:active { background: var(--m-accent-soft); }
+.m-badge {
+  position: absolute;
+  top: -5px;
+  right: -11px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--m-badge-bg);
+  color: #FFFFFF;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 700;
+  text-align: center;
+  box-shadow: 0 0 0 2px var(--m-surface);
+}
+.m-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 4px;
+  flex: none;
+}
+
+/* FAB：无阴影 */
+.m-fab {
+  position: fixed;
+  right: 18px;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  background: var(--m-grad);
+  color: var(--m-on-accent);
+}
+.m-fab:active { transform: scale(0.95); }
+
+/* ═══════════════════ 手机编辑器：复用 PC 的 TiptapEditor，去掉 PC 编辑区的卡片框，正文像一张白纸 ═══════════════════ */
+.m-editor-body .tiptap-wrapper {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+/* 选择器要比 global.css 里的「:not(.editor-content-area) > .tiptap-wrapper .tiptap-content .tiptap」（4 个类）更具体：
+   mobile.css 在 global.css 开头引入，同优先级会被后面的规则盖掉 */
+.m-editor-body .tiptap-wrapper .tiptap-content .tiptap.ProseMirror {
+  padding: 0;
+  min-height: 55vh;
+  font-size: 16px;
+  line-height: 1.85;
+  color: var(--m-ink);
+}
+/* 查找条（PC 的 SearchReplaceBar，从搜索结果带 ?q= 进来会自动展开）：
+   PC 上是浮在右上角、最小宽 360 的浮条，手机上会盖住正文首行还溢出屏幕 → 改成吸顶的整行条，占文档流 */
+.m-editor-body .tiptap-wrapper > .sticky.z-30 {
+  height: auto !important;
+  margin-bottom: 12px;
+  background: var(--m-surface);
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 > .absolute {
+  position: relative !important;
+  top: 0 !important;
+  right: auto !important;
+  min-width: 0 !important;
+  width: 100%;
+  box-shadow: none !important;
+  background: var(--m-well) !important;
+  border: none !important;
+  border-radius: var(--m-r-l) !important;
+}
+/* 查找行：输入框独占一行，按钮另起一行靠右；PC 那排 24px 小按钮放大到 44 热区 */
+.m-editor-body .tiptap-wrapper > .sticky.z-30 > .absolute > div {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-input-affix-wrapper,
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-input {
+  flex: 1 1 100% !important;
+  min-height: 40px;
+  font-size: 16px; /* 小于 16 安卓 / iOS 聚焦时会放大页面 */
+  background: var(--m-surface);
+  color: var(--m-ink);
+  border-color: var(--m-hair);
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-input-affix-wrapper .ant-input {
+  min-height: 0;
+  background: transparent;
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-input-suffix span {
+  font-size: 12px !important;
+  color: var(--m-ink3) !important;
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-btn {
+  min-width: 44px;
+  height: 44px;
+  font-size: 14px;
+  color: var(--m-ink2);
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-btn svg {
+  width: 20px;
+  height: 20px;
+}
+.m-editor-body .tiptap-wrapper > .sticky.z-30 .ant-btn-primary {
+  background: var(--m-accent-soft2);
+  color: var(--m-accent-ink);
+}
+
+/* 编辑页「更多 → 思维导图」全屏：复用 PC 的 MindMapView（standalone），工具栏小按钮放大到 44 */
+.m-mindmap .ant-btn {
+  min-width: 44px !important;
+  height: 44px !important;
+}
+.m-mindmap .ant-btn svg { width: 18px; height: 18px; }
+.m-mindmap .ant-btn span { font-size: 12px !important; }
+
+/* 编辑页「更多 → 演示」：复用 PC 的 SlideshowView。退出按钮放大到 44；「← / → 翻页 · Esc 退出」是键盘提示，手机上没意义 */
+/* 全屏层画在状态栏底下（edge-to-edge）：顶部让出状态栏，否则标题和关闭按钮压在时间 / 信号图标上（真机实测） */
+.m-slideshow [aria-label="幻灯片演示"] {
+  padding-top: var(--kb-safe-top);
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+.m-slideshow [aria-label="幻灯片演示"] > div:first-child { padding: 6px 8px 6px 16px !important; font-size: 13px !important; }
+.m-slideshow [aria-label="幻灯片演示"] > div:first-child > span:nth-of-type(2) { display: none; }
+.m-slideshow button[aria-label="退出演示"] {
+  min-width: 44px;
+  min-height: 44px;
+  justify-content: center;
+  border: none !important;
+}
+.m-slideshow button[aria-label="退出演示"] svg { width: 22px; height: 22px; }
+/* PC 两侧各留 80px 给翻页按钮，手机上会把卡片挤成一条：卡片占满宽，翻页按钮挪到卡片下方左右两角 */
+.m-slideshow [aria-label="幻灯片演示"] > div:nth-child(2) { padding: 8px 16px 80px !important; }
+.m-slideshow .slideshow-page {
+  width: 100% !important;
+  padding: 24px 20px !important;
+  font-size: 17px !important;
+}
+.m-slideshow button[aria-label="上一页"],
+.m-slideshow button[aria-label="下一页"] {
+  top: auto !important;
+  bottom: 16px;
+  transform: none !important;
+  width: 52px !important;
+  height: 52px !important;
+}
+.m-slideshow button[aria-label="上一页"] { left: 24px !important; }
+.m-slideshow button[aria-label="下一页"] { right: 24px !important; }
 
-/* ─── 移动编辑器：桌面 Tiptap 工具栏改单行横滑 ─── */
-.m-editor-toolbar .tiptap-toolbar {
-  flex-wrap: nowrap;
+/* 正文里的双链：PC 用主题原色当字色，暗色主题下对比度只有 3.8；手机换「主色字」令牌（深浅两头都过 4.5）。
+   形状同原型 .wk：600 字重、4 圆角、浅主色底 */
+.m-editor-body .tiptap .wiki-link {
+  color: var(--m-accent-ink);
+  font-weight: 600;
+  border-radius: 4px;
+  padding: 1px 4px;
+  background: var(--m-accent-soft);
+}
+
+/* ── 正文排版按原型 04（PC 编辑器的相对字号在手机上偏大：h2 = 1.5em = 24px，原型 19px）── */
+.m-editor-body .tiptap h1 { font-size: 22px; font-weight: 700; line-height: 1.45; margin: 0.9em 0 0.35em; }
+.m-editor-body .tiptap h2 { font-size: 19px; font-weight: 700; line-height: 1.5; margin: 0.8em 0 0.4em; }
+.m-editor-body .tiptap h3 { font-size: 17px; font-weight: 700; line-height: 1.5; margin: 0.7em 0 0.3em; }
+.m-editor-body .tiptap h4 { font-size: 16px; font-weight: 700; line-height: 1.5; margin: 0.6em 0 0.25em; }
+.m-editor-body .tiptap > :first-child { margin-top: 0; }
+/* 段落 / 列表间距与电脑端一致（global.css 的 .editor-content-area 那组规则手机端用不上）：
+   原来手机只吃到通用的 .tiptap p { margin: 0.45em 0 }，段与段之间比电脑端挤（用户反馈）。
+   段间距同样跟「设置 → 段间距」走 */
+.m-editor-body .tiptap p { margin: 0 0 var(--editor-paragraph-spacing, 1.05em); }
+.m-editor-body .tiptap ol,
+.m-editor-body .tiptap ul { margin: 0 0 1.05em; }
+.m-editor-body .tiptap li { margin: 0.25em 0; }
+.m-editor-body .tiptap li > p { margin: 0; }
+/* 行内代码：14px、凹陷底、6 圆角（原型 code.rounded-md） */
+.m-editor-body .tiptap :not(pre) > code {
+  font-size: 14px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--m-well);
+  color: var(--m-ink);
+}
+/* 列表：缩进 20、圆点用弱色（原型 pl-5 marker:text-ink4） */
+.m-editor-body .tiptap ul:not([data-type="taskList"]),
+.m-editor-body .tiptap ol { padding-left: 20px; }
+.m-editor-body .tiptap li::marker { color: var(--m-ink4); }
+/* 提示框：原型是整块浅色底 + 深色字、10 圆角、无左边框，15px / 1.7；四种类型用手机语义色（跟随主题） */
+.m-editor-body .tiptap .tiptap-callout {
+  border-left: none;
+  border-radius: 10px;
+  font-size: 15px;
+  line-height: 1.7;
+  background: var(--m-info-soft);
+  color: var(--m-info);
+}
+.m-editor-body .tiptap .tiptap-callout[data-callout="tip"] { background: var(--m-ok-soft); color: var(--m-ok); }
+.m-editor-body .tiptap .tiptap-callout[data-callout="warning"] { background: var(--m-warn-soft); color: var(--m-warn); }
+.m-editor-body .tiptap .tiptap-callout[data-callout="danger"] { background: var(--m-bad-soft); color: var(--m-bad); }
+
+/* 手机白板「历史版本」：复用 PC 的 SnapshotDrawer（mobile 模式加 rootClassName），次要字换手机令牌、按钮热区 44 */
+.m-wb-history .ant-typography-secondary { color: var(--m-ink3) !important; }
+/* 抽屉铺满整屏、画在状态栏底下：标题栏让出状态栏 */
+.m-wb-history .ant-drawer-header { padding-top: calc(var(--kb-safe-top) + 12px) !important; }
+.m-wb-history .ant-drawer-header .ant-btn,
+.m-wb-history .ant-drawer-body > div > div:first-child .ant-btn { min-height: 44px; }
+.m-wb-history .ant-drawer-close {
+  width: 44px;
+  height: 44px;
+  margin-inline-end: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.m-wb-history .ant-list-item { min-height: 56px; }
+
+/* Excalidraw 默认自己是全屏应用，用 --sat（= env(safe-area-inset-top)）把工具条再往下让一个状态栏；
+   我们的白板页 / 弹窗 / 历史抽屉外层已经让过了，再让一次工具条就离顶栏一大截，
+   且右侧竖排按钮（素材库 / 锁 / 抓手）按没让算，压到工具条最右的按钮上（真机实测）。PC 上它本来就是 0 */
+.kb-wb-canvas .excalidraw,
+.m-wb-modal .excalidraw,
+.m-wb-history .excalidraw { --sat: 0px; }
+
+/* 笔记里的内嵌白板编辑弹窗：手机上铺满整屏（WhiteboardEditModal 的 isMobile 分支加 wrapClassName） */
+.m-wb-modal .ant-modal {
+  top: 0;
+  max-width: 100vw;
+  margin: 0;
+  padding: 0;
+}
+.m-wb-modal .ant-modal-content,
+.m-wb-modal .ant-modal-container {
+  border-radius: 0;
+  min-height: 100dvh;
+  /* 左右不留边：Excalidraw 手机工具条要 ~380px，留边就被裁；标题和按钮行自己留边 */
+  padding: calc(var(--kb-safe-top) + 8px) 0 calc(env(safe-area-inset-bottom, 0px) + 8px);
+}
+.m-wb-modal .ant-modal-header,
+.m-wb-modal .ant-modal-footer { padding: 0 12px; }
+.m-wb-modal .ant-modal-close { width: 44px; height: 44px; top: calc(var(--kb-safe-top) + 4px); }
+.m-wb-modal .ant-modal-footer .ant-btn,
+.m-wb-modal .ant-modal-title .ant-btn { min-height: 44px; }
+
+/* 金刚区：彩色实心图标 + 13px 标签，无底色块、无阴影；整格热区 */
+.m-kk {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  min-height: 64px;
+  font-size: 13px;
+  color: var(--m-ink2);
+}
+.m-kk:active { opacity: 0.7; }
+
+/* 任务详情的附件条（共用 PC 组件 TaskAttachments）：「添加」入口热区撑到 44（缩略图本身更高，不受影响） */
+.m-task-attach button.border-dashed {
+  min-height: 44px !important;
+  /* PC 组件用 opacity-60 做弱化，12px 字在手机上对比度掉到 4.1；改用次要字色 */
+  opacity: 1 !important;
+  color: var(--m-ink3) !important;
+}
+
+/* ═══════════════════ AI 对话：复用 PC 的 TurnCard，换手机尺寸（不沿用 PC 的 .kb-ai-thread 规则） ═══════════════════ */
+.m-ai-thread .kb-turn {
+  border: none !important;
+  border-radius: var(--m-r-xl);
+  background: var(--m-surface);
+  box-shadow: none;
+}
+/* 卡片头（原型 11）：28px 渐变图标块 + 14px 粗体状态字（不套底色）+ 紧跟的灰色统计 */
+.m-ai-thread .kb-turn-head {
+  padding: 14px 16px 0 !important;
+  background: none !important;
+  border-bottom: none !important;
+}
+.m-ai-thread .kb-turn-head > .flex-1 { display: none; }
+.m-ai-thread .kb-turn-head .kb-turn-stats { margin-right: auto; }
+.m-ai-thread .kb-turn-ico { width: 28px; height: 28px; border-radius: 7px; }
+.m-ai-thread .kb-turn-ico svg { width: 14px; height: 14px; }
+/* 执行过程：卡片内凹陷圆角条（原型「检索 3 篇笔记 · 读取 2 篇」那一行） */
+.m-ai-thread .kb-turn-process {
+  margin: 12px 16px 0;
+  border: none !important;
+  border-radius: var(--m-r-m);
+  background: var(--m-well) !important;
+  overflow: hidden;
+}
+.m-ai-thread .kb-turn-process-toggle {
+  min-height: 44px;
+  padding: 0 12px !important;
+  gap: 8px !important;
+  font-size: 13px !important;
+  color: var(--m-ink2) !important;
+}
+.m-ai-thread .kb-turn-process-toggle > span:first-of-type { flex: none; color: var(--m-ink) !important; }
+.m-ai-thread .kb-turn-process-toggle > span:nth-of-type(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-ai-thread .kb-turn-head .ant-btn {
+  height: 36px;
+  padding: 0 12px;
+}
+.m-ai-thread .kb-turn .ai-markdown {
+  padding: 12px 16px 4px !important;
+  font-size: 15px;
+  line-height: 1.75;
+  /* 组件内联写了 antd 的 colorText，切主题瞬间可能和手机令牌不同步；以手机令牌为准 */
+  color: var(--m-ink) !important;
+}
+.m-ai-thread .kb-turn .ai-markdown p,
+.m-ai-thread .kb-turn .ai-markdown ul,
+.m-ai-thread .kb-turn .ai-markdown ol {
+  margin: 0 0 10px;
+}
+.m-ai-thread .kb-turn-refs {
+  margin: 0 14px 12px;
+  border-top-color: var(--m-hair);
+}
+.m-ai-thread .kb-turn-sub { color: var(--m-ink3); }
+/* 底栏：按钮撑到 44 高、13px 字；横向放不下就横滑，不换行挤成两排 */
+.m-ai-thread .kb-turn-foot {
+  padding: 0 4px !important;
+  gap: 0 !important;
   overflow-x: auto;
-  border-bottom: none;
-  background: transparent;
-  padding: 4px 8px;
   scrollbar-width: none;
+  border-top-color: var(--m-hair) !important;
 }
-.m-editor-toolbar .tiptap-toolbar::-webkit-scrollbar {
-  display: none;
+.m-ai-thread .kb-turn-foot::-webkit-scrollbar { display: none; }
+[data-theme] .m-ai-thread .kb-turn-foot .ant-btn {
+  flex: none;
+  height: 44px;
+  padding: 0 10px;
+  color: var(--m-ink2);
 }
-.m-editor-toolbar .tiptap-toolbar > span {
-  flex-shrink: 0;
-}
+/* 原型 11：底栏只露 18px 图标（复制 / 存为笔记 / 重新生成…），44 见方；按钮名走 aria-label 与长按提示 */
+[data-theme] .m-ai-thread .kb-turn-foot .ant-btn { width: 44px; padding: 0; color: var(--m-ink3); }
+[data-theme] .m-ai-thread .kb-turn-foot .ant-btn > span:not(.ant-btn-icon) { display: none; }
+[data-theme] .m-ai-thread .kb-turn-foot .ant-btn .ant-btn-icon svg { width: 18px; height: 18px; }
+/* 失败 / 停止提示条里的「重试 / 去改模型服务 / 重新生成」 */
+.m-ai-thread .kb-turn .ant-btn-sm { height: 36px; padding: 0 12px; }
+/* PC 卡片里用 antd 令牌写死的浅色（状态、统计、错误、出处卡）在手机尺寸下对比度不够，换成手机令牌 */
+.m-ai-thread .kb-turn-stats { color: var(--m-ink3) !important; }
+.m-ai-thread .kb-turn-status { background: none !important; padding: 0 !important; font-size: 14px !important; font-weight: 700; }
+.m-ai-thread .kb-turn-status[data-status="done"] { color: var(--m-ink) !important; }
+.m-ai-thread .kb-turn-status[data-status="error"] { color: var(--m-bad) !important; }
+.m-ai-thread .kb-turn-status[data-status="stopped"] { color: var(--m-ink2) !important; }
+.m-ai-thread .kb-turn-status[data-status="thinking"],
+.m-ai-thread .kb-turn-status[data-status="tools"],
+.m-ai-thread .kb-turn-status[data-status="answering"] { color: var(--m-accent-ink) !important; }
+.m-ai-thread .kb-turn-error { color: var(--m-bad) !important; }
+.m-ai-thread .kb-refs { grid-template-columns: 1fr; }
+.m-ai-thread .kb-ref { background: var(--m-well); padding: 10px 12px; }
+.m-ai-thread .kb-ref-no { min-width: 20px; height: 20px; font-size: 12px; color: var(--m-accent-ink); background: var(--m-surface); }
+.m-ai-thread .kb-ref-main > b { font-size: 14px; color: var(--m-ink); }
+.m-ai-thread .kb-ref-main > span { color: var(--m-ink3); }
 
-/* ─── 触控反馈：移动端统一按压态 ─── */
-.m-tap-row {
-  min-height: var(--m-tap);
-  -webkit-tap-highlight-color: transparent;
-  touch-action: manipulation;
+/* 隐藏笔记页底部的 PIN 设置（复用设置页的 HiddenPinSection）：antd 小按钮 24 高，手机上放大到 44 热区 */
+.m-pin-section .ant-btn-sm { height: 44px; padding: 0 16px; }
+/* 同一块的 antd 配色（绿标签 / 次要文字 / 危险按钮）在浅色手机主题下对比度不到 4.5，换成手机令牌 */
+.m-pin-section .ant-tag-green { color: var(--m-ok) !important; background: var(--m-ok-soft) !important; border-color: transparent !important; }
+.m-pin-section .ant-tag { font-size: 12px !important; } /* antd 小标签 11px，低于手机最小字号 12 */
+.m-pin-section .ant-typography-secondary { color: var(--m-ink3) !important; }
+.m-pin-section .ant-btn-dangerous { color: var(--m-bad) !important; border-color: var(--m-bad) !important; }
+/* 复用 PC 组件里的主按钮：PC 渐变浅端（#B3A3F6）配白字对比度偏低（themes.css 那条规则），手机换成更深的 --m-grad；选择器要比它更具体 */
+[data-theme] .m-pin-section .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous):not(.ant-btn-background-ghost),
+[data-theme] .m-wb-modal .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous):not(.ant-btn-background-ghost),
+[data-theme] .m-wb-history .ant-btn-primary:not(:disabled):not(.ant-btn-dangerous):not(.ant-btn-background-ghost) { background: var(--m-grad) !important; color: var(--m-on-accent) !important; box-shadow: none !important; }
+
+/* 全局提示（message.success 等）：antd 默认贴视口顶 8px，手机页面从状态栏底下开始画，提示会压在状态栏上。
+   往下让一个状态栏；桌面端 safe-area-inset-top 为 0，位置不变 */
+.ant-message { top: calc(var(--kb-safe-top) + 8px) !important; }
+
+/* 编辑器看大图（ImageLightbox，类名只在手机端挂）。用户反馈：关闭按钮紧贴状态栏，点了没反应。
+   - 关闭按钮让开状态栏，放大到 44px 触控尺寸
+   - 底部工具条让开手势条
+   - 图片外层 body 铺满全屏，点空白落在 body 上而不是会关闭的遮罩上 → body 不接事件、图片照接，
+     点图片外任意处即关闭，图片仍能拖动 / 双指缩放 */
+.kb-lightbox-mobile .ant-image-preview-close {
+  top: calc(var(--kb-safe-top) + 8px) !important;
+  width: 44px;
+  height: 44px;
 }
+.kb-lightbox-mobile .ant-image-preview-footer {
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 16px) !important;
+}
+.kb-lightbox-mobile .ant-image-preview-body { pointer-events: none; }
+.kb-lightbox-mobile .ant-image-preview-img { pointer-events: auto; }
+
+/* ─── 保留：横滑容器 / 安全区 / 移动工具栏（POM 旧版工具类，兼容存量引用） ─── */
+.m-scroll-x { overflow-x: auto; scrollbar-width: none; -ms-overflow-style: none; -webkit-overflow-scrolling: touch; }
+.m-scroll-x::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.m-safe-top { padding-top: env(safe-area-inset-top, 0px); }
+.m-safe-bottom { padding-bottom: env(safe-area-inset-bottom, 0px); }
+.m-editor-toolbar .tiptap-toolbar { flex-wrap: nowrap; overflow-x: auto; border-bottom: none; background: transparent; padding: 4px 8px; scrollbar-width: none; }
+.m-editor-toolbar .tiptap-toolbar::-webkit-scrollbar { display: none; }
+.m-editor-toolbar .tiptap-toolbar > span { flex-shrink: 0; }

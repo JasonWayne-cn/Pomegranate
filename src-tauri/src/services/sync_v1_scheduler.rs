@@ -119,7 +119,7 @@ async fn run_backend_sync(app: &AppHandle, backend_id: i64) {
     // 先 pull
     let pull_app = app.clone();
     let pull_outcome: Result<SyncPullResult, String> =
-        tauri::async_runtime::spawn_blocking(move || run_pull_blocking(&pull_app, backend_id))
+        tauri::async_runtime::spawn_blocking(move || run_pull_blocking(&pull_app, backend_id, false))
             .await
             .unwrap_or_else(|e| Err(format!("pull task panic: {}", e)));
 
@@ -191,6 +191,7 @@ async fn run_backend_sync(app: &AppHandle, backend_id: i64) {
 pub(crate) fn run_pull_blocking(
     app: &AppHandle,
     backend_id: i64,
+    allow_mass_delete: bool,
 ) -> Result<SyncPullResult, String> {
     let state = app.state::<AppState>();
     let cfg = state
@@ -224,6 +225,7 @@ pub(crate) fn run_pull_blocking(
         &conflicts_dir,
         &state.data_dir,
         app, // AppHandle 自身实现 Emitter
+        allow_mass_delete,
     );
 
     // 拉下来的任务可能改了截止 / 提前量：唤醒提醒调度重算下次时刻

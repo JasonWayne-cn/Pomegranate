@@ -1,25 +1,38 @@
-import { useEffect, useState } from "react";
+import { cloneElement, isValidElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { message } from "antd";
+import { message, Modal, Progress } from "antd";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { getVersion } from "@tauri-apps/api/app";
 import {
-  Settings,
-  Layers,
-  GitFork,
-  MessageSquareText,
-  CloudUpload,
-  Folder,
-  FileArchive,
+  Home,
+  FileText as FileTextIcon,
+  CalendarDays,
+  CheckSquare,
+  Search as SearchIcon,
+  Tag as TagIcon,
+  Network,
+  Bot,
+  Bell,
+  EyeOff,
   Trash2,
-  Moon,
-  Palette,
-  LockKeyhole,
-  KeyRound,
+  Settings as SettingsIcon,
+  ArrowLeftRight,
+  BookOpenText,
   Boxes,
-  Sparkles,
-  Plug,
+  Cloud,
+  CloudCheck,
+  CloudOff,
+  FileArchive,
+  FolderInput,
   Info,
-  ChevronRight,
+  KeyRound,
+  LockKeyhole,
+  Palette,
+  Plug,
+  RefreshCw,
+  Sparkles,
 } from "lucide-react";
 import {
   systemApi,
@@ -27,17 +40,79 @@ import {
   trashApi,
   aiModelApi,
   promptApi,
+  mobileUpdateApi,
 } from "@/lib/api";
-import type { DashboardStats } from "@/types";
+import { listUserSyncBackends } from "@/lib/mobileSyncBackends";
+import {
+  MOBILE_UPDATE_PROGRESS_EVENT,
+  type DashboardStats,
+  type MobileDownloadProgress,
+  type MobileUpdateInfo,
+  type SyncBackend,
+} from "@/types";
+import { useAppStore, type ActiveView } from "@/store";
+import { relativeTime } from "@/lib/utils";
+import { themes, type ThemeMeta } from "@/theme/tokens";
+import { MOBILE_TAB_REGISTRY, type MobileTabKey } from "@/lib/mobileTabRegistry";
+import { useLongPress } from "@/hooks/useLongPress";
+import { MGroup, MRow, MSectionHeader, MSwitch } from "@/components/mobile/primitives";
+import { isSwipeNavEnabled, setSwipeNavEnabled } from "@/lib/noteSequence";
+import { MSheet, PickRow } from "@/components/mobile/MSheet";
+import { ActionSheet, type ActionSheetItem } from "@/components/mobile/ActionSheet";
+import { MobileAiModelsSheet } from "@/components/ai/MobileAiModelsSheet";
 
 /**
- * 移动端「我的」页（设计稿：10-me.html）
+ * 移动端「我的」页（v4 原型 12 屏）
  *
- * 这是 5 Tab 之一，路由 /settings 在 isMobile=true 时渲染本组件。
- * 大部分二级入口（同步/导入/导出/外观/隐藏 PIN/Vault）暂不跳转 — 现状下他们大多是
- * 桌面专属功能，移动端要么走完整重写要么禁用。本页先把信息架构 + 数据搭起来，
- * 二级页跳转随后逐个 wire。
+ * 5 Tab 之一，路由 /settings 在 isMobile=true 时渲染本组件。
+ *
+ * - 头部：「我的知识库」+ 笔记 / 字数 / 双链 / 标签 / 今日更新
+ * - 同步卡：第一个启用的同步后端 + 上次同步时间；「立即同步」跳同步页并自动跑（流程只在同步页维护一份）
+ * - 全部功能：= PC 活动栏除首页 / 关于外的全部入口，顺序与显示规则（core / 功能模块开关）直接读 ActivityBar 的列表；
+ *   已在底部 Tab 的带点，长按选择放到底部哪个位置
+ * - 设置分组：外观与主题（手机上可切 9 套主题）/ 模型服务 / 功能模块与底部 Tab / 隐私 / 数据 / 关于与更新
  */
+
+/** POM 活动栏视图项（本地定义，避免依赖活动栏内部导出；顺序与 PC 侧一致） */
+type NavItem = {
+  view: string;
+  route: string;
+  label: string;
+  short?: string;
+  icon: ReactNode;
+  core?: boolean;
+};
+
+const NAV_GROUPS: NavItem[][] = [
+  [{ view: "home", route: "/", label: "首页", icon: <Home size={22} />, core: true }],
+  [
+    { view: "notes", route: "/notes", label: "笔记", icon: <FileTextIcon size={22} />, core: true },
+    { view: "daily", route: "/daily", label: "日记", icon: <CalendarDays size={22} /> },
+    { view: "tasks", route: "/tasks", label: "待办", icon: <CheckSquare size={22} /> },
+    { view: "cards", route: "/cards", label: "卡片复习", short: "复习", icon: <BookOpenText size={22} /> },
+  ],
+  [
+    { view: "search", route: "/search", label: "搜索", icon: <SearchIcon size={22} />, core: true },
+    { view: "tags", route: "/tags", label: "标签", icon: <TagIcon size={22} /> },
+    { view: "graph", route: "/graph", label: "知识图谱", short: "图谱", icon: <Network size={22} /> },
+  ],
+  [
+    { view: "ai", route: "/ai", label: "AI 问答", short: "AI", icon: <Bot size={22} /> },
+    { view: "prompts", route: "/prompts", label: "提示词", icon: <Sparkles size={22} /> },
+    { view: "push", route: "/push", label: "定时推送", short: "推送", icon: <Bell size={22} /> },
+  ],
+];
+const NAV_BOTTOM: NavItem[] = [
+  { view: "hidden", route: "/hidden", label: "隐藏笔记", short: "隐藏", icon: <EyeOff size={22} /> },
+  { view: "trash", route: "/trash", label: "回收站", icon: <Trash2 size={22} />, core: true },
+  { view: "about", route: "/about", label: "关于", icon: <Info size={22} />, core: true },
+  { view: "settings", route: "/settings", label: "设置", icon: <SettingsIcon size={22} />, core: true },
+];
+
+/** 不进「全部功能」的视图：首页有自己的 Tab；关于在设置分组里；「我的」页本身就是设置入口 */
+const EXCLUDED_VIEWS: string[] = ["home", "about", "settings"];
+/** 格子上的名字：大多用活动栏短名；「隐藏」单独两个字意思不清，用全名 */
+const CELL_LABEL: Partial<Record<string, string>> = { hidden: "隐藏笔记" };
 
 interface CountStats {
   dueCards: number;
@@ -49,19 +124,177 @@ interface CountStats {
 export function MobileMe() {
   const navigate = useNavigate();
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [version, setVersion] = useState("");
   const [counts, setCounts] = useState<CountStats>({
     dueCards: 0,
     trashCount: 0,
     modelCount: 0,
     promptCount: 0,
   });
+  const [backends, setBackends] = useState<SyncBackend[] | null>(null);
+  const [version, setVersion] = useState<string>("");
+  const [themeOpen, setThemeOpen] = useState(false);
+  /** 阅读模式左右滑切换笔记 */
+  const [swipeNav, setSwipeNav] = useState(isSwipeNavEnabled);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const onModelsChanged = useCallback((n: number) => setCounts((c) => ({ ...c, modelCount: n })), []);
+  const [tabFor, setTabFor] = useState<NavItem | null>(null);
 
-  useEffect(() => {
-    getVersion()
-      .then(setVersion)
-      .catch(() => setVersion(""));
-  }, []);
+  const enabledViews = useAppStore((s) => s.enabledViews);
+  const tabKeys = useAppStore((s) => s.mobileTabKeys);
+  const urgentTodoCount = useAppStore((s) => s.urgentTodoCount);
+  const themeCategory = useAppStore((s) => s.themeCategory);
+  const lightTheme = useAppStore((s) => s.lightTheme);
+  const darkTheme = useAppStore((s) => s.darkTheme);
+  const currentTheme = themes.find((t) => t.key === (themeCategory === "light" ? lightTheme : darkTheme));
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  /** 非 null = 正在下载该版本的 APK，弹进度对话框 */
+  const [downloading, setDownloading] = useState<MobileUpdateInfo | null>(null);
+  const [progress, setProgress] = useState<MobileDownloadProgress>({
+    downloaded: 0,
+    total: 0,
+    percent: 0,
+  });
+  /** 进度事件的 unlisten，组件卸载时兜底清理（下载途中切 Tab 不该泄漏监听） */
+  const unlistenRef = useRef<UnlistenFn | null>(null);
+  /** 启动静默检查发现的新版（同时驱动「我的」Tab 的小红点） */
+  const pendingUpdate = useAppStore((s) => s.mobileUpdateAvailable);
+
+  useEffect(
+    () => () => {
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    },
+    [],
+  );
+
+  /**
+   * App 内下载 + 安装新版 APK。
+   *
+   * 相比老的「openUrl 丢给浏览器」，这条路径全程留在 App 内：进度条可见、断点续传、
+   * 下完直接拉起系统安装器。最后那个系统确认框是 Android 强制的，绕不过去。
+   *
+   * 「允许安装未知应用」是 Android 8.0+ 的单应用开关，应用不能自己授予 —— 没授权时
+   * 先引导用户去设置页开，回来再点一次。
+   *
+   * 任何一环失败都回退到浏览器下载（老路径），至少不把用户堵死。
+   */
+  async function downloadAndInstall(info: MobileUpdateInfo) {
+    // 下载地址可能是 release 发布页（update-mobile.json 没给直链时的回落），
+    // 那种页面下不了 APK，直接交给浏览器
+    if (!info.download_url.toLowerCase().endsWith(".apk")) {
+      await openUrl(info.download_url);
+      return;
+    }
+
+    setProgress({ downloaded: 0, total: 0, percent: 0 });
+    setDownloading(info);
+    try {
+      unlistenRef.current?.();
+      unlistenRef.current = await listen<MobileDownloadProgress>(
+        MOBILE_UPDATE_PROGRESS_EVENT,
+        (e) => setProgress(e.payload),
+      );
+
+      const apkPath = await mobileUpdateApi.download(
+        info.download_url,
+        info.latest_version,
+      );
+
+      // 装之前先确认权限，省得拉起安装器被系统静默拒绝、用户一脸懵
+      const allowed = await mobileUpdateApi.canInstall().catch(() => false);
+      if (!allowed) {
+        setDownloading(null);
+        Modal.confirm({
+          title: "需要允许安装未知应用",
+          content: (
+            <div className="text-sm text-[var(--m-ink2)]">
+              新版已下载完成。Android 要求你在系统设置里给「知识库」单独打开「允许安装未知应用」，
+              打开后返回本页再点一次「检查更新」即可安装。
+            </div>
+          ),
+          okText: "去设置",
+          cancelText: "以后再说",
+          onOk: () =>
+            mobileUpdateApi
+              .openInstallPermissionSettings()
+              .catch((e) => message.error(`打开设置页失败：${e}`)),
+        });
+        return;
+      }
+
+      await mobileUpdateApi.install(apkPath);
+      setDownloading(null);
+      // 安装器已接手，红点该撤了 —— 装完重启 App 会重新静默检查，真没装成也会再亮
+      useAppStore.setState({ mobileUpdateAvailable: null });
+      message.success("已拉起安装器，按提示完成安装");
+    } catch (e) {
+      setDownloading(null);
+      // 下载/安装任一环挂了都回退浏览器，别把用户堵在这
+      Modal.confirm({
+        title: "App 内更新失败",
+        content: (
+          <div className="text-sm">
+            <div className="mb-2 text-[var(--m-ink2)]">{String(e)}</div>
+            <div className="text-xs text-[var(--m-ink3)]">
+              可以改用浏览器下载：下完在通知栏点一下就能装。
+            </div>
+          </div>
+        ),
+        okText: "用浏览器下载",
+        cancelText: "取消",
+        onOk: () =>
+          openUrl(info.download_url).catch((err) =>
+            message.error(`打开下载链接失败：${err}`),
+          ),
+      });
+    } finally {
+      unlistenRef.current?.();
+      unlistenRef.current = null;
+    }
+  }
+
+  /**
+   * 检查更新：拉 update-mobile.json 比对版本，有新版走 {@link downloadAndInstall}。
+   */
+  async function handleCheckUpdate() {
+    if (checkingUpdate || downloading) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await mobileUpdateApi.check();
+      if (!info.has_update) {
+        // 清掉启动检查留下的红点：用户可能已经装过新版了
+        useAppStore.setState({ mobileUpdateAvailable: null });
+        message.success(`已是最新版本 v${info.current_version}`);
+        return;
+      }
+      Modal.confirm({
+        title: `发现新版本 v${info.latest_version}`,
+        content: (
+          <div className="text-sm">
+            <div className="mb-2 text-[var(--m-ink3)]">
+              当前 v{info.current_version} → 最新 v{info.latest_version}
+            </div>
+            {info.notes && (
+              <div className="max-h-40 overflow-auto whitespace-pre-wrap rounded bg-[var(--m-well)] p-2 text-xs text-[var(--m-ink)]">
+                {info.notes}
+              </div>
+            )}
+            <div className="mt-2 text-xs text-[var(--m-ink3)]">
+              点"立即更新"会在 App 内下载，下完自动拉起安装器（首次需在系统里允许"安装未知应用"）。
+            </div>
+          </div>
+        ),
+        okText: "立即更新",
+        cancelText: "以后再说",
+        onOk: () => downloadAndInstall(info),
+      });
+    } catch (e) {
+      message.error(`检查更新失败：${e}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
 
   useEffect(() => {
     let alive = true;
@@ -91,306 +324,372 @@ export function MobileMe() {
         console.error("[MobileMe] load failed:", e);
       }
     })();
+    listUserSyncBackends()
+      .then((b) => alive && setBackends(b))
+      .catch(() => alive && setBackends([]));
+    // 「关于」行原来写死 v1.7.1，改读真实版本
+    getVersion()
+      .then((v) => alive && setVersion(v))
+      .catch(() => {});
     return () => {
       alive = false;
     };
   }, []);
 
-  return (
-    <div className="text-[var(--m-ink-1)]">
-      {/* 头部 banner */}
-      <div className="bg-gradient-to-br from-[var(--m-primary)] to-[var(--m-primary-strong)] px-5 pt-4 pb-12 text-[var(--m-on-primary)]">
-        <div className="flex items-start gap-4">
-          <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[var(--m-surface)]/20 text-2xl backdrop-blur">
-            🦊
-          </div>
-          <div className="flex-1 min-w-0">
-            <h2 className="text-xl font-bold">wenjq</h2>
-            <p className="mt-0.5 text-sm text-[var(--m-on-primary)] opacity-80">
-              Pomegranate · 共 {stats?.total_notes ?? 0} 篇
-            </p>
-            <div className="mt-2 flex flex-wrap gap-2 text-xs">
-              <span className="rounded bg-[var(--m-surface)]/20 px-2 py-0.5">
-                📝 {stats?.total_notes ?? 0} 文档
-              </span>
-              <span className="rounded bg-[var(--m-surface)]/20 px-2 py-0.5">
-                🏷️ {stats?.total_tags ?? 0} 标签
-              </span>
-            </div>
-          </div>
-          <button
-            onClick={() => navigate("/about")}
-            aria-label="设置"
-            className="flex h-9 w-9 items-center justify-center rounded-full bg-[var(--m-surface)]/15 active:bg-[var(--m-surface)]/25"
-          >
-            <Settings size={18} />
-          </button>
-        </div>
-      </div>
-
-      {/* 数据统计卡（从 banner 下方上提） */}
-      <div className="-mt-7 mx-4 grid grid-cols-3 gap-2">
-        <StatCard
-          value={counts.dueCards}
-          label="今日待复习"
-          color="text-[var(--m-ink-1)]"
-        />
-        <StatCard
-          value={stats?.total_words ?? 0}
-          label="总字数"
-          color="text-[var(--m-ink-1)]"
-        />
-        <StatCard
-          value={stats?.today_updated ?? 0}
-          label="今日更新"
-          color="text-[var(--m-success)]"
-        />
-      </div>
-
-      {/* 学习与思考 */}
-      <SectionLabel text="学习与思考" />
-      <div className="px-4">
-        <div className="grid grid-cols-3 gap-3">
-          <LearnCard
-            icon={<Layers size={20} className="text-[var(--m-accent)]" />}
-            iconBg="bg-[var(--m-tint-accent)]"
-            label="闪卡复习"
-            badge={counts.dueCards > 0 ? `${counts.dueCards} 待复` : undefined}
-            badgeColor="text-[var(--m-accent)] bg-[var(--m-tint-accent)]"
-            onClick={() => navigate("/cards")}
-          />
-          <LearnCard
-            icon={<GitFork size={20} className="text-[var(--m-primary)]" />}
-            iconBg="bg-[var(--m-tint-primary)]"
-            label="文档关系"
-            sub={`${stats?.total_notes ?? 0} 节点`}
-            onClick={() => navigate("/graph")}
-          />
-          <LearnCard
-            icon={<MessageSquareText size={20} className="text-[var(--m-accent)]" />}
-            iconBg="bg-[var(--m-tint-accent)]"
-            label="Prompt 库"
-            sub={`${counts.promptCount} 条`}
-            onClick={() => navigate("/prompts")}
-          />
-        </div>
-      </div>
-
-      {/* 数据与同步 */}
-      <SectionLabel text="数据与同步" />
-      <ListGroup>
-        <Row
-          icon={<CloudUpload size={20} className="text-[var(--m-primary)]" />}
-          label="云端同步"
-          right={<span className="text-xs text-[var(--m-ink-3)]">WebDAV</span>}
-          onClick={() => navigate("/sync")}
-        />
-        <Row
-          icon={<Folder size={20} className="text-[var(--m-warning)]" />}
-          label="导入文档"
-          right={<span className="text-xs text-[var(--m-ink-3)]">.md / .txt</span>}
-          onClick={() => navigate("/quick-create")}
-        />
-        <Row
-          icon={<FileArchive size={20} className="text-[var(--m-accent)]" />}
-          label="导出 / 备份"
-          info="桌面专属"
-        />
-        <Row
-          icon={<Trash2 size={20} className="text-[var(--m-danger)]" />}
-          label="回收站"
-          right={
-            counts.trashCount > 0 ? (
-              <span className="text-xs text-[var(--m-ink-3)]">
-                {counts.trashCount} 项
-              </span>
-            ) : undefined
-          }
-          onClick={() => navigate("/trash")}
-        />
-      </ListGroup>
-
-      {/* 外观与隐私 */}
-      <SectionLabel text="外观与隐私" />
-      <ListGroup>
-        <Row
-          icon={<Moon size={20} className="text-[var(--m-ink-2)]" />}
-          label="深色模式"
-          right={<span className="text-xs text-[var(--m-ink-3)]">跟随系统</span>}
-          info="跟随系统设置，暂不支持手动切换"
-        />
-        <Row
-          icon={<Palette size={20} className="text-[var(--m-accent)]" />}
-          label="主题与字体"
-          info="桌面专属"
-        />
-        <Row
-          icon={<LockKeyhole size={20} className="text-[var(--m-danger)]" />}
-          label="隐藏文档 PIN"
-          onClick={() => navigate("/hidden")}
-        />
-        <Row
-          icon={<KeyRound size={20} className="text-[var(--m-warning)]" />}
-          label="文档加密 Vault"
-          info="桌面专属（移动端只读已加密文档）"
-        />
-      </ListGroup>
-
-      {/* 功能与扩展 */}
-      <SectionLabel text="功能与扩展" />
-      <ListGroup>
-        <Row
-          icon={<Boxes size={20} className="text-[var(--m-primary)]" />}
-          label="功能模块"
-          onClick={() => navigate("/feature-toggle")}
-        />
-        <Row
-          icon={<Sparkles size={20} className="text-[var(--m-accent)]" />}
-          label="AI 模型管理"
-          right={
-            <span className="text-xs text-[var(--m-ink-3)]">
-              {counts.modelCount} 个
-            </span>
-          }
-          onClick={() => navigate("/ai")}
-        />
-        <Row
-          icon={<Plug size={20} className="text-[var(--m-primary)]" />}
-          label="MCP 服务器"
-          info="MCP 走子进程 sidecar，移动端沙盒禁止 spawn"
-        />
-        <Row
-          icon={<Info size={20} className="text-[var(--m-ink-2)]" />}
-          label="关于"
-          right={
-            <span className="text-xs text-[var(--m-ink-3)]">
-              {version ? `v${version}` : "—"}
-            </span>
-          }
-          onClick={() => navigate("/about")}
-        />
-      </ListGroup>
-
-      <div className="h-24" />
-    </div>
+  /** 全部功能：活动栏顺序 + 同一套显示规则 */
+  const features = useMemo(
+    () =>
+      [...NAV_GROUPS.flat(), ...NAV_BOTTOM].filter(
+        (it) => !EXCLUDED_VIEWS.includes(it.view) && (it.core || enabledViews.has(it.view as ActiveView)),
+      ),
+    [enabledViews],
   );
-}
 
-function LearnCard({
-  icon,
-  iconBg,
-  label,
-  badge,
-  badgeColor,
-  sub,
-  onClick,
-}: {
-  icon: React.ReactNode;
-  iconBg: string;
-  label: string;
-  badge?: string;
-  badgeColor?: string;
-  sub?: string;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className="flex flex-col items-center gap-1 rounded-2xl bg-[var(--m-surface)] py-4 shadow-sm active:scale-95 transition-transform"
-    >
-      <div
-        className={`flex h-10 w-10 items-center justify-center rounded-xl ${iconBg}`}
-      >
-        {icon}
-      </div>
-      <span className="text-xs font-medium text-[var(--m-ink-2)]">{label}</span>
-      {badge && (
-        <span
-          className={`rounded-full px-1.5 text-[10px] font-medium ${badgeColor}`}
-        >
-          {badge}
-        </span>
-      )}
-      {!badge && sub && <span className="text-[10px] text-[var(--m-ink-2)]">{sub}</span>}
-    </button>
-  );
-}
+  const badgeOf = (view: string): number => {
+    if (view === "cards") return counts.dueCards;
+    if (view === "tasks") return urgentTodoCount;
+    return 0;
+  };
+  const captionOf = (view: string): string | undefined => {
+    if (view === "graph" && stats) return `${stats.total_notes} 节点`;
+    if (view === "prompts") return `${counts.promptCount} 条`;
+    if (view === "trash" && counts.trashCount > 0) return `${counts.trashCount} 项`;
+    return undefined;
+  };
 
-function StatCard({
-  value,
-  label,
-  color = "text-[var(--m-ink-1)]",
-}: {
-  value: number | string;
-  label: string;
-  color?: string;
-}) {
-  return (
-    <div className="rounded-2xl bg-[var(--m-surface)] py-3 text-center shadow-sm">
-      <div className={`text-xl font-bold ${color}`}>{value}</div>
-      <div className="mt-0.5 text-[11px] text-[var(--m-ink-2)]">{label}</div>
-    </div>
-  );
-}
+  const backend = backends?.find((b) => b.enabled) ?? backends?.[0] ?? null;
+  const lastSync = backend ? [backend.lastPullTs, backend.lastPushTs].filter(Boolean).sort().pop() ?? null : null;
 
-function SectionLabel({ text }: { text: string }) {
-  return (
-    <div className="px-4 pt-4 pb-2 text-xs font-medium text-[var(--m-ink-3)]">
-      {text}
-    </div>
-  );
-}
+  /** 长按格子：选放到底部哪个位置（4 个位置；已在的就是换位） */
+  const tabItems: ActionSheetItem[] = tabFor
+    ? (() => {
+        const key = tabFor.view as MobileTabKey;
+        return tabKeys.map((k, slot) => {
+          const here = k === key;
+          return {
+            key: `slot-${slot}`,
+            label: here ? `第 ${slot + 1} 个位置（当前）` : `放到第 ${slot + 1} 个位置`,
+            extra: here ? undefined : `替换「${MOBILE_TAB_REGISTRY[k]?.label ?? k}」`,
+            onClick: () => {
+              if (here) return;
+              useAppStore.getState().setMobileTabKey(slot, key);
+              message.success(`已放到底部第 ${slot + 1} 个位置`);
+            },
+          };
+        });
+      })()
+    : [];
 
-function ListGroup({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="px-4">
-      <div className="divide-y divide-[var(--m-line-weak)] rounded-2xl bg-[var(--m-surface)]">
-        {children}
-      </div>
-    </div>
-  );
-}
-
-function Row({
-  icon,
-  label,
-  right,
-  onClick,
-  info,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  right?: React.ReactNode;
-  onClick?: () => void;
-  /** 仅信息提示（点击后弹 toast 解释为什么不可用），不显示 chevron */
-  info?: string;
-}) {
-  const isInteractive = !!onClick && !info;
-  const handleClick = () => {
-    if (info) {
-      message.info(info);
+  function onFeatureLongPress(it: NavItem) {
+    if (!(it.view in MOBILE_TAB_REGISTRY)) {
+      message.info(`「${it.label}」暂不能放到底部 Tab`);
       return;
     }
-    onClick?.();
-  };
+    setTabFor(it);
+  }
+
+  function pickTheme(t: ThemeMeta) {
+    // 与 PC ThemePicker 同一写法：先记下该类别用哪套，再切类别；store 订阅负责持久化
+    const st = useAppStore.getState();
+    if (t.category === "light") st.setLightTheme(t.key);
+    else st.setDarkTheme(t.key);
+    st.setThemeCategory(t.category);
+  }
+
+  const iconStyle = { color: "var(--m-ink2)" };
+
   return (
-    <button
-      onClick={handleClick}
-      className={`flex w-full items-center gap-3 px-4 py-3 ${
-        isInteractive ? "active:bg-[var(--m-well)]" : "active:bg-[var(--m-well)]"
-      } ${info ? "opacity-70" : ""}`}
-    >
-      {icon}
-      <span className="flex-1 text-left text-sm text-[var(--m-ink-1)]">{label}</span>
-      {info ? (
-        <span className="text-xs text-[var(--m-ink-3)]">不可用</span>
-      ) : (
-        right
-      )}
-      {isInteractive && (
-        <ChevronRight size={16} className="text-[var(--m-ink-3)]" />
-      )}
-    </button>
+    <div className="mx-auto w-full max-w-[860px] pb-24">
+      {/* 头部（原型 12）：渐变图标块 + 20px 标题 + 统计 */}
+      <div className="m-gutter flex items-center gap-3.5 pt-3">
+        <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-[12px]" style={{ background: "var(--m-grad)", color: "var(--m-on-accent)" }}>
+          <BookOpenText size={24} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[20px] font-bold" style={{ color: "var(--m-ink)" }}>
+            我的知识库
+          </div>
+          <div className="m-t-meta m-num">
+            {stats ? `${stats.total_notes} 篇笔记 · ${stats.total_words.toLocaleString()} 字 · ${stats.total_links} 条双链 · ${stats.total_tags} 个标签` : "　"}
+          </div>
+          {stats && stats.today_updated > 0 && <div className="m-t-cap">今天更新了 {stats.today_updated} 篇</div>}
+        </div>
+      </div>
+
+      {/* 同步行（原型 12）：状态图标块 + 两行文字 + 右侧文字按钮 */}
+      <div className="m-gutter mt-5">
+        <MGroup className="flex min-h-[60px] items-center gap-3 pr-1 pl-3">
+          <button type="button" className="flex min-h-[44px] min-w-0 flex-1 items-center gap-3 text-left" onClick={() => navigate("/sync")}>
+            <span
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px]"
+              style={backend ? { background: "var(--m-ok-soft)", color: "var(--m-ok)" } : { background: "var(--m-well)", color: "var(--m-ink3)" }}
+            >
+              {backend ? <CloudCheck size={18} /> : <CloudOff size={18} />}
+            </span>
+            <span className="min-w-0">
+              <span className="block truncate text-[15px] font-semibold" style={{ color: "var(--m-ink)" }}>
+                {backends === null ? "同步" : backend ? `${lastSync ? "已同步" : "未同步过"} ${backend.name}` : "还没配置同步"}
+              </span>
+              <span className="m-t-cap block truncate" style={backend?.lastError ? { color: "var(--m-bad)" } : undefined}>
+                {backend
+                  ? backend.lastError
+                    ? `上次同步出错：${backend.lastError}`
+                    : lastSync
+                      ? `${relativeTime(lastSync)}同步`
+                      : "点立即同步做第一次同步"
+                  : "WebDAV / S3，和桌面端互通"}
+              </span>
+            </span>
+          </button>
+          {backend ? (
+            <button
+              type="button"
+              className="flex h-11 shrink-0 items-center px-3 text-[14px] font-bold"
+              style={{ color: "var(--m-accent-ink)" }}
+              onClick={() => navigate("/sync", { state: { syncNow: backend.id } })}
+            >
+              立即同步
+            </button>
+          ) : (
+            <button type="button" className="flex h-11 shrink-0 items-center px-3 text-[14px] font-bold" style={{ color: "var(--m-accent-ink)" }} onClick={() => navigate("/sync")}>
+              去设置
+            </button>
+          )}
+        </MGroup>
+      </div>
+
+      {/* 全部功能 */}
+      <div className="m-gutter mt-6">
+        <MSectionHeader className="mb-2" title="全部功能" action={<span className="m-t-cap">长按可放到底部 Tab</span>} />
+        <MGroup className="grid grid-cols-4 py-2">
+          {features.map((it) => (
+            <FeatureCell
+              key={it.view}
+              item={it}
+              label={CELL_LABEL[it.view] ?? it.short ?? it.label}
+              inTab={tabKeys.includes(it.view as MobileTabKey)}
+              badge={badgeOf(it.view)}
+              caption={captionOf(it.view)}
+              onClick={() => navigate(it.route)}
+              onLongPress={() => onFeatureLongPress(it)}
+            />
+          ))}
+        </MGroup>
+        <div className="m-t-cap mt-1.5 flex items-center gap-1.5">
+          <span className="m-dot" style={{ background: "var(--m-accent)", width: 7, height: 7 }} /> 已在底部 Tab
+        </div>
+      </div>
+
+      {/* 设置 */}
+      <div className="m-gutter mt-6">
+        <MSectionHeader className="mb-2" title="设置" />
+        <MGroup>
+          <MRow icon={<Palette size={20} style={iconStyle} />} chevron right={currentTheme?.label} onClick={() => setThemeOpen(true)}>
+            外观与主题
+          </MRow>
+          <MRow icon={<Sparkles size={20} style={iconStyle} />} chevron right={`${counts.modelCount} 个`} onClick={() => setModelsOpen(true)}>
+            模型服务
+          </MRow>
+          <MRow icon={<Boxes size={20} style={iconStyle} />} chevron onClick={() => navigate("/feature-toggle")}>
+            功能模块与底部 Tab
+          </MRow>
+          <MRow
+            icon={<ArrowLeftRight size={20} style={iconStyle} />}
+            right={<MSwitch on={swipeNav} />}
+            role="switch"
+            aria-checked={swipeNav}
+            onClick={() => {
+              const next = !swipeNav;
+              setSwipeNavEnabled(next);
+              setSwipeNav(next);
+            }}
+          >
+            阅读时左右滑切换笔记
+          </MRow>
+        </MGroup>
+
+        <div className="m-t-cap mt-4 mb-1.5 px-1">隐私</div>
+        <MGroup>
+          <MRow icon={<LockKeyhole size={20} style={iconStyle} />} chevron onClick={() => navigate("/hidden")}>
+            隐藏笔记 PIN
+          </MRow>
+          <DesktopOnlyRow icon={<KeyRound size={20} style={iconStyle} />} label="笔记加密 Vault" info="主密码在桌面端设置（同步后手机通用）；手机端可解锁查看、编辑和加密笔记" />
+        </MGroup>
+
+        <div className="m-t-cap mt-4 mb-1.5 px-1">数据</div>
+        <MGroup>
+          <MRow icon={<Cloud size={20} style={iconStyle} />} chevron right={backend?.name} onClick={() => navigate("/sync")}>
+            云端同步
+          </MRow>
+          <MRow icon={<FolderInput size={20} style={iconStyle} />} chevron right=".md / .txt" onClick={() => navigate("/quick-create")}>
+            导入笔记
+          </MRow>
+          <DesktopOnlyRow icon={<FileArchive size={20} style={iconStyle} />} label="导出 / 备份" info="导出与整库备份在桌面端操作" />
+          <DesktopOnlyRow icon={<Plug size={20} style={iconStyle} />} label="MCP 服务器" info="MCP 走子进程 sidecar，移动端沙盒禁止 spawn" />
+        </MGroup>
+
+        <div className="m-t-cap mt-4 mb-1.5 px-1">关于与更新</div>
+        <MGroup>
+          <MRow
+            icon={<RefreshCw size={20} style={iconStyle} />}
+            right={
+              checkingUpdate ? (
+                "检查中…"
+              ) : pendingUpdate ? (
+                // 启动静默检查已经发现新版了，直接把版本号摆出来，省一次点击
+                <span style={{ color: "var(--m-bad)", fontWeight: 600 }}>v{pendingUpdate.latest_version} 可更新</span>
+              ) : undefined
+            }
+            onClick={() => void handleCheckUpdate()}
+          >
+            检查更新
+          </MRow>
+          <MRow icon={<Info size={20} style={iconStyle} />} chevron right={version ? `v${version}` : undefined} onClick={() => navigate("/about")}>
+            关于
+          </MRow>
+        </MGroup>
+      </div>
+
+      {/* 外观与主题：手机端的颜色全部从主题变量推导，9 套都可用 */}
+      <MSheet open={themeOpen} title="外观与主题" caption="选哪套就切到哪套；浅色 / 深色各记住自己上次用的那套" onClose={() => setThemeOpen(false)}>
+        {(["light", "dark"] as const).map((cat) => (
+          <div key={cat} className={cat === "dark" ? "mt-3" : undefined}>
+            <div className="m-t-cap mb-1.5 px-1">{cat === "light" ? "浅色" : "深色"}</div>
+            <div className="m-group">
+              {themes
+                .filter((t) => t.category === cat)
+                .map((t) => (
+                  <PickRow
+                    key={t.key}
+                    label={
+                      <span className="flex min-w-0 flex-col">
+                        <span className="truncate">{t.label}</span>
+                        <span className="m-t-cap truncate font-normal">{t.description}</span>
+                      </span>
+                    }
+                    icon={<ThemeSwatch colors={t.colors} />}
+                    active={t.key === currentTheme?.key}
+                    onClick={() => pickTheme(t)}
+                  />
+                ))}
+            </div>
+          </div>
+        ))}
+      </MSheet>
+
+      <ActionSheet
+        open={!!tabFor}
+        title={tabFor ? `「${CELL_LABEL[tabFor.view] ?? tabFor.label}」放到底部 Tab` : ""}
+        subtitle="底部有 4 个位置可换，「我的」固定在最右"
+        items={tabItems}
+        onClose={() => setTabFor(null)}
+      />
+
+      {/*
+        下载进度：故意做成不可关闭（无 X / 点遮罩不关）—— 下载是后端 tokio 任务，
+        前端关掉对话框并不会真的中止它，给个"取消"只会让用户以为停了。
+        真中断（杀进程 / 切后台被回收）时 .part 留在 cache 里，下次点更新自动续传。
+      */}
+      <Modal
+        open={downloading !== null}
+        title={`正在下载 v${downloading?.latest_version ?? ""}`}
+        footer={null}
+        closable={false}
+        maskClosable={false}
+        keyboard={false}
+      >
+        <Progress
+          percent={progress.percent}
+          status="active"
+          // total 为 0 = 服务端没给 Content-Length，百分比无意义，只显示已下字节
+          format={() =>
+            progress.total > 0 ? `${progress.percent}%` : formatBytes(progress.downloaded)
+          }
+        />
+        <div className="mt-2 text-xs text-[var(--m-ink3)]">
+          {progress.total > 0
+            ? `${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}`
+            : "下载中…"}
+        </div>
+        <div className="mt-3 text-xs text-[var(--m-ink3)]">
+          下载完成后会自动拉起系统安装器。请保持应用在前台。
+        </div>
+      </Modal>
+
+      <MobileAiModelsSheet open={modelsOpen} onClose={() => setModelsOpen(false)} onChanged={onModelsChanged} />
+
+    </div>
   );
 }
 
+/** 字节数转人类可读（下载进度用，保留一位小数） */
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** 全部功能的一格：活动栏同款图标 + 名字；已在底部 Tab 带点；数量角标 / 小字说明 */
+function FeatureCell({
+  item,
+  label,
+  inTab,
+  badge,
+  caption,
+  onClick,
+  onLongPress,
+}: {
+  item: NavItem;
+  label: string;
+  inTab: boolean;
+  badge: number;
+  caption?: string;
+  onClick: () => void;
+  onLongPress: () => void;
+}) {
+  const lp = useLongPress(onLongPress, { onClick });
+  const icon = isValidElement(item.icon) ? cloneElement(item.icon as ReactElement<{ size?: number }>, { size: 22 }) : item.icon;
+  return (
+    <div
+      {...lp}
+      role="button"
+      tabIndex={0}
+      aria-label={item.label}
+      className="flex min-h-[70px] cursor-pointer select-none flex-col items-center justify-center gap-2 py-3 text-[12px] active:opacity-70"
+      style={{ WebkitTouchCallout: "none", color: "var(--m-ink2)" }}
+    >
+      <span className="relative flex">
+        {icon}
+        {badge > 0 && (
+          <span className="m-badge m-num" aria-label={`${badge} 项待处理`}>
+            {badge > 99 ? "99+" : badge}
+          </span>
+        )}
+        {inTab && badge === 0 && <span className="absolute -top-1.5 -right-2.5 h-[7px] w-[7px] rounded-full" style={{ background: "var(--m-accent)" }} aria-label="已在底部 Tab" />}
+      </span>
+      <span className="leading-[18px]">{label}</span>
+      {/* 4 列下格子窄，原来第二行的说明（「N 条」等）收进读屏文字 */}
+      {caption && <span className="sr-only">{caption}</span>}
+    </div>
+  );
+}
+
+/** 桌面端才能用的设置：右侧写「桌面端」、不带箭头，点了说明原因 */
+function DesktopOnlyRow({ icon, label, info }: { icon: ReactNode; label: string; info: string }) {
+  return (
+    <MRow icon={icon} right="桌面端" onClick={() => message.info(info)}>
+      {label}
+    </MRow>
+  );
+}
+
+/** 主题小色卡：底色 + 主色 + 点缀色 */
+function ThemeSwatch({ colors }: { colors: [string, string, string, string] }) {
+  const [bg, primary, accent] = colors;
+  return (
+    <span className="relative inline-block h-6 w-6 overflow-hidden rounded-[var(--m-r-s)]" style={{ background: bg, boxShadow: "inset 0 0 0 1px var(--m-hair)" }}>
+      <span className="absolute right-0 bottom-0 left-0 h-2" style={{ background: primary }} />
+      <span className="absolute top-1 right-1 h-2 w-2 rounded-full" style={{ background: accent }} />
+    </span>
+  );
+}

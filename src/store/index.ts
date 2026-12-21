@@ -236,6 +236,16 @@ export const EDITOR_RULE_LABELS: Record<EditorRuleLines, string> = {
   grid: "网格",
 };
 
+export type EditorTableDensity = "compact" | "normal" | "loose";
+export const EDITOR_TABLE_DENSITY_LABELS: Record<EditorTableDensity, string> = {
+  compact: "紧凑",
+  normal: "标准",
+  loose: "宽松",
+};
+export function isEditorTableDensity(v: unknown): v is EditorTableDensity {
+  return v === "compact" || v === "normal" || v === "loose";
+}
+
 export const EDITOR_LAYOUT_DEFAULTS = {
   readingWidth: 820,
   paper: true,
@@ -252,6 +262,8 @@ export const EDITOR_LAYOUT_DEFAULTS = {
   guideLine: false,
   /** 表格单元格内容垂直居中（默认顶端对齐）；纯显示偏好，不写进 .md */
   tableVCenter: false,
+  /** 表格行距密度：compact / normal / loose（纯显示偏好） */
+  tableDensity: "normal" as EditorTableDensity,
 };
 
 /**
@@ -470,6 +482,8 @@ interface AppStore {
   editorGuideLine: boolean;
   /** 表格单元格内容垂直居中（持久化，纯显示偏好） */
   editorTableVCenter: boolean;
+  /** 表格行距密度（持久化，纯显示偏好） */
+  editorTableDensity: EditorTableDensity;
   /**
    * 编辑器「高亮」快捷键（accelerator 字符串，如 "CommandOrControl+Shift+H"，持久化）。
    *
@@ -791,6 +805,7 @@ interface AppStore {
   setEditorGuideLine: (on: boolean) => void;
   /** 切换表格内容垂直居中 */
   setEditorTableVCenter: (on: boolean) => void;
+  setEditorTableDensity: (d: EditorTableDensity) => void;
   /** 设置编辑器高亮快捷键（accelerator 字符串；传空串 = 禁用高亮快捷键） */
   setEditorHighlightShortcut: (accel: string) => void;
   /** 设置全局界面缩放（自动 clamp 到 [UI_SCALE_MIN, UI_SCALE_MAX]，标记用户已手动设置） */
@@ -1015,6 +1030,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   editorHeadingNumberSkipManual: EDITOR_LAYOUT_DEFAULTS.headingNumberSkipManual,
   editorGuideLine: EDITOR_LAYOUT_DEFAULTS.guideLine,
   editorTableVCenter: EDITOR_LAYOUT_DEFAULTS.tableVCenter,
+  editorTableDensity: EDITOR_LAYOUT_DEFAULTS.tableDensity,
   editorHighlightShortcut: EDITOR_HIGHLIGHT_SHORTCUT_DEFAULT,
   uiScale: UI_SCALE_DEFAULT,
   uiScaleUserSet: false,
@@ -1394,6 +1410,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       editorHeadingNumberSkipManual: EDITOR_LAYOUT_DEFAULTS.headingNumberSkipManual,
       editorGuideLine: EDITOR_LAYOUT_DEFAULTS.guideLine,
       editorTableVCenter: EDITOR_LAYOUT_DEFAULTS.tableVCenter,
+      editorTableDensity: EDITOR_LAYOUT_DEFAULTS.tableDensity,
     }),
   setEditorReadingWidth: (w) => {
     const n = Math.round(Number(w) || 0);
@@ -1418,6 +1435,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ editorHeadingNumberSkipManual: !!on }),
   setEditorGuideLine: (on) => set({ editorGuideLine: !!on }),
   setEditorTableVCenter: (on) => set({ editorTableVCenter: !!on }),
+  setEditorTableDensity: (d) =>
+    set({ editorTableDensity: isEditorTableDensity(d) ? d : "normal" }),
   setEditorHighlightShortcut: (accel) =>
     set({ editorHighlightShortcut: typeof accel === "string" ? accel.trim() : "" }),
   setUiScale: (scale) => {
@@ -1715,6 +1734,7 @@ export function applyEditorLayout(state: {
   editorHeadingNumber: boolean;
   editorGuideLine: boolean;
   editorTableVCenter: boolean;
+  editorTableDensity: EditorTableDensity;
 }) {
   const root = document.documentElement;
   if (state.editorReadingWidth > 0) {
@@ -1731,6 +1751,7 @@ export function applyEditorLayout(state: {
   );
   root.setAttribute("data-editor-guide-line", state.editorGuideLine ? "1" : "0");
   root.setAttribute("data-editor-table-vcenter", state.editorTableVCenter ? "1" : "0");
+  root.setAttribute("data-editor-table-density", state.editorTableDensity);
 }
 
 /**
@@ -2014,6 +2035,10 @@ export async function loadThemeFromStore() {
     if (typeof etvc === "boolean") {
       useAppStore.getState().setEditorTableVCenter(etvc);
     }
+    const etd = await store.get<string>("editorTableDensity");
+    if (isEditorTableDensity(etd)) {
+      useAppStore.getState().setEditorTableDensity(etd);
+    }
     const ehn = await store.get<boolean>("editorHeadingNumber");
     if (typeof ehn === "boolean") {
       useAppStore.getState().setEditorHeadingNumber(ehn);
@@ -2234,6 +2259,7 @@ function collectPersistPayload(state: AppStore): Record<string, unknown> {
     editorHeadingNumberSkipManual: state.editorHeadingNumberSkipManual,
     editorGuideLine: state.editorGuideLine,
     editorTableVCenter: state.editorTableVCenter,
+    editorTableDensity: state.editorTableDensity,
     editorHighlightShortcut: state.editorHighlightShortcut,
     uiScale: state.uiScale,
     uiScaleUserSet: state.uiScaleUserSet,

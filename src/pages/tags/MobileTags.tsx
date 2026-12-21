@@ -1,55 +1,38 @@
 import { useEffect, useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
-import { ChevronLeft, ChevronRight, Plus, X, Palette } from "lucide-react";
-import { Modal, Input, message } from "antd";
+import { Check, ChevronRight, Palette, Pencil, Plus, Trash2 } from "lucide-react";
+import { Modal, message } from "antd";
 import { tagApi } from "@/lib/api";
 import type { Tag } from "@/types";
+import { TAG_COLORS } from "@/components/TagColorPicker";
+import { tagDot } from "@/lib/tagColor";
+import { MGroup, MNavBar, MRow, MSectionHeader } from "@/components/mobile/primitives";
+import { MSheet } from "@/components/mobile/MSheet";
 import { TextPromptModal } from "@/components/mobile/TextPromptModal";
 
 /**
- * 移动端标签管理页（设计稿：05-tags.html）
+ * 移动端标签管理页（v4 样式，交互同原版）
  *
  * 路由 /tags —— isMobile=true 时通过 wrapper 加载本组件。
  *
- * 功能：
- * - 顶部：返回 + 「标签」 + 新增 +
- * - 标签云（按 note_count 降序，字号大小动态）
- * - 标签列表（点 chevron 进入该标签的文档列表 — 暂跳搜索 ?q=#tag）
- * - 点击调色盘按钮 → 弹出底部颜色选择 + 删除/重命名
+ * - 顶栏：返回 + 「标签」 + 新增
+ * - 标签云（按 note_count 降序，字号随使用频率）
+ * - 标签列表：点名字看相关笔记（暂跳搜索 ?q=#tag）；右侧调色盘 → 底部面板：颜色 / 重命名 / 查看笔记 / 删除
  *
- * MVP 不实现：
- * - 标签 → 该标签下文档列表（需要 search 接口支持 tag_id 参数，先用 search keyword 替代）
+ * 颜色与 PC 统一用十六进制（TAG_COLORS）：旧版手机端写的是 blue / green 这类名字，PC 认不出、显示成无色；
+ * 读的时候两种都认（tagDot），写入一律十六进制。
  */
 
-const COLOR_PALETTE: { name: string; bg: string; text: string; dot: string }[] = [
-  { name: "blue",   bg: "bg-blue-50",   text: "text-blue-700",   dot: "bg-blue-500" },
-  { name: "green",  bg: "bg-green-50",  text: "text-green-700",  dot: "bg-green-500" },
-  { name: "orange", bg: "bg-orange-50", text: "text-orange-700", dot: "bg-orange-500" },
-  { name: "purple", bg: "bg-purple-50", text: "text-purple-700", dot: "bg-purple-500" },
-  { name: "pink",   bg: "bg-pink-50",   text: "text-pink-700",   dot: "bg-pink-500" },
-  { name: "yellow", bg: "bg-yellow-50", text: "text-yellow-700", dot: "bg-yellow-500" },
-  { name: "red",    bg: "bg-red-50",    text: "text-red-700",    dot: "bg-red-500" },
-  { name: "cyan",   bg: "bg-cyan-50",   text: "text-cyan-700",   dot: "bg-cyan-500" },
-  { name: "slate",  bg: "bg-[var(--m-well)]", text: "text-[var(--m-ink-2)]", dot: "bg-[var(--m-ink-3)]" },
-];
+/** 手机面板里给的色板：取 PC 色板第一排 10 色，够挑又不至于一屏放不下 */
+const PALETTE = TAG_COLORS.slice(0, 10);
 
-function colorClass(name: string | null): { bg: string; text: string; dot: string } {
-  const c = COLOR_PALETTE.find((p) => p.name === name);
-  if (c) return c;
-  return {
-    bg: "bg-[var(--m-well)]",
-    text: "text-[var(--m-ink-2)]",
-    dot: "bg-[var(--m-ink-3)]",
-  };
-}
-
-/** 按 note_count 决定 chip 字号（标签云效果） */
-function fontByCount(n: number, maxCount: number): string {
-  if (maxCount === 0) return "text-sm";
+/** 按 note_count 决定标签云字号（最小 13，保持 ≥12 的可读下限） */
+function fontByCount(n: number, maxCount: number): { fontSize: number; fontWeight: number } {
+  if (maxCount === 0) return { fontSize: 14, fontWeight: 500 };
   const ratio = n / maxCount;
-  if (ratio >= 0.7) return "text-base font-bold";
-  if (ratio >= 0.4) return "text-sm font-medium";
-  return "text-xs";
+  if (ratio >= 0.7) return { fontSize: 16, fontWeight: 700 };
+  if (ratio >= 0.4) return { fontSize: 14, fontWeight: 600 };
+  return { fontSize: 13, fontWeight: 500 };
 }
 
 export function MobileTags() {
@@ -58,14 +41,15 @@ export function MobileTags() {
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState<Tag | null>(null);
   const [renameOpen, setRenameOpen] = useState(false);
-  const [renameValue, setRenameValue] = useState("");
-  const [addOpen, setAddOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const list = await tagApi.list();
       setTags(list);
+      // 面板开着时同步最新数据（改颜色后勾选要跟着变）
+      setEditing((cur) => (cur ? list.find((t) => t.id === cur.id) ?? null : null));
     } catch (e) {
       console.error("[MobileTags] load failed:", e);
     } finally {
@@ -80,7 +64,7 @@ export function MobileTags() {
   const sorted = [...tags].sort((a, b) => b.note_count - a.note_count);
   const maxCount = sorted[0]?.note_count ?? 0;
 
-  async function createTag(name: string) {
+  async function createNew(name: string) {
     try {
       await tagApi.create(name);
       message.success("已创建");
@@ -100,17 +84,11 @@ export function MobileTags() {
     }
   }
 
-  function openRename(t: Tag) {
-    setRenameValue(t.name);
-    setRenameOpen(true);
-  }
-  async function submitRename() {
-    if (!editing || !renameValue.trim()) return;
+  async function submitRename(name: string) {
+    if (!editing) return;
     try {
-      await tagApi.rename(editing.id, renameValue.trim());
+      await tagApi.rename(editing.id, name);
       message.success("已重命名");
-      setRenameOpen(false);
-      setEditing(null);
       await load();
     } catch (e) {
       message.error(`重命名失败: ${e}`);
@@ -119,11 +97,12 @@ export function MobileTags() {
 
   function deleteTag(t: Tag) {
     Modal.confirm({
-      title: `删除标签「#${t.name}」？`,
-      content: "关联的文档会失去这个标签，文档本身不会删除。",
+      title: `删除「#${t.name}」？`,
+      content: "关联的笔记会失去这个标签。",
       okText: "删除",
-      okButtonProps: { danger: true },
+      okType: "danger",
       cancelText: "取消",
+      centered: true,
       onOk: async () => {
         try {
           await tagApi.delete(t.id);
@@ -143,183 +122,117 @@ export function MobileTags() {
   }
 
   return (
-    <div className="text-[var(--m-ink-1)]">
-      {/* 顶栏 */}
-      <header className="flex h-12 items-center justify-between border-b border-[var(--m-line)] bg-[var(--m-surface)] px-2">
-        <button
-          onClick={() => navigate(-1)}
-          aria-label="返回"
-          className="flex h-10 w-10 items-center justify-center"
-        >
-          <ChevronLeft size={24} className="text-[var(--m-ink-2)]" />
-        </button>
-        <h1 className="text-base font-semibold">标签</h1>
-        <button
-          onClick={() => setAddOpen(true)}
-          aria-label="新增标签"
-          className="flex h-10 w-10 items-center justify-center"
-        >
-          <Plus size={22} className="text-[var(--kb-primary)]" />
-        </button>
-      </header>
+    <div className="mx-auto w-full max-w-[860px] pb-12">
+      <MNavBar
+        onBack={() => navigate(-1)}
+        title="标签"
+        actions={
+          <button type="button" aria-label="新增标签" className="m-icon-btn" style={{ color: "var(--m-accent-ink)" }} onClick={() => setCreateOpen(true)}>
+            <Plus size={22} />
+          </button>
+        }
+      />
 
-      <div className="bg-[var(--m-page)] pb-12">
-        {/* 标签云 */}
-        <div className="px-4 py-3">
-          <div className="mb-2 text-xs font-medium text-[var(--m-ink-3)]">
-            标签云 · 按使用频率
-          </div>
-          <div className="rounded-2xl bg-[var(--m-surface)] p-4">
-            {loading ? (
-              <div className="text-center text-sm text-[var(--m-ink-3)] py-4">
-                加载中…
-              </div>
-            ) : sorted.length === 0 ? (
-              <div className="text-center text-sm text-[var(--m-ink-3)] py-4">
-                还没有标签，点右上 + 新建
-              </div>
-            ) : (
-              <div className="flex flex-wrap gap-2">
-                {sorted.map((t) => {
-                  const c = colorClass(t.color);
-                  return (
-                    <button
-                      key={t.id}
-                      onClick={() => gotoTagNotes(t)}
-                      className={`rounded-full px-3 py-1.5 ${c.bg} ${c.text} ${fontByCount(t.note_count, maxCount)}`}
-                    >
-                      #{t.name} {t.note_count}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* 标签列表 */}
-        {sorted.length > 0 && (
-          <div className="px-4 py-2">
-            <div className="mb-2 flex items-center justify-between text-xs font-medium text-[var(--m-ink-3)]">
-              <span>全部 {sorted.length} 个标签</span>
+      {/* 标签云 */}
+      <div className="m-gutter mt-2">
+        <MSectionHeader className="mb-2 px-1" title="标签云" action={<span className="m-t-cap">按使用频率</span>} />
+        <MGroup className="p-3">
+          {loading ? (
+            <div className="m-t-meta py-4 text-center">加载中…</div>
+          ) : sorted.length === 0 ? (
+            <div className="m-t-meta py-4 text-center">还没有标签，点右上 + 新建</div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {sorted.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => gotoTagNotes(t)}
+                  className="m-chip gap-1.5"
+                  style={{ background: "var(--m-well)", color: "var(--m-ink)", ...fontByCount(t.note_count, maxCount) }}
+                >
+                  <span className="m-dot" style={{ background: tagDot(t.color) }} />#{t.name}
+                  <span className="m-num" style={{ color: "var(--m-ink3)", fontWeight: 500 }}>
+                    {t.note_count}
+                  </span>
+                </button>
+              ))}
             </div>
-            <div className="divide-y divide-[var(--m-line-weak)] rounded-2xl bg-[var(--m-surface)]">
-              {sorted.map((t) => {
-                const c = colorClass(t.color);
-                const isEditing = editing?.id === t.id;
-                return (
-                  <div key={t.id}>
-                    <div
-                      className={`flex items-center gap-3 px-4 py-3 ${
-                        isEditing ? "bg-[var(--m-well)]" : ""
-                      }`}
-                    >
-                      <div className={`h-3 w-3 rounded-full ${c.dot}`} />
-                      <button
-                        onClick={() => gotoTagNotes(t)}
-                        className="flex-1 text-left text-sm font-medium text-[var(--m-ink-1)]"
-                      >
-                        #{t.name}
-                      </button>
-                      <span className="text-xs text-[var(--m-ink-3)]">
-                        {t.note_count}
-                      </span>
-                      <button
-                        onClick={() => setEditing(isEditing ? null : t)}
-                        aria-label="编辑"
-                        className="flex h-7 w-7 items-center justify-center"
-                      >
-                        {isEditing ? (
-                          <X size={16} className="text-[var(--m-ink-2)]" />
-                        ) : (
-                          <Palette size={16} className="text-[var(--m-ink-3)]" />
-                        )}
-                      </button>
-                    </div>
-                    {isEditing && (
-                      <div className="bg-[var(--m-well)] px-4 pb-3">
-                        <div className="mb-2 text-xs text-[var(--m-ink-2)]">
-                          选择颜色
-                        </div>
-                        <div className="flex flex-wrap gap-2">
-                          {COLOR_PALETTE.map((p) => (
-                            <button
-                              key={p.name}
-                              onClick={() => setColor(t, p.name)}
-                              aria-label={p.name}
-                              className={`h-8 w-8 rounded-full ${p.dot} ${
-                                t.color === p.name
-                                  ? "ring-2 ring-[var(--m-primary)]"
-                                  : ""
-                              }`}
-                            />
-                          ))}
-                          <button
-                            onClick={() => setColor(t, null)}
-                            aria-label="清除颜色"
-                            className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--m-line)] text-xs text-[var(--m-ink-2)]"
-                          >
-                            清
-                          </button>
-                        </div>
-                        <div className="mt-3 flex gap-2">
-                          <button
-                            onClick={() => deleteTag(t)}
-                            className="flex h-9 flex-1 items-center justify-center rounded-lg bg-[var(--m-tint-danger)] text-sm font-medium text-[var(--m-danger)]"
-                          >
-                            删除标签
-                          </button>
-                          <button
-                            onClick={() => openRename(t)}
-                            className="flex h-9 flex-1 items-center justify-center rounded-lg bg-[var(--m-primary)] text-sm font-medium text-[var(--m-on-primary)]"
-                          >
-                            重命名
-                          </button>
-                          <button
-                            onClick={() => gotoTagNotes(t)}
-                            aria-label="查看相关文档"
-                            className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--m-well)] text-[var(--m-ink-2)]"
-                          >
-                            <ChevronRight size={16} />
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+          )}
+        </MGroup>
       </div>
 
-      {/* 重命名 Modal */}
-      <Modal
-        title={`重命名 #${editing?.name ?? ""}`}
-        open={renameOpen}
-        onOk={submitRename}
-        onCancel={() => setRenameOpen(false)}
-        okText="保存"
-        cancelText="取消"
-        destroyOnClose
-      >
-        <Input
-          autoFocus
-          value={renameValue}
-          onChange={(e) => setRenameValue(e.target.value)}
-          placeholder="新名称"
-          onPressEnter={submitRename}
-        />
-      </Modal>
+      {/* 标签列表 */}
+      {sorted.length > 0 && (
+        <div className="m-gutter mt-6">
+          <MSectionHeader className="mb-2 px-1" title="全部" count={`${sorted.length} 个标签`} />
+          <MGroup>
+            {sorted.map((t, i) => (
+              <div key={t.id} className="relative flex min-h-[52px] items-center gap-3 pr-1 pl-4">
+                {i > 0 && <span className="pointer-events-none absolute top-0 right-0 left-[44px] h-[0.5px]" style={{ background: "var(--m-hair)" }} />}
+                <span className="m-dot" style={{ background: tagDot(t.color) }} />
+                <button type="button" onClick={() => gotoTagNotes(t)} className="min-w-0 flex-1 self-stretch truncate text-left text-[15px] font-medium" style={{ color: "var(--m-ink)" }}>
+                  #{t.name}
+                </button>
+                <span className="m-t-meta m-num">{t.note_count}</span>
+                <button type="button" onClick={() => setEditing(t)} aria-label={`编辑「#${t.name}」`} className="m-icon-btn shrink-0" style={{ color: "var(--m-ink3)" }}>
+                  <Palette size={18} />
+                </button>
+              </div>
+            ))}
+          </MGroup>
+        </div>
+      )}
+
+      {/* 编辑面板：颜色 / 重命名 / 查看笔记 / 删除 */}
+      <MSheet open={!!editing} title={editing ? `#${editing.name}` : ""} caption={editing ? `${editing.note_count} 篇笔记` : undefined} onClose={() => setEditing(null)}>
+        {editing && (
+          <>
+            <div className="m-t-cap mb-2 px-1">选择颜色</div>
+            <div className="m-group grid grid-cols-6 justify-items-center gap-y-1 px-2 py-2">
+              {PALETTE.map((c) => {
+                const on = tagDot(editing.color).toLowerCase() === c.toLowerCase();
+                return (
+                  <button key={c} type="button" aria-label={`颜色 ${c}`} aria-pressed={on} className="flex h-11 w-11 items-center justify-center" onClick={() => void setColor(editing, c)}>
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full text-white" style={{ background: c, boxShadow: on ? "0 0 0 2px var(--m-surface), 0 0 0 4px var(--m-ink2)" : undefined }}>
+                      {on && <Check size={16} strokeWidth={3} />}
+                    </span>
+                  </button>
+                );
+              })}
+              <button type="button" aria-label="清除颜色" aria-pressed={!editing.color} className="flex h-11 w-11 items-center justify-center" onClick={() => void setColor(editing, null)}>
+                <span className="flex h-8 w-8 items-center justify-center rounded-full text-[12px] font-semibold" style={{ boxShadow: "inset 0 0 0 1.5px var(--m-ink4)", color: "var(--m-ink2)" }}>
+                  清
+                </span>
+              </button>
+            </div>
+            <MGroup className="mt-3">
+              <MRow icon={<ChevronRight size={20} style={{ color: "var(--m-ink2)" }} />} onClick={() => gotoTagNotes(editing)}>
+                查看相关笔记
+              </MRow>
+              <MRow icon={<Pencil size={20} style={{ color: "var(--m-ink2)" }} />} onClick={() => setRenameOpen(true)}>
+                重命名
+              </MRow>
+            </MGroup>
+            <MGroup className="mt-3">
+              <MRow icon={<Trash2 size={20} />} danger onClick={() => deleteTag(editing)}>
+                删除标签
+              </MRow>
+            </MGroup>
+          </>
+        )}
+      </MSheet>
 
       <TextPromptModal
-        open={addOpen}
-        title="新建标签"
-        placeholder="标签名"
-        maxLength={32}
-        onClose={() => setAddOpen(false)}
-        onSubmit={createTag}
+        open={renameOpen}
+        title={`重命名 #${editing?.name ?? ""}`}
+        initialValue={editing?.name ?? ""}
+        placeholder="新名称"
+        okText="保存"
+        onOk={submitRename}
+        onClose={() => setRenameOpen(false)}
       />
+      <TextPromptModal open={createOpen} title="新建标签" placeholder="标签名" okText="创建" onOk={createNew} onClose={() => setCreateOpen(false)} />
     </div>
   );
 }

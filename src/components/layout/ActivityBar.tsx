@@ -50,7 +50,7 @@ interface ActivityItem {
 /**
  * 主视图按"用户意图"分三组，组与组之间渲染分隔线：
  *   1. 概览：首页（每次启动看一眼）
- *   2. 创作 / 工作流：文档 / 每日笔记 / 待办（日常高频写入）
+ *   2. 创作 / 工作流：文档 / 待办 / 每日笔记（日常高频写入）
  *   3. AI 辅助：AI 助手（提示词已并入 AI 助手的配置抽屉）
  *
  * 搜索不再占侧栏：首页搜索框以模态窗展示结果。
@@ -67,8 +67,8 @@ const MAIN_GROUPS: ActivityItem[][] = [
   // 创作 / 工作流
   [
     { view: "notes", route: "/notes", label: "文档", icon: <NotebookText size={18} />, core: true },
-    { view: "daily", route: "/daily", label: "日记", icon: <Calendar size={18} /> },
     { view: "tasks", route: "/tasks", label: "待办", icon: <CheckSquare size={18} /> },
+    { view: "daily", route: "/daily", label: "日记", icon: <Calendar size={18} /> },
   ],
   // AI 辅助
   [

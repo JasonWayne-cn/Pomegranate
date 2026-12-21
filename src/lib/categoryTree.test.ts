@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { TaskCategory } from "@/types";
+import type { CategoryNode } from "./categoryTree";
 import {
   categoryTreeSelectData,
   collectCategorySubtree,
@@ -13,15 +13,13 @@ function c(
   name: string,
   parent: number | null,
   sort = 0,
-): TaskCategory {
+): CategoryNode {
   return {
     id,
     name,
     color: "#1677ff",
-    icon: null,
-    sort_order: sort,
-    created_at: "",
     parent_id: parent,
+    sort_order: sort,
   };
 }
 

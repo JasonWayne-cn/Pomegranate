@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { Graph } from "@antv/g6";
 import { linkApi, llmGraphApi, noteApi, tagApi, folderApi } from "@/lib/api";
-import { contentToPreview } from "@/lib/utils";
+import { notePreviewText } from "@/lib/notePreview";
 import type {
   GraphData,
   LlmGraphData,
@@ -156,7 +156,7 @@ export default function GraphPage() {
         tagApi.getNoteTags(id).catch(() => [] as Array<{ name: string }>),
       ]);
       setNoteExtra({
-        summary: contentToPreview(note.content).slice(0, 160),
+        summary: notePreviewText(note.content, { title: note.title, max: 160, noteType: note.note_type }),
         folderId: note.folder_id,
         tags: tags.map((t) => t.name),
       });

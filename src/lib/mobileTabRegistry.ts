@@ -4,7 +4,8 @@
  * 用户可在「功能模块 → 底部 Tab」选 4 个填到前 4 格；
  * 第 5 格永远是「我的」（通向 /settings 移动版），不可关闭。
  *
- * 与 MobileLayout 约定的契约：activeColor 决定高亮色（"primary" 蓝 / "accent" 橙）。
+ * 与 MobileLayout 约定的契约：v4 起所有 Tab 统一用主题主色高亮（跟随 9 套主题），
+ * activeColor 字段保留但不再读取。
  * matchPrefixes 决定"哪些路由在该 tab 上时高亮"——比如 /notes/123 也算在 notes tab 上。
  */
 
@@ -14,6 +15,7 @@ export type MobileTabKey =
   | "ai"
   | "tasks"
   | "daily"
+  | "tags"
   | "cards"
   | "prompts"
   | "hidden"
@@ -35,14 +37,14 @@ export const MOBILE_TAB_REGISTRY: Record<MobileTabKey, MobileTabMeta> = {
   home: {
     key: "home",
     icon: "home",
-    label: "主页",
+    label: "首页", // 与 PC 活动栏、原型一致（原「主页」）
     path: "/",
     matchPrefixes: ["/"],
   },
   notes: {
     key: "notes",
     icon: "notes",
-    label: "文档",
+    label: "笔记",
     path: "/notes",
     matchPrefixes: ["/notes"],
   },
@@ -68,6 +70,13 @@ export const MOBILE_TAB_REGISTRY: Record<MobileTabKey, MobileTabMeta> = {
     path: "/daily",
     matchPrefixes: ["/daily"],
   },
+  tags: {
+    key: "tags",
+    icon: "tags",
+    label: "标签",
+    path: "/tags",
+    matchPrefixes: ["/tags"],
+  },
   cards: {
     key: "cards",
     icon: "cards",
@@ -78,7 +87,7 @@ export const MOBILE_TAB_REGISTRY: Record<MobileTabKey, MobileTabMeta> = {
   prompts: {
     key: "prompts",
     icon: "prompts",
-    label: "Prompt",
+    label: "提示词", // 与 PC 活动栏一致（原「Prompt」）
     path: "/prompts",
     matchPrefixes: ["/prompts"],
   },
@@ -116,12 +125,13 @@ export const MOBILE_TAB_KEYS: readonly MobileTabKey[] = Object.keys(
   MOBILE_TAB_REGISTRY,
 ) as MobileTabKey[];
 
-/** 默认前 4 格（最后一格固定「我的」由 MobileLayout 单独画） */
+/** 默认前 4 格（最后一格固定「我的」由 MobileLayout 单独画）。顺序同原型：首页 · 笔记 · 待办 · AI
+ *  只影响新装 / 没改过 Tab 的用户：已存的 mobileTabKeys 原样保留 */
 export const DEFAULT_MOBILE_TAB_KEYS: readonly MobileTabKey[] = [
   "home",
   "notes",
-  "ai",
   "tasks",
+  "ai",
 ];
 
 export const MOBILE_TAB_SLOT_COUNT = 4;

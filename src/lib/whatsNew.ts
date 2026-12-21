@@ -37,11 +37,6 @@ export const WHATS_NEW: WhatsNewEntry[] = [
         path: "/tasks",
       },
       {
-        title: "笔记任务也有看板了",
-        desc: "待办 → 笔记任务 右上角可切换到看板视图，按状态分列查看笔记里的 - [ ] 任务。",
-        path: "/tasks?filter=notes",
-      },
-      {
         title: "流程图（Mermaid）预览更好用",
         desc: "单击流程图选中整块，双击进入源码编辑，选中后可用 Ctrl+C 或右键复制。",
       },
@@ -60,11 +55,6 @@ export const WHATS_NEW: WhatsNewEntry[] = [
         desc: "在待办页右上角点「贴到桌面」把列表贴成便签，层级选「置顶」后拖到屏幕左 / 右 / 上边缘，鼠标移开就缩进去，碰一下边缘再滑出来，随手记待办不用切回桌面。",
         path: "/tasks",
         desktopOnly: true,
-      },
-      {
-        title: "笔记任务：自动汇总笔记里的 - [ ]",
-        desc: "所有笔记里以「- [ ]」开头的行会自动出现在 待办 → 笔记任务 里。在这里勾选会同步改原笔记，关联了外部 md 文件的也会写回文件。",
-        path: "/tasks?filter=notes",
       },
     ],
   },

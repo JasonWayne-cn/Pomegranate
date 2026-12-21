@@ -10,10 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::database::text_health::{get_opt_text_lossy, get_text_lossy};
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::{
-    ManifestEntry, ProjectManifestEntry, SyncManifestV1, TaskCategoryManifestEntry,
-    TaskManifestEntry,
-};
+pub use crate::models::{ManifestEntry, ProjectManifestEntry, SyncManifestV1};
+use crate::models::TaskManifestEntry;
 use crate::services::hash::sha256_hex;
 
 /// 计算 manifest entry 的 content_hash（v2 算法，SHA-256 hex 小写）
@@ -79,8 +77,6 @@ pub fn task_content_hash(t: &TaskManifestEntry) -> String {
     h.update(b"\n");
     h.update(t.project_uuid.as_deref().unwrap_or("").as_bytes());
     h.update(b"\n");
-    h.update(t.category_uuid.as_deref().unwrap_or("").as_bytes());
-    h.update(b"\n");
     h.update(t.repeat_kind.as_bytes());
     h.update(b"\n");
     h.update(t.repeat_interval.to_string().as_bytes());
@@ -101,23 +97,12 @@ pub fn task_content_hash(t: &TaskManifestEntry) -> String {
     if let Some(m) = t.remind_before_minutes {
         h.update(format!("\nremind:{}", m).as_bytes());
     }
-    format!("{:x}", h.finalize())
-}
-
-/// 任务分类 entry 的 content_hash
-pub fn task_category_content_hash(c: &TaskCategoryManifestEntry) -> String {
-    let mut h = Sha256::new();
-    h.update(c.name.as_bytes());
-    h.update(b"\n");
-    h.update(c.color.as_bytes());
-    h.update(b"\n");
-    h.update(c.icon.as_deref().unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(c.sort_order.to_string().as_bytes());
-    // v66：只有子分类才把父级算进指纹 —— 顶层分类的 hash 与旧版完全一致，升级后不会全量重同步
-    if let Some(p) = &c.parent_stable_id {
-        h.update(b"\nparent:");
-        h.update(p.as_bytes());
+    // v108：任务标签按名字集合入指纹（与文档标签一样按名称跨端同步）
+    if let Some(tags) = &t.tags {
+        if !tags.is_empty() {
+            h.update(b"\ntags:");
+            h.update(tags.join("\n").as_bytes());
+        }
     }
     format!("{:x}", h.finalize())
 }
@@ -385,10 +370,6 @@ pub fn compute_local_manifest(
         log::warn!("[manifest] 读取 projects 失败 ({}), 留空", e);
         Vec::new()
     });
-    let task_categories = build_task_category_entries(db).unwrap_or_else(|e| {
-        log::warn!("[manifest] 读取 task_categories 失败 ({}), 留空", e);
-        Vec::new()
-    });
     let tasks = build_task_entries(db).unwrap_or_else(|e| {
         log::warn!("[manifest] 读取 tasks 失败 ({}), 留空", e);
         Vec::new()
@@ -425,7 +406,6 @@ pub fn compute_local_manifest(
         attachments,
         projects,
         tasks,
-        task_categories,
         folders,
         cards,
         card_review_logs,
@@ -464,38 +444,6 @@ fn build_project_entries(db: &Database) -> Result<Vec<ProjectManifestEntry>, App
     Ok(entries)
 }
 
-/// 把 DB 的 task_categories 行转 TaskCategoryManifestEntry。分类不带 tombstone，
-/// 删除时本端任务 category_id 落 NULL，跨端只关心当前存在的分类。
-fn build_task_category_entries(db: &Database) -> Result<Vec<TaskCategoryManifestEntry>, AppError> {
-    let rows = db.list_task_categories()?;
-    // 父级 id → 父级 stable_uuid（跨端只认 uuid，本地自增 id 在别的端没有意义）
-    let uuid_of: HashMap<i64, String> = rows
-        .iter()
-        .filter_map(|c| c.stable_uuid.clone().map(|u| (c.id, u)))
-        .collect();
-    let mut entries: Vec<TaskCategoryManifestEntry> = Vec::with_capacity(rows.len());
-    for c in rows {
-        let parent_stable_id = c.parent_id.and_then(|pid| uuid_of.get(&pid).cloned());
-        let stable_id = match c.stable_uuid {
-            Some(u) => u,
-            None => continue,
-        };
-        let mut entry = TaskCategoryManifestEntry {
-            stable_id,
-            name: c.name,
-            content_hash: String::new(),
-            color: c.color,
-            icon: c.icon,
-            sort_order: c.sort_order,
-            parent_stable_id,
-        };
-        entry.content_hash = task_category_content_hash(&entry);
-        entries.push(entry);
-    }
-    entries.sort_by(|a, b| a.stable_id.cmp(&b.stable_id));
-    Ok(entries)
-}
-
 /// 把 DB 的 tasks 行（含主任务 + 子任务）转 TaskManifestEntry。
 /// 子任务通过 parent_task_uuid 引用父任务（拉端先按主任务建好 id 映射，再处理子任务）。
 fn build_task_entries(db: &Database) -> Result<Vec<TaskManifestEntry>, AppError> {
@@ -517,11 +465,7 @@ fn build_task_entries(db: &Database) -> Result<Vec<TaskManifestEntry>, AppError>
         .into_iter()
         .filter_map(|p| p.stable_uuid.map(|u| (p.id, u)))
         .collect();
-    let category_uuid_by_id: HashMap<i64, String> = db
-        .list_task_categories()?
-        .into_iter()
-        .filter_map(|c| c.stable_uuid.map(|u| (c.id, u)))
-        .collect();
+    let tags_by_task_id = db.list_all_task_tag_names().unwrap_or_default();
 
     let mut entries: Vec<TaskManifestEntry> = Vec::with_capacity(rows.len());
     for t in rows {
@@ -535,9 +479,11 @@ fn build_task_entries(db: &Database) -> Result<Vec<TaskManifestEntry>, AppError>
         let project_uuid = t
             .project_id
             .and_then(|pid| project_uuid_by_id.get(&pid).cloned());
-        let category_uuid = t
-            .category_id
-            .and_then(|cid| category_uuid_by_id.get(&cid).cloned());
+        let tags = if t.is_deleted {
+            None
+        } else {
+            Some(tags_by_task_id.get(&t.id).cloned().unwrap_or_default())
+        };
         let mut entry = TaskManifestEntry {
             stable_id,
             title: t.title,
@@ -553,7 +499,7 @@ fn build_task_entries(db: &Database) -> Result<Vec<TaskManifestEntry>, AppError>
             kanban_stage: t.kanban_stage,
             parent_task_uuid,
             project_uuid,
-            category_uuid,
+            tags,
             repeat_kind: t.repeat_kind,
             repeat_interval: t.repeat_interval,
             repeat_weekdays: t.repeat_weekdays,
@@ -620,9 +566,6 @@ pub struct ManifestDiff {
     pub tasks_to_push: Vec<TaskManifestEntry>,
     /// 远端较新（或远端独有）的任务 → pull
     pub tasks_to_pull: Vec<TaskManifestEntry>,
-    /// 任务分类（无 tombstone；按 content_hash 不同判别）
-    pub task_categories_to_push: Vec<TaskCategoryManifestEntry>,
-    pub task_categories_to_pull: Vec<TaskCategoryManifestEntry>,
     /// 要拉的文件夹（含远端删除）
     pub folders_to_pull: Vec<crate::models::FolderManifestEntry>,
     // ─── v92：闪卡 / 复习记录 / 提示词 / 笔记模板（只记要拉的；推送靠 merge_manifests 整份写）───
@@ -756,7 +699,6 @@ pub fn merge_manifests(local: &SyncManifestV1, remote: &SyncManifestV1) -> SyncM
     //    本地 tombstone 总是写出（让远端跟着删）。
     let projects = merge_project_entries(&local.projects, &remote.projects);
     let tasks = merge_task_entries(&local.tasks, &remote.tasks);
-    let task_categories = merge_task_category_entries(&local.task_categories, &remote.task_categories);
 
     SyncManifestV1 {
         manifest_version: local.manifest_version,
@@ -771,7 +713,6 @@ pub fn merge_manifests(local: &SyncManifestV1, remote: &SyncManifestV1) -> SyncM
         attachments: merged_attachments,
         projects,
         tasks,
-        task_categories,
         folders: super::folder_sync::merge_folders(&local.folders, &remote.folders),
         cards: super::content_sync::merge_cards(&local.cards, &remote.cards),
         card_review_logs: super::content_sync::merge_card_logs(
@@ -822,25 +763,6 @@ fn merge_task_entries(
             _ => {
                 map.insert(re.stable_id.clone(), re.clone());
             }
-        }
-    }
-    let mut out: Vec<_> = map.into_values().collect();
-    out.sort_by(|a, b| a.stable_id.cmp(&b.stable_id));
-    out
-}
-
-fn merge_task_category_entries(
-    local: &[TaskCategoryManifestEntry],
-    remote: &[TaskCategoryManifestEntry],
-) -> Vec<TaskCategoryManifestEntry> {
-    let mut map: HashMap<String, TaskCategoryManifestEntry> = HashMap::with_capacity(local.len() + remote.len());
-    for e in local {
-        map.insert(e.stable_id.clone(), e.clone());
-    }
-    // 分类没有 updated_at —— 取本地版本即可（本端视角权威，name 改名以后下次本地写）
-    for re in remote {
-        if !map.contains_key(&re.stable_id) {
-            map.insert(re.stable_id.clone(), re.clone());
         }
     }
     let mut out: Vec<_> = map.into_values().collect();
@@ -1016,7 +938,6 @@ pub fn diff_manifests(local: &SyncManifestV1, remote: &SyncManifestV1) -> Manife
     // ─── Bug 12b：projects / tasks / task_categories 的 diff（last-write-wins）───
     diff_projects(&local.projects, &remote.projects, &mut diff);
     diff_tasks(&local.tasks, &remote.tasks, &mut diff);
-    diff_task_categories(&local.task_categories, &remote.task_categories, &mut diff);
     diff.folders_to_pull = super::folder_sync::diff_folders(&local.folders, &remote.folders);
 
     use super::content_sync as cs;
@@ -1101,35 +1022,6 @@ fn diff_tasks(
     for re in remote {
         if !local_map.contains_key(re.stable_id.as_str()) {
             diff.tasks_to_pull.push(re.clone());
-        }
-    }
-}
-
-/// 任务分类 diff：分类无 updated_at，按 content_hash 不同时一律 push（本端视角权威）
-/// + 远端独有 → pull。
-fn diff_task_categories(
-    local: &[TaskCategoryManifestEntry],
-    remote: &[TaskCategoryManifestEntry],
-    diff: &mut ManifestDiff,
-) {
-    let remote_map: HashMap<&str, &TaskCategoryManifestEntry> =
-        remote.iter().map(|e| (e.stable_id.as_str(), e)).collect();
-    let local_map: HashMap<&str, &TaskCategoryManifestEntry> =
-        local.iter().map(|e| (e.stable_id.as_str(), e)).collect();
-    for le in local {
-        match remote_map.get(le.stable_id.as_str()) {
-            None => diff.task_categories_to_push.push(le.clone()),
-            Some(re) => {
-                if le.content_hash != re.content_hash {
-                    // 本端权威：分类无 updated_at，所以 push 把本地版本写过去
-                    diff.task_categories_to_push.push(le.clone());
-                }
-            }
-        }
-    }
-    for re in remote {
-        if !local_map.contains_key(re.stable_id.as_str()) {
-            diff.task_categories_to_pull.push(re.clone());
         }
     }
 }
@@ -1256,7 +1148,6 @@ mod tests {
             attachments: vec![],
             projects: vec![],
             tasks: vec![],
-            task_categories: vec![],
             folders: vec![],
             cards: vec![],
             card_review_logs: vec![],
@@ -1806,7 +1697,6 @@ mod tests {
             attachments: vec![],
             projects: vec![],
             tasks: vec![],
-            task_categories: vec![],
             folders: vec![],
             cards: vec![],
             card_review_logs: vec![],
@@ -2355,7 +2245,7 @@ mod tests {
             kanban_stage: "todo".into(),
             parent_task_uuid: None,
             project_uuid: None,
-            category_uuid: None,
+            tags: None,
             repeat_kind: "none".into(),
             repeat_interval: 1,
             repeat_weekdays: None,
@@ -2363,18 +2253,6 @@ mod tests {
             repeat_count: None,
             tombstone,
             remind_before_minutes: None,
-        }
-    }
-
-    fn cat(id: &str, hash: &str) -> TaskCategoryManifestEntry {
-        TaskCategoryManifestEntry {
-            stable_id: id.into(),
-            name: format!("C-{}", id),
-            content_hash: hash.into(),
-            color: "#1677ff".into(),
-            icon: None,
-            sort_order: 0,
-            parent_stable_id: None,
         }
     }
 
@@ -2454,29 +2332,6 @@ mod tests {
         assert_eq!(d.tasks_to_push.len(), 0);
     }
 
-    /// 分类无 updated_at → hash 不等本地权威，push 把本地版本写过去
-    #[test]
-    fn diff_task_categories_local_wins_on_diff() {
-        let mut local = manifest(vec![]);
-        local.task_categories = vec![cat("c", "h_local")];
-        let mut remote = manifest(vec![]);
-        remote.task_categories = vec![cat("c", "h_remote")];
-        let d = diff_manifests(&local, &remote);
-        assert_eq!(d.task_categories_to_push.len(), 1);
-        assert_eq!(d.task_categories_to_push[0].content_hash, "h_local");
-        assert!(d.task_categories_to_pull.is_empty());
-    }
-
-    /// 分类远端独有 → pull
-    #[test]
-    fn diff_task_categories_remote_only_pulled() {
-        let local = manifest(vec![]);
-        let mut remote = manifest(vec![]);
-        remote.task_categories = vec![cat("c", "h")];
-        let d = diff_manifests(&local, &remote);
-        assert_eq!(d.task_categories_to_pull.len(), 1);
-    }
-
     /// merge：projects 取较新 updated_at（last-write-wins）+ 远端独有保留
     #[test]
     fn merge_projects_keeps_newer_and_remote_only() {
@@ -2502,17 +2357,18 @@ mod tests {
         assert!(by_id.contains_key("p3"), "远端独有项目必须保留");
     }
 
-    /// manifest JSON 往返：projects / tasks / task_categories 不丢失
+    /// manifest JSON 往返：projects / tasks（含标签列表）不丢失
     #[test]
     fn manifest_json_roundtrip_includes_new_fields() {
         let mut m = manifest(vec![]);
         m.projects = vec![proj("p1", "h1", "2026-01-01", false)];
-        m.tasks = vec![task("t1", "th", "2026-01-01", false)];
-        m.task_categories = vec![cat("c1", "ch")];
+        let mut t = task("t1", "th", "2026-01-01", false);
+        t.tags = Some(vec!["工作".into(), "重要".into()]);
+        m.tasks = vec![t];
 
         let s = serde_json::to_string(&m).unwrap();
-        // 序列化后键名应是 camelCase（manifestVersion / taskCategories）
-        assert!(s.contains("\"taskCategories\""), "字段名应是 camelCase: {}", s);
+        // 序列化后键名应是 camelCase
+        assert!(!s.contains("taskCategories"), "已废弃的 taskCategories 不应再输出: {}", s);
         assert!(s.contains("\"stableId\""), "stable_id 序列化为 stableId: {}", s);
 
         let back: SyncManifestV1 = serde_json::from_str(&s).unwrap();
@@ -2520,8 +2376,10 @@ mod tests {
         assert_eq!(back.projects[0].stable_id, "p1");
         assert_eq!(back.tasks.len(), 1);
         assert_eq!(back.tasks[0].stable_id, "t1");
-        assert_eq!(back.task_categories.len(), 1);
-        assert_eq!(back.task_categories[0].stable_id, "c1");
+        assert_eq!(
+            back.tasks[0].tags,
+            Some(vec!["工作".to_string(), "重要".to_string()])
+        );
     }
 
     /// 悬空条目只摘「hash 仍等于缺失那一版」的；别的设备补传了新版本就不动

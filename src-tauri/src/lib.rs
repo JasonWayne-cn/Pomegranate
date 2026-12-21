@@ -1443,6 +1443,8 @@ pub fn run() {
             commands::data_dir::get_migration_marker,
             commands::data_dir::get_db_recovery_notice,
             commands::data_dir::clear_db_recovery_notice,
+            commands::data_dir::get_first_run_data_hint,
+            commands::data_dir::dismiss_first_run_data_hint,
             commands::data_dir::retry_pending_migration,
             // T-024 同步 V1（多端真同步 + 多 backend）
             commands::sync_v1::sync_v1_list_backends,
@@ -1604,6 +1606,7 @@ pub fn run() {
             commands::ai::ai_plan_today,
             commands::ai::ai_extract_task_from_text,
             commands::ai::ai_recognize_task,
+            commands::ai::ai_resolve_import,
             commands::ai::ai_plan_from_goal,
             // Excel 解析仅桌面端（calamine 移动端编译失败，T-M013 后再决策）
             #[cfg(desktop)]
@@ -1618,6 +1621,7 @@ pub fn run() {
             commands::ai::set_ai_conversation_preset,
             commands::ai::delete_ai_messages_from,
             commands::ai::archive_ai_conversation_to_note,
+            commands::ai::get_ai_conversation_markdown,
             commands::ai::get_or_create_companion_conversation,
             // 向量 RAG：embedding 配置
             commands::embedding::get_embedding_config,
@@ -1706,6 +1710,8 @@ pub fn run() {
             commands::videos::save_video_from_path,
             commands::videos::delete_note_videos,
             commands::videos::get_videos_dir,
+            commands::videos::probe_video,
+            commands::videos::transcode_video,
             // 附件模块（PDF/Office/ZIP/音视频等通用文件）
             commands::attachment::save_note_attachment,
             commands::attachment::save_note_attachment_from_path,
@@ -1817,11 +1823,6 @@ pub fn run() {
             commands::shortcut::reset_shortcut_binding,
             #[cfg(desktop)]
             commands::shortcut::disable_shortcut_binding,
-            // 待办分类
-            commands::tasks::list_task_categories,
-            commands::tasks::create_task_category,
-            commands::tasks::update_task_category,
-            commands::tasks::delete_task_category,
             // 语音识别（ASR）
             commands::asr::asr_get_config,
             commands::asr::asr_save_config,

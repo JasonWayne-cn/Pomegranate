@@ -9,8 +9,11 @@ import { useAppStore } from "@/store";
 import { AppRouter } from "@/Router";
 import { getAntdComponents, getAntdTokens } from "@/theme/tokens";
 import { TaskReminderListener } from "@/components/tasks/TaskReminderListener";
+import { AiImportRequestHost } from "@/components/ai/AiImportRequestHost";
 import { MigrationCrashNotice } from "@/components/datadir/MigrationCrashNotice";
 import { DbRecoveryNotice } from "@/components/datadir/DbRecoveryNotice";
+import { FirstRunDataHint } from "@/components/datadir/FirstRunDataHint";
+import { DataDirMissingNotice } from "@/components/datadir/DataDirMissingNotice";
 import { ExitConfirmListener } from "@/components/ui/ExitConfirmListener";
 import { CloseRequestedListener } from "@/components/ui/CloseRequestedListener";
 import { UpdaterProvider } from "@/components/updater/UpdaterProvider";
@@ -234,6 +237,8 @@ function App() {
             )}
           </UpdaterProvider>
           {IS_MAIN_WINDOW && <TaskReminderListener />}
+          {/* AI 请求导入本地文件夹（request_import 工具）：全局弹窗确认，主窗口挂载 */}
+          {IS_MAIN_WINDOW && <AiImportRequestHost />}
           {/* 🔴 两个退出监听器必须挂在 AppLockGate **外面**：锁屏时 AppLockGate 会整页替换
               children，挂在 AppLayout 里的话它们会随之卸载 —— 那样锁屏状态下点窗口关闭按钮
               没有任何组件接管（Rust 侧已 prevent_close），窗口就彻底关不掉了。
@@ -246,6 +251,9 @@ function App() {
           {IS_MAIN_WINDOW && <MigrationCrashNotice />}
           {/* 启动期库损坏自动恢复后的告知（用了哪份备份 / 原库留档在哪） */}
           {IS_MAIN_WINDOW && <DbRecoveryNotice />}
+          {/* 指针目录丢失时回落默认目录的提示 / 默认目录空库问一次「之前有数据吗」 */}
+          {IS_MAIN_WINDOW && <DataDirMissingNotice />}
+          {IS_MAIN_WINDOW && <FirstRunDataHint />}
         </ErrorBoundary>
         </EditorRegistryProvider>
       </AntdApp>

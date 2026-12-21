@@ -525,7 +525,12 @@ export function SponsorSection() {
   );
 }
 
+// 手机端单独一版（v4）：原来手机上直接渲染桌面页，布局挤成一团
+import { useIsMobile } from "@/hooks/useIsMobile";
+import { MobileAbout } from "./MobileAbout";
+
 /** /about 独立页入口 */
 export default function AboutPage() {
-  return <AboutDetails />;
+  const isMobile = useIsMobile();
+  return isMobile ? <MobileAbout /> : <AboutDetails />;
 }

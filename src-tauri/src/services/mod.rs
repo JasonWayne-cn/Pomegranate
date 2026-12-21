@@ -2,6 +2,7 @@ pub mod agent;
 pub mod ai;
 pub mod ai_approval;
 pub mod ai_compaction;
+pub mod ai_import;
 pub mod ai_metrics;
 pub mod ai_spill;
 pub mod ai_tool_pipeline;
@@ -46,6 +47,7 @@ pub mod llm_graph;
 pub mod excel_parser;
 #[cfg(desktop)]
 pub mod component;
+pub mod citations;
 pub mod export;
 pub mod extraction;
 pub mod export_epub;
@@ -140,6 +142,8 @@ pub mod session_plan;
 #[cfg(desktop)]
 pub mod shortcut;
 pub mod skills;
+// Agent-Reach 零依赖原生实现：按渠道/动作只读访问公开互联网平台
+pub mod web_reach;
 pub mod web_search;
 pub mod snapshot;
 pub mod source_file;
@@ -164,6 +168,10 @@ pub mod updater_download;
 pub mod url_safety;
 pub mod vault;
 pub mod video;
+// 视频编码探测（读 MP4 box，判断是否 HEVC）
+pub mod video_probe;
+// HEVC → H.264 转码（Windows：按需下载 ffmpeg）
+pub mod video_transcode;
 pub mod web_clip;
 pub mod webdav;
 pub mod whiteboard;

@@ -141,6 +141,24 @@ function extractWikiLinks(html: string): string[] {
   return [...new Set(titles)]; // 去重
 }
 
+/** 未匹配 wiki 链接告警的通知内容（保存时首次提示与关闭标签页时再提示共用） */
+function wikiMissingDescription(missing: string[]) {
+  return (
+    <div>
+      <ul style={{ margin: "4px 0 8px", paddingLeft: 20, maxHeight: 160, overflow: "auto" }}>
+        {missing.map((t) => (
+          <li key={t} style={{ fontSize: 12, wordBreak: "break-all" }}>
+            <code>[[{t}]]</code>
+          </li>
+        ))}
+      </ul>
+      <div style={{ fontSize: 12, opacity: 0.75 }}>
+        <code>[[标题]]</code> 必须是<strong>完整且精确</strong>的文档标题（忽略首尾空白和大小写），不支持通配符 / 省略号。建议正文里输入 <code>[[</code> 从自动补全菜单选择。
+      </div>
+    </div>
+  );
+}
+
 /** 反向链接面板
  *
  * T-B08: 即使 0 条也显示空态卡片，让用户知道这个区域存在；用 id 锚定，
@@ -751,6 +769,13 @@ function DesktopNoteEditorPage({
     title: "",
     content: "",
   });
+  /**
+   * 未匹配 wiki 链接告警状态：
+   * - wikiWarnedRef：本标签页打开期间是否已弹过（自动/手动保存统一只弹一次，列表变化也不再弹）
+   * - unmatchedWikiRef：最近一次保存时仍未匹配的标题，关闭标签页时若仍非空则再提醒一次
+   */
+  const wikiWarnedRef = useRef(false);
+  const unmatchedWikiRef = useRef<string[]>([]);
   // 模块设置中心：自动保存延迟 / 字数统计开关
   const { values: notesConfig } = useModuleConfig("notes", {
     auto_save_enabled: true,
@@ -1446,23 +1471,15 @@ function DesktopNoteEditorPage({
         await linkApi.syncLinks(noteId, []).catch(() => {});
       }
 
-      if (missing.length > 0) {
+      unmatchedWikiRef.current = missing;
+      // 未匹配告警：同一标签页打开期间只弹一次（自动/手动保存一视同仁，列表变化也不再弹）；
+      // 关闭标签页时若仍未解决，由卸载 effect 再提醒一次。
+      if (missing.length > 0 && !wikiWarnedRef.current) {
+        wikiWarnedRef.current = true;
         notification.warning({
+          key: `wiki-missing-${noteId}`,
           message: `已保存，但 ${missing.length} 个 wiki 链接未能匹配到文档`,
-          description: (
-            <div>
-              <ul style={{ margin: "4px 0 8px", paddingLeft: 20, maxHeight: 160, overflow: "auto" }}>
-                {missing.map((t) => (
-                  <li key={t} style={{ fontSize: 12, wordBreak: "break-all" }}>
-                    <code>[[{t}]]</code>
-                  </li>
-                ))}
-              </ul>
-              <div style={{ fontSize: 12, opacity: 0.75 }}>
-                <code>[[标题]]</code> 必须是<strong>完整且精确</strong>的文档标题（忽略首尾空白和大小写），不支持通配符 / 省略号。建议正文里输入 <code>[[</code> 从自动补全菜单选择。
-              </div>
-            </div>
-          ),
+          description: wikiMissingDescription(missing),
           duration: 10,
           placement: "topRight",
         });
@@ -1626,6 +1643,22 @@ function DesktopNoteEditorPage({
     };
   }, [noteId]);
 
+  // 关闭标签页（keep-alive 实例卸载）时：若最后一次保存仍有未匹配的 wiki 链接，再提醒一次。
+  // 同一通知 key 替换掉可能还停留在屏幕上的首次告警，避免叠两条。
+  useEffect(() => {
+    return () => {
+      const missing = unmatchedWikiRef.current;
+      if (missing.length === 0) return;
+      notification.warning({
+        key: `wiki-missing-${noteId}`,
+        message: `已关闭文档，仍有 ${missing.length} 个 wiki 链接未能匹配到文档`,
+        description: wikiMissingDescription(missing),
+        duration: 10,
+        placement: "topRight",
+      });
+    };
+  }, [noteId, notification]);
+
   // Ctrl+S / Cmd+S 保存：用 ref 避免 useEffect 每次渲染都 re-subscribe
   const saveRef = useRef<() => void>(() => {});
   saveRef.current = handleSave;
@@ -1645,6 +1678,8 @@ function DesktopNoteEditorPage({
     try {
       await noteApi.delete(noteId);
       NOTE_DATA_CACHE.delete(noteId);
+      // 文档已删除，卸载时的 wiki 未匹配提醒不再有意义
+      unmatchedWikiRef.current = [];
       message.success("删除成功");
       useTabsStore.getState().closeTab(noteId);
       useAppStore.getState().bumpNotesRefresh();

@@ -153,6 +153,22 @@ where
     fn emit_error(&self, _error: &str) {}
 }
 
+/// 失败 / 空的 assistant 卡片不参与「会话 Markdown 导出」（与历史上下文过滤口径一致）
+pub fn usable_in_history(m: &AiMessage) -> bool {
+    if m.role != "assistant" {
+        return true;
+    }
+    if m.content.trim().is_empty() {
+        return false;
+    }
+    let failed = m
+        .turn_meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<TurnMeta>(s).ok())
+        .is_some_and(|t| t.end_reason == "error");
+    !failed
+}
+
 pub struct AiService;
 
 /// 获取用于 Ollama 的 HTTP 客户端：始终绕过系统代理。
@@ -1557,7 +1573,14 @@ impl AiService {
                     };
 
                     used += snippet.chars().count();
-                    rag_context.push_str(&format!("---\n标题: {}\n内容: {}\n\n", title, snippet,));
+                    // 编号从 1 开始，与 `<!--refs:[n]-->` 标记一一对应；
+                    // ref_ids 的下标 + 1 就是编号，resolve_citations 靠这个映射回文档 id
+                    rag_context.push_str(&format!(
+                        "---\n[{}] 标题: {}\n内容: {}\n\n",
+                        included + 1,
+                        title,
+                        snippet,
+                    ));
                     ref_ids.push(*id);
                     included += 1;
                 }
@@ -1574,13 +1597,10 @@ impl AiService {
         }
 
         // 3. 保存用户消息到数据库
-        let refs_json = if ref_ids.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&ref_ids).unwrap_or_default())
-        };
-        let user_msg =
-            db.add_ai_message(conversation_id, "user", user_message, refs_json.as_deref())?;
+        //
+        // 引用**不再挂在提问上**：这里的 ref_ids 是"检索召回了什么"（候选），
+        // 用户关心的是"这条回答用了哪几篇"。改为把**校验过的**引用挂到 assistant 消息上。
+        let user_msg = db.add_ai_message(conversation_id, "user", user_message, None)?;
         db.touch_ai_conversation(conversation_id)?;
 
         // 4. 构建历史消息并发送（支持自动重试递减历史）
@@ -1646,6 +1666,32 @@ impl AiService {
                         cancelled = cont_cancelled;
                     }
 
+                    // 引用校验：模型在末尾自报用了哪几篇（`<!--refs:[1,3]-->`），**绝不直接采信**。
+                    // 编号必须落在本次实际投喂的 ref_ids 范围内，越界的一律丢弃。
+                    let marker = crate::services::citations::parse_citation_marker(&response);
+                    let verified = crate::services::citations::resolve_citations(marker, &ref_ids);
+                    // 存库前剥掉标记：历史记录里不该留这行给用户看见
+                    let clean = crate::services::citations::strip_citation_marker(&response);
+                    // 模型没给标记时回退成"检索召回了什么"；被停止的回答例外（半截没有标记，
+                    // 回退会把候选全挂上去）
+                    let assistant_refs = match &verified {
+                        Some(ids) => ids.clone(),
+                        None if cancelled => Vec::new(),
+                        None => ref_ids.clone(),
+                    };
+                    if let Some(ids) = &verified {
+                        log::info!(
+                            "[citations] 模型自报引用 {} 篇（候选 {} 篇）",
+                            ids.len(),
+                            ref_ids.len()
+                        );
+                    }
+                    let assistant_refs_json = if assistant_refs.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&assistant_refs).unwrap_or_default())
+                    };
+
                     // 成功或用户手动停止：保存 AI 回复 + 收尾信息
                     let meta = TurnMeta {
                         end_reason: if cancelled { "stopped" } else { "done" }.into(),
@@ -1662,8 +1708,8 @@ impl AiService {
                     db.add_ai_message_full(
                         conversation_id,
                         "assistant",
-                        &response,
-                        None,
+                        &clean,
+                        assistant_refs_json.as_deref(),
                         None,
                         meta_json.as_deref(),
                     )?;
@@ -1773,10 +1819,14 @@ impl AiService {
         }
         if !rag_context.is_empty() {
             system_prompt.push_str(
-                "\n\n接下来会提供检索到的文档片段。请先判断这些文档是否真的与用户问题相关：\n\
+                "\n\n接下来会提供检索到的文档片段，每篇以 [编号] 开头。\
+                 请先判断这些文档是否真的与用户问题相关：\n\
                  · 若相关：基于文档内容回答，必要时引用标题。\n\
                  · 若不相关（例如文档内容与用户问的主题明显无关）：\
-                 请直接回答「未在文档中找到相关内容」，不要从无关文档里拼凑答案。\n\n",
+                 请直接回答「未在文档中找到相关内容」，不要从无关文档里拼凑答案。\n\
+                 · 回答结束后另起一行，用 `<!--refs:[编号,编号]-->` 标注你**实际参考**了\
+                 哪几篇（只写真正用到的，没用到任何文档就写 `<!--refs:[]-->`）。\
+                 这行标记不会展示给用户，请勿在正文里重复说明。\n\n",
             );
             system_prompt.push_str(rag_context);
         }
@@ -1912,8 +1962,10 @@ impl AiService {
             status: Some(0),
             keyword: None,
             priority: None,
-            category_id: None,
-            uncategorized: None,
+            tag_id: None,
+            untagged: None,
+            day: None,
+            include_overdue: None,
         })?;
 
         let carry_over: Vec<_> = if req.include_yesterday_unfinished {

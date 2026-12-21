@@ -87,6 +87,18 @@ pub fn remote_data_hint(backend: &dyn SyncBackendImpl) -> Result<Option<String>,
     Ok(explain_missing_manifest(root_files.as_deref()))
 }
 
+/// 一次拉取要删的文档至少这么多篇，才考虑「是不是删得太多」：小库删几篇很正常
+const MASS_DELETE_MIN: usize = 20;
+/// 超过本机文档的这个比例（百分比）算批量删除
+const MASS_DELETE_PERCENT: usize = 30;
+
+/// 远端这次要求删除的数量是否异常，需要用户确认
+pub(crate) fn is_mass_delete(to_delete: usize, local_notes: usize) -> bool {
+    to_delete >= MASS_DELETE_MIN && to_delete * 100 > local_notes * MASS_DELETE_PERCENT
+}
+
+/// `allow_mass_delete`：用户已确认跟着远端批量删除。自动同步一律传 false
+#[allow(clippy::too_many_arguments)]
 pub fn pull<R: Runtime, E: Emitter<R>>(
     db: &Database,
     backend_id: i64,
@@ -96,6 +108,7 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
     conflicts_dir: &Path,
     data_dir: &Path,
     emitter: &E,
+    allow_mass_delete: bool,
 ) -> Result<SyncPullResult, AppError> {
     let mut result = SyncPullResult::default();
     let event_name = "sync_v1:progress";
@@ -733,6 +746,8 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
     }
 
     // ── 处理 to_delete_local（远端 tombstone）
+    // 先收集实际要删的（跳过本地缺失 / 本地有未推送改动的），再整体过「批量删除」安全闸
+    let mut deletions = Vec::new();
     for entry in &diff.to_delete_local {
         // T-S011：按 stable_uuid 找本地 id，没找到说明本地本就没有此文档，跳过
         let local_id = match db.get_note_id_by_stable_uuid(&entry.stable_id)? {
@@ -752,6 +767,20 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
             );
             continue;
         }
+        deletions.push((entry, local_id));
+    }
+    result.local_notes = db.count_notes_active().unwrap_or(0);
+    if !allow_mass_delete && is_mass_delete(deletions.len(), result.local_notes) {
+        // 不更新 remote_state：下次拉取还会算出这批删除，用户确认后再执行
+        log::warn!(
+            "[sync_v1] 远端要求删除 {} 篇（本机 {} 篇），数量异常，已暂停等待用户确认",
+            deletions.len(),
+            result.local_notes
+        );
+        result.deletions_held = deletions.len();
+        deletions.clear();
+    }
+    for (entry, local_id) in deletions {
         match db.soft_delete_note(local_id) {
             Ok(true) => {
                 result.deleted_local += 1;
@@ -799,17 +828,16 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
         }
     }
 
-    // ── Bug 12b：projects / task_categories / tasks 三组的 pull
+    // ── Bug 12b：projects / tasks 两组的 pull
     //
     // 顺序很重要：
-    //   1) task_categories  — tasks 可能引用 category_id
-    //   2) projects         — tasks 可能引用 project_id
-    //   3) tasks            — 引用以上 + 可能引用 parent_task_id（同批，按 uuid 解析两遍）
+    //   1) projects         — tasks 可能引用 project_id
+    //   2) tasks            — 引用以上 + 可能引用 parent_task_id（同批，按 uuid 解析两遍）；
+    //                         任务标签（v108 起与文档标签共用 tags 表）按名字随 entry.tags 同步
     //
     // 整体策略：上面 diff_manifests 已经按 last-write-wins 把要 pull 的条目筛进
-    // diff.projects_to_pull / tasks_to_pull / task_categories_to_pull。
+    // diff.projects_to_pull / tasks_to_pull。
     // 这里只负责把每条远端 entry 实际落到本地（create or update）。
-    apply_pulled_task_categories(db, &diff.task_categories_to_pull, &mut result);
     apply_pulled_projects(db, &diff.projects_to_pull, &mut result);
     apply_pulled_tasks(db, &diff.tasks_to_pull, &mut result);
 
@@ -879,64 +907,6 @@ fn drop_dangling_from_remote(
         Err(e) => result
             .errors
             .push(format!("清理云端清单失败（写入）: {}", e)),
-    }
-}
-
-/// pull → 任务分类：远端独有 → create_with_uuid；双方都有 → update_synced（按 name 等字段对齐）。
-fn apply_pulled_task_categories(
-    db: &Database,
-    entries: &[crate::models::TaskCategoryManifestEntry],
-    result: &mut SyncPullResult,
-) {
-    for e in entries {
-        let icon_ref = e.icon.as_deref();
-        match db.get_task_category_id_by_stable_uuid(&e.stable_id) {
-            Ok(Some(local_id)) => {
-                if let Err(err) =
-                    db.update_task_category_synced(local_id, &e.name, &e.color, icon_ref, e.sort_order)
-                {
-                    result
-                        .errors
-                        .push(format!("更新本地任务分类 {} 失败: {}", e.name, err));
-                }
-            }
-            Ok(None) => {
-                if let Err(err) = db.create_task_category_with_uuid(
-                    &e.stable_id,
-                    &e.name,
-                    &e.color,
-                    icon_ref,
-                    e.sort_order,
-                ) {
-                    result
-                        .errors
-                        .push(format!("创建本地任务分类 {} 失败: {}", e.name, err));
-                }
-            }
-            Err(err) => result
-                .errors
-                .push(format!("查任务分类 UUID 失败 {}: {}", e.name, err)),
-        }
-    }
-
-    // 第二轮挂父子关系：父分类可能在本批里才刚建出来，第一轮建的时候还查不到
-    for e in entries {
-        let Ok(Some(local_id)) = db.get_task_category_id_by_stable_uuid(&e.stable_id) else {
-            continue;
-        };
-        let parent_local = match &e.parent_stable_id {
-            Some(pu) => match db.get_task_category_id_by_stable_uuid(pu) {
-                Ok(Some(pid)) if pid != local_id => Some(pid),
-                // 父级在本端不存在（被删 / 还没同步到）→ 先放顶层，别挂到不存在的 id 上
-                _ => None,
-            },
-            None => None,
-        };
-        if let Err(err) = db.set_task_category_parent(local_id, parent_local) {
-            result
-                .errors
-                .push(format!("设置任务分类 {} 的父级失败: {}", e.name, err));
-        }
     }
 }
 
@@ -1013,8 +983,8 @@ fn apply_pulled_projects(
 /// - Pass 1：先创建/更新所有任务（parent_task_id 暂置 None）
 /// - Pass 2：再回填 parent_task_id（此时所有 uuid 都已有 local_id）
 ///
-/// project_uuid / category_uuid 在 Pass 1 中按需查找本地表（前置 apply_pulled_projects
-/// / apply_pulled_task_categories 已保证此时它们已落库）。
+/// project_uuid 在 Pass 1 中按需查找本地表（前置 apply_pulled_projects 已保证此时已落库）；
+/// 任务标签（entry.tags）在 Pass 1 之后按名字同步进 tags / task_tags（与文档标签同套路）。
 fn apply_pulled_tasks(
     db: &Database,
     entries: &[crate::models::TaskManifestEntry],
@@ -1040,21 +1010,6 @@ fn apply_pulled_tasks(
             },
             None => None,
         };
-        // category_uuid → category_id
-        let category_id = match e.category_uuid.as_deref() {
-            Some(u) => match db.get_task_category_id_by_stable_uuid(u) {
-                Ok(id) => id,
-                Err(err) => {
-                    result.errors.push(format!(
-                        "任务 {} 查 category_uuid 失败: {}",
-                        e.title, err
-                    ));
-                    None
-                }
-            },
-            None => None,
-        };
-
         let input = CreateTaskInput {
             title: e.title.clone(),
             description: e.description.clone(),
@@ -1069,7 +1024,7 @@ fn apply_pulled_tasks(
             repeat_until: e.repeat_until.clone(),
             repeat_count: e.repeat_count,
             source_batch_id: None,
-            category_id,
+            tag_ids: Vec::new(),
             parent_task_id: None, // Pass 2 回填
             project_id,
             start_date: e.start_date.clone(),
@@ -1088,7 +1043,6 @@ fn apply_pulled_tasks(
                     e.start_date.as_deref(),
                     e.completed_at.as_deref(),
                     &e.kanban_stage,
-                    category_id,
                     project_id,
                     None, // Pass 2 回填
                     &e.repeat_kind,
@@ -1126,7 +1080,6 @@ fn apply_pulled_tasks(
                             e.start_date.as_deref(),
                             e.completed_at.as_deref(),
                             &e.kanban_stage,
-                            category_id,
                             project_id,
                             None,
                             &e.repeat_kind,
@@ -1164,6 +1117,19 @@ fn apply_pulled_tasks(
                 result
                     .errors
                     .push(format!("同步任务 {} 的提醒设置失败: {}", e.title, err));
+            }
+        }
+    }
+    // 标签（v108 与文档标签共用 tags 表）：按名字整体替换，None = 旧端未携带，不覆盖本地
+    for e in entries.iter().filter(|e| !e.tombstone) {
+        let Some(tags) = e.tags.as_ref() else {
+            continue;
+        };
+        if let Ok(Some(local_id)) = db.get_task_id_by_stable_uuid(&e.stable_id) {
+            if let Err(err) = db.sync_task_tags(local_id, tags) {
+                result
+                    .errors
+                    .push(format!("同步任务 {} 的标签失败: {}", e.title, err));
             }
         }
     }
@@ -1349,9 +1315,7 @@ mod tests {
 
     // ───────── Bug 12b：apply_pulled_* 端到端测试 ─────────
 
-    use crate::models::{
-        ProjectManifestEntry, TaskCategoryManifestEntry, TaskManifestEntry,
-    };
+    use crate::models::{ProjectManifestEntry, TaskManifestEntry};
 
     fn mk_project_entry(uuid: &str, name: &str, ts: &str, tombstone: bool) -> ProjectManifestEntry {
         ProjectManifestEntry {
@@ -1374,7 +1338,7 @@ mod tests {
         title: &str,
         ts: &str,
         project_uuid: Option<&str>,
-        category_uuid: Option<&str>,
+        tags: Option<&[&str]>,
         parent_uuid: Option<&str>,
         tombstone: bool,
     ) -> TaskManifestEntry {
@@ -1393,7 +1357,7 @@ mod tests {
             kanban_stage: "todo".into(),
             parent_task_uuid: parent_uuid.map(String::from),
             project_uuid: project_uuid.map(String::from),
-            category_uuid: category_uuid.map(String::from),
+            tags: tags.map(|v| v.iter().map(|s| s.to_string()).collect()),
             repeat_kind: "none".into(),
             repeat_interval: 1,
             repeat_weekdays: None,
@@ -1402,70 +1366,6 @@ mod tests {
             tombstone,
             remind_before_minutes: None,
         }
-    }
-
-    fn mk_category_entry(uuid: &str, name: &str) -> TaskCategoryManifestEntry {
-        TaskCategoryManifestEntry {
-            stable_id: uuid.into(),
-            name: name.into(),
-            content_hash: format!("h-{}", uuid),
-            color: "#1677ff".into(),
-            icon: None,
-            sort_order: 0,
-            parent_stable_id: None,
-        }
-    }
-
-    /// 多级分类：子分类排在父分类前面也能挂上父级（第二轮再解析 parent_stable_id）
-    #[test]
-    fn apply_pulled_task_categories_links_parent_in_second_pass() {
-        let db = Database::init(":memory:").unwrap();
-        let mut result = SyncPullResult::default();
-        let mut child = mk_category_entry("uuid-child", "周会");
-        child.parent_stable_id = Some("uuid-parent".into());
-        apply_pulled_task_categories(
-            &db,
-            &[child, mk_category_entry("uuid-parent", "工作")],
-            &mut result,
-        );
-        let cats = db.list_task_categories().unwrap();
-        let parent = cats.iter().find(|c| c.name == "工作").unwrap();
-        let child = cats.iter().find(|c| c.name == "周会").unwrap();
-        assert_eq!(child.parent_id, Some(parent.id));
-        assert!(result.errors.is_empty(), "应无错误: {:?}", result.errors);
-    }
-
-    /// apply_pulled_task_categories：远端独有 → 本地创建；本地已有 → 改名对齐
-    #[test]
-    fn apply_pulled_task_categories_creates_then_updates() {
-        let db = Database::init(":memory:").unwrap();
-        let mut result = SyncPullResult::default();
-
-        // 1) 首次：远端独有 → 本地新建
-        apply_pulled_task_categories(
-            &db,
-            &[mk_category_entry("uuid-c1", "工作")],
-            &mut result,
-        );
-        let cats = db.list_task_categories().unwrap();
-        let c1 = cats
-            .iter()
-            .find(|c| c.stable_uuid.as_deref() == Some("uuid-c1"))
-            .expect("uuid-c1 应已创建");
-        assert_eq!(c1.name, "工作");
-
-        // 2) 同 uuid 再次拉到（改名）→ 本端更新
-        let mut entry = mk_category_entry("uuid-c1", "学习");
-        entry.color = "#00ff00".into();
-        apply_pulled_task_categories(&db, &[entry], &mut result);
-        let cats2 = db.list_task_categories().unwrap();
-        let c2 = cats2
-            .iter()
-            .find(|c| c.stable_uuid.as_deref() == Some("uuid-c1"))
-            .unwrap();
-        assert_eq!(c2.name, "学习");
-        assert_eq!(c2.color, "#00ff00");
-        assert!(result.errors.is_empty(), "应无错误: {:?}", result.errors);
     }
 
     /// apply_pulled_projects：远端独有 → 本地创建，updated_at 用远端值；
@@ -1515,15 +1415,14 @@ mod tests {
         assert!(result.errors.is_empty(), "应无错误: {:?}", result.errors);
     }
 
-    /// apply_pulled_tasks：完整链路 — 先拉 categories + projects，再拉 task，
-    /// 验证 category_id / project_id / parent_task_id（同批引用） 全部解析正确
+    /// apply_pulled_tasks：完整链路 — 先拉 projects，再拉 task，
+    /// 验证 project_id / parent_task_id（同批引用）/ 任务标签（按名字）全部解析正确
     #[test]
     fn apply_pulled_tasks_resolves_uuid_references_and_parent_in_same_batch() {
         let db = Database::init(":memory:").unwrap();
         let mut result = SyncPullResult::default();
 
-        // 1) 先准备好 category + project（pull 顺序保证）
-        apply_pulled_task_categories(&db, &[mk_category_entry("c-uuid", "工作")], &mut result);
+        // 1) 先准备好 project（pull 顺序保证）
         apply_pulled_projects(
             &db,
             &[mk_project_entry("p-uuid", "项目A", "2026-03-01 10:00:00", false)],
@@ -1536,7 +1435,7 @@ mod tests {
             "父任务",
             "2026-03-01 11:00:00",
             Some("p-uuid"),
-            Some("c-uuid"),
+            Some(&["工作", "重要"]),
             None,
             false,
         );
@@ -1556,10 +1455,6 @@ mod tests {
 
         // 3) 验证
         let p_local_id = db.get_project_id_by_stable_uuid("p-uuid").unwrap().unwrap();
-        let c_local_id = db
-            .get_task_category_id_by_stable_uuid("c-uuid")
-            .unwrap()
-            .unwrap();
         let parent_local = db.get_task_id_by_stable_uuid("tk-parent").unwrap().unwrap();
 
         let all = db.list_tasks_for_sync().unwrap();
@@ -1568,9 +1463,14 @@ mod tests {
             .find(|t| t.stable_uuid.as_deref() == Some("tk-parent"))
             .unwrap();
         assert_eq!(parent_t.project_id, Some(p_local_id));
-        assert_eq!(parent_t.category_id, Some(c_local_id));
         assert_eq!(parent_t.parent_task_id, None);
         assert_eq!(parent_t.updated_at, "2026-03-01 11:00:00");
+        // 标签按名字落到统一 tags 表 + task_tags
+        let tag_names: Vec<String> = {
+            let map = db.list_all_task_tag_names().unwrap();
+            map.get(&parent_local).cloned().unwrap_or_default()
+        };
+        assert_eq!(tag_names, vec!["工作".to_string(), "重要".to_string()]);
 
         let child_t = all
             .iter()
@@ -1639,5 +1539,21 @@ mod tests {
         let by_path = resolve_pulled_note_folder(&db, "旧名", None).unwrap();
         assert!(by_path.is_some());
         assert_ne!(by_path, by_uuid);
+    }
+}
+
+
+#[cfg(test)]
+mod mass_delete_tests {
+    use super::*;
+
+    #[test]
+    fn mass_delete_thresholds() {
+        assert!(!is_mass_delete(19, 20), "不到 20 篇不拦：小库删几篇很正常");
+        assert!(is_mass_delete(20, 20), "整库被删");
+        assert!(is_mass_delete(31, 100));
+        assert!(!is_mass_delete(30, 100), "刚好 30% 不算");
+        assert!(!is_mass_delete(25, 1000), "大库删 25 篇是正常清理");
+        assert!(is_mass_delete(400, 1000));
     }
 }

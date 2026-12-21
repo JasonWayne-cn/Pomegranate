@@ -874,3 +874,58 @@ pub fn archive_ai_conversation_to_note(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "归档后查询文档失败".to_string())
 }
+
+/// 前端回传 AI 导入请求（`ai:import-request`）的处理结果，唤醒挂起中的 `request_import` 工具调用。
+/// 请求已超时 / 对话已停止时静默忽略。
+#[tauri::command]
+pub fn ai_resolve_import(
+    request_id: String,
+    outcome: crate::services::ai_import::ImportOutcome,
+) -> Result<(), String> {
+    crate::services::ai_import::resolve(&request_id, outcome).map_err(|e| e.to_string())
+}
+
+/// 整个会话导出成 Markdown 文本（「复制为 Markdown」）
+#[tauri::command(async)]
+pub fn get_ai_conversation_markdown(
+    state: State<'_, AppState>,
+    conversation_id: i64,
+) -> Result<String, String> {
+    let conv = state
+        .db
+        .get_ai_conversation(conversation_id)
+        .map_err(|e| e.to_string())?;
+    let messages = state
+        .db
+        .list_ai_messages(conversation_id)
+        .map_err(|e| e.to_string())?;
+    let mut md = String::new();
+    for msg in messages
+        .iter()
+        .filter(|m| crate::services::ai::usable_in_history(m))
+    {
+        let label = match msg.role.as_str() {
+            "user" => "## 我",
+            "assistant" => "## AI",
+            other => {
+                md.push_str(&format!("> [{}]
+{}
+
+", other, msg.content));
+                continue;
+            }
+        };
+        md.push_str(label);
+        md.push_str("
+
+");
+        md.push_str(&msg.content);
+        md.push_str("
+
+");
+    }
+    Ok(format!("# {}
+
+{}", conv.title, md).trim_end().to_string() + "
+")
+}

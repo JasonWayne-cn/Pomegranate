@@ -500,7 +500,6 @@ mod tests {
             attachments: vec![],
             projects: vec![],
             tasks: vec![],
-            task_categories: vec![],
             cards: vec![],
             card_review_logs: vec![],
             prompts: vec![],

@@ -1,7 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { compareVersion, pendingWhatsNew, type WhatsNewEntry } from "./whatsNew";
-import { groupNoteTasks } from "./noteTasks";
-import type { NoteTask } from "@/types";
 
 const ENTRIES: WhatsNewEntry[] = [
   { version: "3.9.0", items: [{ title: "C" }, { title: "C-desk", desktopOnly: true }].map((i) => ({ desc: "", ...i })) },
@@ -37,35 +35,5 @@ describe("pendingWhatsNew", () => {
 
   it("手机上去掉桌面端专属条目", () => {
     expect(titles(pendingWhatsNew("3.9.0", "3.8.0", true, ENTRIES))).toEqual(["C"]);
-  });
-});
-
-describe("groupNoteTasks", () => {
-  const t = (note_id: number, line: number, text: string, checked = false, note_title = `笔记${note_id}`): NoteTask => ({
-    note_id,
-    note_title,
-    folder_id: null,
-    is_daily: false,
-    note_updated_at: "",
-    line,
-    checked,
-    text,
-    depth: 0,
-  });
-  const list = [t(2, 0, "买菜"), t(2, 1, "写周报", true), t(1, 3, "Buy milk", false, "购物清单")];
-
-  it("按笔记分组、保持顺序、统计未完成数", () => {
-    const g = groupNoteTasks(list);
-    expect(g.map((x) => [x.noteId, x.tasks.length, x.openCount])).toEqual([
-      [2, 2, 1],
-      [1, 1, 1],
-    ]);
-  });
-
-  it("关键词：命中标题整篇保留，否则只留命中的任务，不区分大小写", () => {
-    expect(groupNoteTasks(list, "购物").map((x) => x.tasks.length)).toEqual([1]);
-    expect(groupNoteTasks(list, "MILK")[0].noteId).toBe(1);
-    const g = groupNoteTasks(list, "周报");
-    expect(g.map((x) => [x.noteId, x.tasks.map((y) => y.text), x.openCount])).toEqual([[2, ["写周报"], 0]]);
   });
 });

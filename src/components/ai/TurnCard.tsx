@@ -23,6 +23,7 @@ import {
 import { useNavigate } from "react-router-dom";
 import { MarkdownContent as Markdown } from "@/components/ai/MarkdownContent";
 import { NoteImageRefs } from "@/components/ai/NoteImageRefs";
+import { RefSourceCards } from "@/components/ai/RefSourceCards";
 import { noteApi } from "@/lib/api";
 import type { AiMessage } from "@/types";
 import { TurnProcess } from "./TurnProcess";
@@ -169,6 +170,8 @@ export function TurnCard({
             <BookOpen size={11} />
             参考了 {view.refs.length} 篇文档
           </div>
+          {/* 出处编号卡片：标题 · 所在文件夹，点击打开文档 */}
+          <RefSourceCards noteIds={view.refs} />
           {/* 溯源图片：把引用文档里的图片挂出来，点击可放大 */}
           <NoteImageRefs noteIds={view.refs} />
         </div>

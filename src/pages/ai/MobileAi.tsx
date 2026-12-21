@@ -1,81 +1,75 @@
 import { useEffect, useMemo, useState, useCallback } from "react";
+import type { ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Search,
-  Sparkles,
+  PenLine,
   BookOpenText,
   ListChecks,
   Languages,
   MessageCircle,
   MessageSquarePlus,
   Plus,
-  Link2,
   Share2,
   Download,
-  Trash2,
   Pencil,
+  Pin,
+  PinOff,
+  Trash2,
+  CheckSquare,
+  Square,
+  Eraser,
   Check,
-  Plug,
+  X,
+  BookText,
 } from "lucide-react";
 import { ShareConfigModal } from "@/components/config-share/ShareConfigModal";
 import { ImportConfigModal } from "@/components/config-share/ImportConfigModal";
 import { exportAiModel, type Envelope } from "@/lib/configShare";
-import { message, Modal } from "antd";
+import { Modal, message } from "antd";
 import { aiChatApi, aiModelApi } from "@/lib/api";
 import type { AiConversation, AiModel } from "@/types";
 import { relativeTime } from "@/lib/utils";
 import { MobileAiModelModal } from "@/components/ai/MobileAiModelModal";
-import { MSheet } from "@/components/mobile/MSheet";
+import { useLongPress } from "@/hooks/useLongPress";
+import { ActionSheet, type ActionSheetItem } from "@/components/mobile/ActionSheet";
+import { TextPromptModal } from "@/components/mobile/TextPromptModal";
+import { MGroup, MPageHeader, MSectionHeader } from "@/components/mobile/primitives";
 
 /**
- * 移动端 AI 助手列表页（设计稿：06-ai.html）
+ * 移动端 AI 首页（v4 样式；AI Tab 进来先到这里，点对话再进 /ai-chat/:id）
  *
- * 结构：
- * - 顶栏：标题"AI 助手" + 当前模型/对话数 + 搜索按钮
- * - 模型 chips 横滑（点击切换 default 模型）
- * - 4 个快捷入口（写作 / 解读 / 任务规划 / 翻译） — 点击 = 用预设 Prompt 创建新对话
- * - 对话历史列表（按 updated_at desc）
- * - 右下 FAB（橙色）= 创建空白对话
- *
- * 跳转：
- * - 点击对话 / FAB / 快捷入口 → 暂走 /ai?conv=ID（桌面 AiChatPage 已支持），
- *   等 MobileAiChat 做完再换 /ai-chat/:id
+ * - 顶部「AI 助手」+ 默认模型 · 对话数；右侧 搜索（按标题筛对话）/ 分享当前模型 / 导入模型
+ * - 模型胶囊横滑：点一下设为默认（新对话用它）；「+」新建模型服务
+ * - 4 个快捷入口：新建对话并进入，输入框预填对应的开头（解读笔记会先弹出选笔记）
+ * - 对话历史：置顶在前；轻点进入，长按 = 重命名 / 置顶 / 删除；「管理」= 批量删除 / 清理 N 天前
+ * - 右下自带「新对话」按钮（全局 FAB 在本页隐藏）
  */
+
+/** 「清理更早对话」可选的保留天数 */
+const CLEANUP_DAYS = [7, 30, 90];
+
+/** 快捷入口 → 进对话页时带过去的状态（MobileAiChat 读 location.state） */
+export interface AiChatEntryState {
+  /** 预填到输入框的开头，用户补完再发 */
+  draft?: string;
+  /** 进来先弹出「附加笔记」选择 */
+  pickNotes?: boolean;
+}
 
 interface QuickEntry {
   key: string;
-  icon: React.ReactNode;
-  bg: string;
   label: string;
-  /** 创建对话后预填到首条 user 消息的 prompt（暂未实现 prefill，先创建空对话） */
-  preset?: string;
+  icon: ReactNode;
+  color: string;
+  state: AiChatEntryState;
 }
 
 const QUICK_ENTRIES: QuickEntry[] = [
-  {
-    key: "write",
-    icon: <Sparkles size={20} className="text-[var(--m-accent)]" />,
-    bg: "bg-[var(--m-tint-accent)]",
-    label: "写作助手",
-  },
-  {
-    key: "read",
-    icon: <BookOpenText size={20} className="text-[var(--m-primary)]" />,
-    bg: "bg-[var(--m-tint-primary)]",
-    label: "解读文档",
-  },
-  {
-    key: "tasks",
-    icon: <ListChecks size={20} className="text-[var(--m-success)]" />,
-    bg: "bg-[var(--m-tint-success)]",
-    label: "任务规划",
-  },
-  {
-    key: "translate",
-    icon: <Languages size={20} className="text-[var(--m-accent)]" />,
-    bg: "bg-[var(--m-tint-accent)]",
-    label: "翻译润色",
-  },
+  { key: "write", label: "写作助手", icon: <PenLine size={26} />, color: "var(--m-accent-ink)", state: { draft: "帮我写一篇：" } },
+  { key: "read", label: "解读笔记", icon: <BookOpenText size={26} />, color: "var(--m-info)", state: { draft: "帮我解读附加的笔记：讲了什么、要点有哪些、还有什么没说清", pickNotes: true } },
+  { key: "tasks", label: "任务规划", icon: <ListChecks size={26} />, color: "var(--m-ok)", state: { draft: "帮我把这件事拆成可执行的待办步骤：" } },
+  { key: "translate", label: "翻译润色", icon: <Languages size={26} />, color: "var(--m-warn)", state: { draft: "把下面这段翻译成英文，并润色得自然一些：\n" } },
 ];
 
 export function MobileAi() {
@@ -84,11 +78,20 @@ export function MobileAi() {
   const [models, setModels] = useState<AiModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [addModelOpen, setAddModelOpen] = useState(false);
-  const [editingModel, setEditingModel] = useState<AiModel | null>(null);
-  const [manageOpen, setManageOpen] = useState(false);
-  const [testingId, setTestingId] = useState<number | null>(null);
   const [shareEnv, setShareEnv] = useState<Envelope | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [keyword, setKeyword] = useState("");
+  // ── 对话管理 ──
+  /** 长按单条唤起的动作面板 */
+  const [sheetConv, setSheetConv] = useState<AiConversation | null>(null);
+  /** 「管理」唤起的动作面板 */
+  const [manageSheetOpen, setManageSheetOpen] = useState(false);
+  /** 多选模式（批量删除） */
+  const [manageMode, setManageMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  /** 重命名弹窗：非 null = 正在重命名该对话 */
+  const [renameConv, setRenameConv] = useState<AiConversation | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -112,6 +115,13 @@ export function MobileAi() {
 
   const defaultModel = models.find((m) => m.is_default) ?? models[0];
 
+  // 搜索只按标题筛（本地）；置顶在前，其余保持后端的 updated_at 倒序
+  const shown = useMemo(() => {
+    const k = keyword.trim().toLowerCase();
+    const list = k ? conversations.filter((c) => (c.title || "未命名对话").toLowerCase().includes(k)) : conversations;
+    return { pinned: list.filter((c) => c.is_pinned), others: list.filter((c) => !c.is_pinned), total: list.length };
+  }, [conversations, keyword]);
+
   async function switchDefaultModel(id: number) {
     try {
       await aiModelApi.setDefault(id);
@@ -121,377 +131,390 @@ export function MobileAi() {
     }
   }
 
-  function openConversation(conv: AiConversation) {
-    navigate(`/ai-chat/${conv.id}`);
-  }
-
-  async function createNew() {
-    try {
-      const conv = await aiChatApi.createConversation();
-      navigate(`/ai-chat/${conv.id}`);
-    } catch (e) {
-      message.error(`创建失败: ${e}`);
+  async function shareModel() {
+    if (!defaultModel) {
+      message.warning("请先配置一个模型服务");
+      return;
     }
-  }
-
-  function openNewModel() {
-    setEditingModel(null);
-    setAddModelOpen(true);
-  }
-
-  function openEditModel(m: AiModel) {
-    setEditingModel(m);
-    setAddModelOpen(true);
-  }
-
-  async function testModel(m: AiModel) {
-    if (testingId != null) return;
-    setTestingId(m.id);
+    // Key 明文不随列表返回（P0-1b），分享时按 id 单独取
+    let key: string | null = null;
     try {
-      const r = await aiModelApi.testSaved(m.id);
-      if (r.ok) {
-        message.success(`连通正常 · ${r.latency_ms}ms`);
-      } else {
-        message.error("连接失败，请检查地址 / Key");
+      key = await aiModelApi.getApiKey(defaultModel.id);
+    } catch (e) {
+      message.warning(`未能读取 API Key（${e}），分享内容不含密钥`);
+    }
+    setShareEnv(exportAiModel(defaultModel, key));
+  }
+
+  function exitManageMode() {
+    setManageMode(false);
+    setSelectedIds([]);
+  }
+
+  function toggleSelected(id: number) {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  /** 删除若干对话（逐条调后端，失败的计数汇报，不中断其余） */
+  async function deleteConversations(ids: number[]) {
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        await aiChatApi.deleteConversation(id);
+      } catch (e) {
+        failed += 1;
+        console.error("[MobileAi] 删除对话失败:", id, e);
       }
-    } catch (e) {
-      message.error(`测试失败: ${e}`);
-    } finally {
-      setTestingId(null);
     }
+    if (failed > 0) message.warning(`${ids.length - failed} 条已删除，${failed} 条失败`);
+    else message.success(`已删除 ${ids.length} 条`);
+    await load();
   }
 
-  function deleteModel(m: AiModel) {
+  function confirmDeleteOne(conv: AiConversation) {
     Modal.confirm({
-      title: `删除模型「${m.name}」？`,
-      content: "使用该模型的对话会失去关联模型，之后可在对话里重选。",
+      title: `删除「${conv.title || "未命名对话"}」？`,
+      content: "对话及其全部消息将被永久删除，不可恢复。",
       okText: "删除",
-      okButtonProps: { danger: true },
+      okType: "danger",
       cancelText: "取消",
+      centered: true,
+      onOk: () => deleteConversations([conv.id]),
+    });
+  }
+
+  function confirmDeleteSelected() {
+    if (selectedIds.length === 0) return;
+    const ids = [...selectedIds];
+    Modal.confirm({
+      title: `删除选中的 ${ids.length} 条对话？`,
+      content: "对话及其全部消息将被永久删除，不可恢复。",
+      okText: "删除",
+      okType: "danger",
+      cancelText: "取消",
+      centered: true,
+      onOk: async () => {
+        await deleteConversations(ids);
+        exitManageMode();
+      },
+    });
+  }
+
+  /** 清理 N 天前的对话（后端一次性按时间删，比逐条选快得多） */
+  function confirmCleanupBefore(days: number) {
+    Modal.confirm({
+      title: `清理 ${days} 天前的对话？`,
+      content: `最近 ${days} 天内更新过的对话会保留，更早的将被永久删除。`,
+      okText: "清理",
+      okType: "danger",
+      cancelText: "取消",
+      centered: true,
       onOk: async () => {
         try {
-          await aiModelApi.delete(m.id);
-          message.success("已删除");
+          const removed = await aiChatApi.deleteConversationsBefore(days);
+          message.success(removed > 0 ? `已清理 ${removed} 条` : "没有更早的对话");
           await load();
         } catch (e) {
-          message.error(`删除失败: ${e}`);
+          message.error(`清理失败: ${e}`);
         }
       },
     });
   }
 
-  // 会话按「今天 / 昨天 / 更早」分组
-  const groupedConversations = useMemo(() => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const yesterday = new Date(today);
-    yesterday.setDate(today.getDate() - 1);
-    const groups: { label: string; items: AiConversation[] }[] = [
-      { label: "今天", items: [] },
-      { label: "昨天", items: [] },
-      { label: "更早", items: [] },
-    ];
-    for (const c of conversations) {
-      const t = new Date(c.updated_at).getTime();
-      if (t >= today.getTime()) groups[0].items.push(c);
-      else if (t >= yesterday.getTime()) groups[1].items.push(c);
-      else groups[2].items.push(c);
+  /** 长按单条对话的操作项 */
+  const convSheetItems: ActionSheetItem[] = sheetConv
+    ? [
+        { key: "rename", label: "重命名", icon: <Pencil size={20} />, onClick: () => setRenameConv(sheetConv) },
+        {
+          key: "pin",
+          label: sheetConv.is_pinned ? "取消置顶" : "置顶",
+          icon: sheetConv.is_pinned ? <PinOff size={20} /> : <Pin size={20} />,
+          onClick: () =>
+            void aiChatApi
+              .setPinned(sheetConv.id, !sheetConv.is_pinned)
+              .then(load)
+              .catch((e) => message.error(`操作失败: ${e}`)),
+        },
+        { key: "delete", label: "删除", icon: <Trash2 size={20} />, danger: true, onClick: () => confirmDeleteOne(sheetConv) },
+      ]
+    : [];
+
+  /** 「管理」的操作项 */
+  const manageSheetItems: ActionSheetItem[] = [
+    {
+      key: "multi",
+      label: "批量选择删除",
+      icon: <CheckSquare size={20} />,
+      onClick: () => {
+        setSelectedIds([]);
+        setManageMode(true);
+      },
+    },
+    ...CLEANUP_DAYS.map((d) => ({
+      key: `cleanup-${d}`,
+      label: `清理 ${d} 天前的对话`,
+      icon: <Eraser size={20} />,
+      danger: true,
+      onClick: () => confirmCleanupBefore(d),
+    })),
+  ];
+
+  async function createNew(state?: AiChatEntryState) {
+    try {
+      const conv = await aiChatApi.createConversation();
+      navigate(`/ai-chat/${conv.id}`, { state });
+    } catch (e) {
+      message.error(`创建失败: ${e}`);
     }
-    return groups.filter((g) => g.items.length > 0);
-  }, [conversations]);
+  }
+
+  const allSelected = shown.total > 0 && selectedIds.length === shown.total;
+  const renderRows = (list: AiConversation[]) =>
+    list.map((conv, i) => (
+      <ConversationRow
+        key={conv.id}
+        conv={conv}
+        divider={i > 0}
+        modelName={models.find((m) => m.id === conv.model_id)?.name ?? "未知模型"}
+        manageMode={manageMode}
+        selected={selectedIds.includes(conv.id)}
+        onClick={() => (manageMode ? toggleSelected(conv.id) : navigate(`/ai-chat/${conv.id}`))}
+        onLongPress={() => {
+          if (!manageMode) setSheetConv(conv);
+        }}
+      />
+    ));
 
   return (
-    <div className="text-[var(--m-ink-1)]">
-      {/* 顶栏 */}
-      <div className="bg-[var(--m-surface)] px-4 pt-3 pb-3">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-2xl font-bold text-[var(--m-ink-1)]">AI 助手</h1>
-            <div className="mt-0.5 text-xs text-[var(--m-ink-3)]">
-              {defaultModel ? defaultModel.name : "未配置模型"} ·{" "}
-              {conversations.length} 个对话
-            </div>
-          </div>
-          <div className="flex gap-2">
+    <div className="mx-auto w-full max-w-[860px]" style={{ paddingBottom: manageMode ? 140 : 110 }}>
+      <MPageHeader
+        title="AI 助手"
+        subtitle={`${defaultModel ? defaultModel.name : "未配置模型服务"} · ${conversations.length} 个对话`}
+        actions={
+          <>
             <button
+              type="button"
+              aria-label={searchOpen ? "收起搜索" : "搜索对话"}
+              className="m-icon-btn"
               onClick={() => {
-                if (defaultModel) setShareEnv(exportAiModel(defaultModel, null));
-                else message.warning("请先配置一个 AI 模型");
+                if (searchOpen) setKeyword("");
+                setSearchOpen(!searchOpen);
               }}
-              aria-label="分享当前模型"
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m-well)] active:opacity-70"
             >
-              <Share2 size={18} className="text-[var(--m-ink-2)]" />
+              {searchOpen ? <X size={22} /> : <Search size={22} />}
             </button>
-            <button
-              onClick={() => setImportOpen(true)}
-              aria-label="导入模型"
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m-well)] active:opacity-70"
-            >
-              <Download size={18} className="text-[var(--m-ink-2)]" />
+            <button type="button" aria-label="分享当前模型" className="m-icon-btn" onClick={() => void shareModel()}>
+              <Share2 size={20} />
             </button>
-            <button
-              aria-label="搜索"
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--m-well)] active:opacity-70"
-            >
-              <Search size={18} className="text-[var(--m-ink-2)]" />
+            <button type="button" aria-label="导入模型" className="m-icon-btn" onClick={() => setImportOpen(true)}>
+              <Download size={20} />
             </button>
+          </>
+        }
+      />
+
+      {searchOpen && (
+        <div className="m-gutter mt-2">
+          <div className="flex h-11 items-center gap-2 rounded-[var(--m-r-l)] px-3" style={{ background: "var(--m-surface)" }}>
+            <Search size={18} className="shrink-0" style={{ color: "var(--m-ink3)" }} />
+            <input
+              autoFocus
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+              placeholder="按标题搜对话"
+              aria-label="按标题搜对话"
+              className="h-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--m-ink3)]"
+              style={{ color: "var(--m-ink)" }}
+            />
           </div>
         </div>
+      )}
 
-        {/* 模型 chips */}
-        <div className="m-scroll-x mt-3 flex gap-2 -mx-4 px-4 pb-1">
-          {models.length === 0 ? (
-            <span className="shrink-0 rounded-full bg-[var(--m-well)] px-3 py-1.5 text-sm text-[var(--m-ink-3)]">
-              请到 设置 → AI 模型 添加
-            </span>
-          ) : (
-            models.map((m) => (
-              <button
-                key={m.id}
-                onClick={() => switchDefaultModel(m.id)}
-                className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 text-sm font-medium ${
-                  m.is_default
-                    ? "border border-[var(--m-accent)] bg-[var(--m-tint-accent)] text-[var(--m-accent)]"
-                    : "bg-[var(--m-well)] text-[var(--m-ink-2)]"
-                }`}
-              >
-                {m.name}
-                {m.is_default && " ✓"}
-              </button>
-            ))
-          )}
-          <button
-            onClick={openNewModel}
-            aria-label="新增模型"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--m-well)] text-[var(--m-ink-2)]"
-          >
-            <Plus size={14} />
-          </button>
-        </div>
-      </div>
-
-      {/* 主体 */}
-      <div className="bg-[var(--m-page)] pb-24">
-        {/* 4 快捷入口 */}
-        <div className="px-4 py-3">
-          <div className="grid grid-cols-4 gap-3">
-            {QUICK_ENTRIES.map((q) => (
-              <button
-                key={q.key}
-                onClick={createNew}
-                className="flex flex-col items-center gap-1.5 active:scale-95 transition-transform"
-              >
-                <div
-                  className={`flex h-12 w-12 items-center justify-center rounded-2xl ${q.bg}`}
-                >
-                  {q.icon}
-                </div>
-                <span className="text-[11px] text-[var(--m-ink-2)]">{q.label}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* 对话历史标题 */}
-        <div className="flex items-center justify-between px-4 pt-1 pb-1 text-xs font-medium text-[var(--m-ink-3)]">
-          <span>对话历史</span>
-          <button
-            onClick={() => setManageOpen(true)}
-            className="text-[var(--m-primary)]"
-          >
-            管理
-          </button>
-        </div>
-
-        {/* 对话列表 */}
-        {loading && conversations.length === 0 ? (
-          <div className="px-4 py-8 text-center text-sm text-[var(--m-ink-3)]">
-            加载中...
-          </div>
-        ) : conversations.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 px-4 py-16 text-[var(--m-ink-3)]">
-            <MessageSquarePlus size={40} className="text-[var(--m-ink-3)]" />
-            <span className="text-sm">还没有对话</span>
-            <span className="text-xs text-[var(--m-ink-3)]">
-              点右下橙色按钮开始对话
-            </span>
-          </div>
+      {/* 模型胶囊：点一下设为默认 */}
+      <div className="m-gutter m-hscroll mt-3 flex items-center gap-2 pb-1">
+        {models.length === 0 ? (
+          <span className="m-t-meta shrink-0">请到 设置 → 模型服务 添加，或点右边 + 新建</span>
         ) : (
-          groupedConversations.map((group) => (
-            <div key={group.label}>
-              <div className="px-4 pb-1 pt-3 text-[11px] font-medium text-[var(--m-ink-3)]">
-                {group.label}
-              </div>
-              {group.items.map((conv) => (
-                <ConversationCard
-                  key={conv.id}
-                  conv={conv}
-                  modelName={
-                    models.find((m) => m.id === conv.model_id)?.name ??
-                    "未知模型"
-                  }
-                  onClick={() => openConversation(conv)}
-                />
-              ))}
-            </div>
+          models.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className="m-chip shrink-0 gap-1"
+              aria-pressed={!!m.is_default}
+              style={m.is_default ? { background: "var(--m-accent-soft2)", color: "var(--m-accent-ink)", fontWeight: 700 } : { background: "var(--m-surface)" }}
+              onClick={() => void switchDefaultModel(m.id)}
+            >
+              {m.is_default && <Check size={14} />}
+              {m.name}
+            </button>
           ))
         )}
+        <button type="button" aria-label="新建模型服务" className="m-chip shrink-0" style={{ background: "var(--m-surface)" }} onClick={() => setAddModelOpen(true)}>
+          <Plus size={16} />
+        </button>
       </div>
 
-      {/* FAB（替代全局蓝色 + FAB，MobileLayout 已感知 /ai 隐藏全局 FAB） */}
-      <button
-        onClick={createNew}
-        aria-label="新对话"
-        className="fixed right-5 z-30 flex h-14 w-14 items-center justify-center rounded-full bg-[var(--m-accent)] text-[var(--m-on-primary)] shadow-[0_8px_24px_var(--kb-primary-light)] active:scale-95 transition-transform"
-        style={{
-          bottom: `calc(64px + env(safe-area-inset-bottom, 0px) + 16px)`,
-        }}
-      >
-        <MessageSquarePlus size={24} />
-      </button>
+      {/* 快捷入口 */}
+      <div className="m-gutter mt-3">
+        <MGroup className="grid grid-cols-4 px-1 py-2">
+          {QUICK_ENTRIES.map((q) => (
+            <button key={q.key} type="button" className="m-kk" onClick={() => void createNew(q.state)}>
+              <span style={{ color: q.color }}>{q.icon}</span>
+              {q.label}
+            </button>
+          ))}
+        </MGroup>
+      </div>
 
-      {/* 模型管理 */}
-      <MSheet
-        open={manageOpen}
-        title={`AI 模型 · ${models.length} 个`}
-        onClose={() => setManageOpen(false)}
-        maxHeight="80vh"
-      >
-        <div className="px-4 pb-2">
-          <button
-            onClick={openNewModel}
-            className="flex w-full items-center justify-center gap-1 rounded-xl bg-[var(--m-primary)] py-2.5 text-sm font-medium text-[var(--m-on-primary)] active:opacity-80"
-          >
-            <Plus size={16} /> 新增模型服务
-          </button>
-        </div>
-        {models.length === 0 ? (
-          <div className="px-4 py-4 text-center text-xs text-[var(--m-ink-3)]">
-            还没有模型服务
+      {/* 对话历史 */}
+      <div className="m-gutter mt-6">
+        <MSectionHeader
+          className="mb-2 px-1"
+          title={manageMode && selectedIds.length > 0 ? `已选 ${selectedIds.length}` : "对话历史"}
+          count={manageMode ? undefined : shown.total}
+          action={
+            <button
+              type="button"
+              className="m-tapx text-[15px] font-semibold"
+              style={{ color: "var(--m-accent-ink)" }}
+              onClick={() => (manageMode ? exitManageMode() : setManageSheetOpen(true))}
+            >
+              {manageMode ? "完成" : "管理"}
+            </button>
+          }
+        />
+        {loading && conversations.length === 0 ? (
+          <div className="m-t-meta py-8 text-center">加载中…</div>
+        ) : shown.total === 0 ? (
+          <div className="flex flex-col items-center gap-2 py-14 text-center">
+            <MessageSquarePlus size={36} style={{ color: "var(--m-ink4)" }} />
+            <span className="m-t-body" style={{ color: "var(--m-ink2)" }}>{keyword.trim() ? `没有标题含「${keyword.trim()}」的对话` : "还没有对话"}</span>
+            {!keyword.trim() && <span className="m-t-cap">点右下角按钮开始对话</span>}
           </div>
         ) : (
-          <div className="pb-2">
-            {models.map((m) => (
-              <div
-                key={m.id}
-                className="border-t border-[var(--m-line-weak)] px-4 py-3 first:border-t-0"
-              >
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--m-ink-1)]">
-                    {m.name}
-                  </span>
-                  {m.is_default && (
-                    <span className="rounded bg-[var(--m-tint-accent)] px-1.5 py-0.5 text-[10px] text-[var(--m-accent)]">
-                      默认
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 truncate text-[11px] text-[var(--m-ink-3)]">
-                  {m.provider} · {m.model_id}
-                </div>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  <button
-                    onClick={() => openEditModel(m)}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--m-well)] px-2.5 py-1.5 text-xs text-[var(--m-ink-2)] active:opacity-70"
-                  >
-                    <Pencil size={13} /> 编辑
-                  </button>
-                  <button
-                    onClick={() => void switchDefaultModel(m.id)}
-                    disabled={m.is_default}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--m-well)] px-2.5 py-1.5 text-xs text-[var(--m-ink-2)] active:opacity-70 disabled:opacity-40"
-                  >
-                    <Check size={13} /> 设默认
-                  </button>
-                  <button
-                    onClick={() => void testModel(m)}
-                    disabled={testingId === m.id}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--m-well)] px-2.5 py-1.5 text-xs text-[var(--m-ink-2)] active:opacity-70 disabled:opacity-40"
-                  >
-                    <Plug size={13} /> {testingId === m.id ? "测试中…" : "测试"}
-                  </button>
-                  <button
-                    onClick={() => deleteModel(m)}
-                    className="flex items-center gap-1 rounded-lg bg-[var(--m-tint-danger)] px-2.5 py-1.5 text-xs text-[var(--m-danger)] active:opacity-70"
-                  >
-                    <Trash2 size={13} /> 删除
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
+          <>
+            {shown.pinned.length > 0 && (
+              <>
+                <div className="m-t-cap mb-1.5 px-1">置顶</div>
+                <MGroup className="mb-4">{renderRows(shown.pinned)}</MGroup>
+              </>
+            )}
+            {shown.others.length > 0 && <MGroup>{renderRows(shown.others)}</MGroup>}
+          </>
         )}
-      </MSheet>
+      </div>
 
-      <MobileAiModelModal
-        open={addModelOpen}
-        editing={editingModel}
-        onClose={() => {
-          setAddModelOpen(false);
-          setEditingModel(null);
-        }}
-        onSaved={() => {
-          void load();
-        }}
+      {/* 多选模式底部操作条（悬在 Tab 之上） */}
+      {manageMode && (
+        <div
+          className="m-gutter fixed inset-x-0 z-30 flex items-center gap-3 py-2"
+          style={{ bottom: "calc(56px + env(safe-area-inset-bottom, 0px))", background: "var(--m-surface)", borderTop: "0.5px solid var(--m-hair)" }}
+        >
+          <button
+            type="button"
+            className="m-btn"
+            style={{ background: "var(--m-well)", color: "var(--m-ink)" }}
+            onClick={() => setSelectedIds(allSelected ? [] : [...shown.pinned, ...shown.others].map((c) => c.id))}
+          >
+            {allSelected ? "取消全选" : "全选"}
+          </button>
+          {/* 固定深红（同角标底色）：暗色主题的 --m-bad 是浅粉，白字压不住 */}
+          <button type="button" className="m-btn flex-1" style={{ background: "#B83D53", color: "#fff" }} disabled={selectedIds.length === 0} onClick={confirmDeleteSelected}>
+            删除{selectedIds.length > 0 ? ` (${selectedIds.length})` : ""}
+          </button>
+        </div>
+      )}
+
+      {/* 自带「新对话」按钮（全局 FAB 在 /ai 隐藏）；多选时隐藏，免得和底部操作条抢位 */}
+      {!manageMode && (
+        <button
+          type="button"
+          aria-label="新对话"
+          className="m-fab"
+          style={{ bottom: "calc(56px + env(safe-area-inset-bottom, 0px) + 16px)" }}
+          onClick={() => void createNew()}
+        >
+          <MessageSquarePlus size={24} />
+        </button>
+      )}
+
+      <ActionSheet open={sheetConv !== null} title={sheetConv?.title || "未命名对话"} items={convSheetItems} onClose={() => setSheetConv(null)} />
+      <ActionSheet open={manageSheetOpen} title="管理对话历史" items={manageSheetItems} onClose={() => setManageSheetOpen(false)} />
+
+      <TextPromptModal
+        open={renameConv !== null}
+        title="重命名对话"
+        initialValue={renameConv?.title ?? ""}
+        placeholder="对话标题"
         okText="保存"
+        maxLength={100}
+        onOk={async (t) => {
+          if (!renameConv) return;
+          try {
+            await aiChatApi.renameConversation(renameConv.id, t);
+            await load();
+          } catch (e) {
+            message.error(`重命名失败: ${e}`);
+          }
+        }}
+        onClose={() => setRenameConv(null)}
       />
 
-      <ShareConfigModal
-        open={shareEnv !== null}
-        onClose={() => setShareEnv(null)}
-        envelope={shareEnv}
-      />
-
-      <ImportConfigModal
-        open={importOpen}
-        onClose={() => setImportOpen(false)}
-        onImported={() => void load()}
-      />
+      <MobileAiModelModal open={addModelOpen} onClose={() => setAddModelOpen(false)} onSaved={() => void load()} okText="保存" />
+      <ShareConfigModal open={shareEnv !== null} onClose={() => setShareEnv(null)} envelope={shareEnv} />
+      <ImportConfigModal open={importOpen} onClose={() => setImportOpen(false)} onImported={() => void load()} />
     </div>
   );
 }
 
-function ConversationCard({
+function ConversationRow({
   conv,
+  divider,
   modelName,
+  manageMode,
+  selected,
   onClick,
+  onLongPress,
 }: {
   conv: AiConversation;
+  divider: boolean;
   modelName: string;
+  manageMode: boolean;
+  selected: boolean;
   onClick: () => void;
+  onLongPress: () => void;
 }) {
-  const hasNotes = conv.attached_note_ids && conv.attached_note_ids.length > 0;
+  const noteCount = conv.attached_note_ids?.length ?? 0;
+  // 长按 = 桌面右键：唤起重命名 / 置顶 / 删除面板；轻点仍进对话（多选模式下则是切换选中）
+  const longPress = useLongPress(onLongPress, { onClick });
 
   return (
-    <button
-      onClick={onClick}
-      className="block w-full px-4 mb-2 text-left active:opacity-80"
+    <div
+      {...longPress}
+      role="button"
+      tabIndex={0}
+      aria-pressed={manageMode ? selected : undefined}
+      className="relative flex min-h-[60px] w-full cursor-pointer select-none items-center gap-3 px-4 py-3"
+      style={{ WebkitTouchCallout: "none", background: selected ? "var(--m-accent-soft)" : undefined }}
     >
-      <div className="rounded-2xl bg-[var(--m-surface)] p-4">
-        <div className="flex items-start gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--m-tint-accent)]">
-            <MessageCircle size={16} className="text-[var(--m-accent)]" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="truncate text-base font-semibold text-[var(--m-ink-1)]">
-              {conv.title || "未命名对话"}
-            </h3>
-            <div className="mt-2 flex items-center gap-2 text-xs text-[var(--m-ink-3)]">
-              <span className="rounded bg-[var(--m-tint-accent)] px-1.5 py-0.5 text-[10px] text-[var(--m-accent)]">
-                {modelName}
-              </span>
-              {hasNotes && (
-                <span className="flex items-center gap-1 text-[var(--m-ink-2)]">
-                  <Link2 size={12} />
-                  {conv.attached_note_ids.length} 篇
-                </span>
-              )}
-              <span className="ml-auto">{relativeTime(conv.updated_at)}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </button>
+      {divider && <span className="pointer-events-none absolute top-0 right-0 left-[52px] h-[0.5px]" style={{ background: "var(--m-hair)" }} />}
+      <span className="flex w-6 shrink-0 justify-center" style={{ color: manageMode && selected ? "var(--m-accent-ink)" : "var(--m-ink3)" }}>
+        {manageMode ? selected ? <CheckSquare size={20} /> : <Square size={20} /> : <MessageCircle size={20} />}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[15px] font-semibold" style={{ color: "var(--m-ink)" }}>
+          {conv.title || "未命名对话"}
+        </span>
+        <span className="m-t-cap mt-0.5 flex min-w-0 items-center gap-1.5">
+          <span className="truncate">{modelName}</span>
+          {noteCount > 0 && (
+            <span className="flex shrink-0 items-center gap-0.5">
+              · <BookText size={12} /> {noteCount} 篇
+            </span>
+          )}
+        </span>
+      </span>
+      <span className="m-t-cap shrink-0">{relativeTime(conv.updated_at)}</span>
+    </div>
   );
 }

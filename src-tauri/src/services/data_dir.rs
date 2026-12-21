@@ -168,6 +168,9 @@ pub struct ResolvedDataDir {
     pub source: DataDirSource,
     /// 指针文件里写的路径（可能与 current_dir 不一致，比如被 env 覆盖；为空表示无指针）
     pub pending_dir: Option<String>,
+    /// 指针指向的目录不存在（改名 / 移动 / 移动硬盘没插）。
+    /// 此时已回落默认目录，前端要明确告诉用户，否则看上去就是「笔记全没了」
+    pub missing_dir: Option<String>,
 }
 
 /// 切换数据目录前的只读探查结果（不碰目标目录里的任何数据）
@@ -190,6 +193,23 @@ pub struct DataDirInspect {
 
 pub struct DataDirResolver;
 
+/// 记录用户已经看过「之前有数据吗」提示（存在 app_config）
+pub const KEY_FIRST_RUN_HINT_DISMISSED: &str = "data_dir.first_run_hint_dismissed";
+
+/// 该不该问用户「之前有数据吗」：默认目录 + 目录未丢失 + 完全空库 + 未确认过
+pub fn needs_first_run_hint(
+    resolved: &ResolvedDataDir,
+    notes: usize,
+    tasks: usize,
+    dismissed: bool,
+) -> bool {
+    resolved.source == DataDirSource::Default
+        && resolved.missing_dir.is_none()
+        && notes == 0
+        && tasks == 0
+        && !dismissed
+}
+
 impl DataDirResolver {
     /// 启动早期调用：把"逻辑数据根目录"算出来
     ///
@@ -211,6 +231,7 @@ impl DataDirResolver {
                     current_dir: current,
                     source: DataDirSource::Env,
                     pending_dir: pending,
+                    missing_dir: None,
                 });
             }
         }
@@ -225,6 +246,7 @@ impl DataDirResolver {
                 current_dir: p.to_string_lossy().to_string(),
                 source: DataDirSource::Portable,
                 pending_dir: None,
+                missing_dir: None,
             });
         }
 
@@ -251,6 +273,7 @@ impl DataDirResolver {
                     // 不回传 pending_dir：这个值前端会当"重启后生效的目标"展示，
                     // 回传一个本机永远用不了的路径只会让用户更困惑。
                     pending_dir: None,
+                    missing_dir: None,
                 });
             }
             let path = PathBuf::from(&target);
@@ -266,7 +289,8 @@ impl DataDirResolver {
                     default_dir: default_str.clone(),
                     current_dir: default_str,
                     source: DataDirSource::Default,
-                    pending_dir: Some(target),
+                    pending_dir: None,
+                    missing_dir: Some(target),
                 });
             }
             return Ok(ResolvedDataDir {
@@ -274,6 +298,7 @@ impl DataDirResolver {
                 current_dir: target.clone(),
                 source: DataDirSource::Pointer,
                 pending_dir: Some(target),
+                missing_dir: None,
             });
         }
 
@@ -283,6 +308,7 @@ impl DataDirResolver {
             current_dir: default_str,
             source: DataDirSource::Default,
             pending_dir: None,
+            missing_dir: None,
         })
     }
 
@@ -2052,7 +2078,43 @@ mod self_copy_guard_tests {
 
         let r = DataDirResolver::resolve(&app_data).unwrap();
         assert_eq!(r.source, DataDirSource::Default, "目录不在时回落默认");
-        assert_eq!(r.pending_dir.as_deref(), Some(ghost.to_string_lossy().as_ref()));
+        assert_eq!(r.missing_dir.as_deref(), Some(ghost.to_string_lossy().as_ref()), "把丢失路径报给前端提示");
+        assert!(r.pending_dir.is_none(), "指针仍保留但不再当作待生效目标展示");
         assert!(!ghost.exists(), "不能静默创建空目录");
+    }
+}
+
+#[cfg(test)]
+mod first_run_hint_tests {
+    use super::*;
+
+    fn resolved(source: DataDirSource, missing: Option<&str>) -> ResolvedDataDir {
+        ResolvedDataDir {
+            default_dir: "d".into(),
+            current_dir: "d".into(),
+            source,
+            pending_dir: None,
+            missing_dir: missing.map(String::from),
+        }
+    }
+
+    #[test]
+    fn asks_only_on_empty_default_library() {
+        let d = resolved(DataDirSource::Default, None);
+        assert!(needs_first_run_hint(&d, 0, 0, false));
+        assert!(!needs_first_run_hint(&d, 0, 0, true), "看过就不再问");
+        assert!(!needs_first_run_hint(&d, 1, 0, false), "有笔记不问");
+        assert!(!needs_first_run_hint(&d, 0, 1, false), "有待办不问");
+    }
+
+    #[test]
+    fn does_not_ask_for_user_chosen_or_missing_dirs() {
+        assert!(!needs_first_run_hint(&resolved(DataDirSource::Pointer, None), 0, 0, false));
+        assert!(!needs_first_run_hint(&resolved(DataDirSource::Portable, None), 0, 0, false));
+        assert!(!needs_first_run_hint(&resolved(DataDirSource::Env, None), 0, 0, false));
+        assert!(
+            !needs_first_run_hint(&resolved(DataDirSource::Default, Some("x")), 0, 0, false),
+            "目录丢失有专门的提示"
+        );
     }
 }

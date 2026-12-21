@@ -98,7 +98,7 @@ export function quickAddInput(
   const input: CreateTaskInput = { title: title.trim() };
   if (widget.view === "today") input.due_date = today;
   if (widget.view === "important") input.important = true;
-  if (widget.view === "category" && widget.categoryId != null) input.category_id = widget.categoryId;
+  if (widget.view === "category" && widget.categoryId != null) input.tag_ids = [widget.categoryId];
   return input;
 }
 

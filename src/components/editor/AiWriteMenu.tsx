@@ -1,3 +1,4 @@
+import { renderPromptIcon } from "@/lib/promptIcons";
 import {
   useState,
   useEffect,
@@ -23,17 +24,11 @@ import {
 } from "antd";
 import {
   Sparkles,
-  ArrowRight,
-  FileText,
   RefreshCw,
-  Languages,
-  Expand,
-  Shrink,
   X,
   Check,
   Loader2,
   StopCircle,
-  Wand2,
   PenLine,
   Copy,
   Brain,
@@ -62,18 +57,6 @@ interface AiWriteMenuProps {
   onAskAi?: (selectedText: string) => void;
 }
 
-// Lucide 图标名 → React 元素工厂，保持和管理页"图标名"字段一致
-const ICON_MAP: Record<string, (size: number) => React.ReactNode> = {
-  ArrowRight: (s) => <ArrowRight size={s} />,
-  FileText: (s) => <FileText size={s} />,
-  RefreshCw: (s) => <RefreshCw size={s} />,
-  Languages: (s) => <Languages size={s} />,
-  Expand: (s) => <Expand size={s} />,
-  Shrink: (s) => <Shrink size={s} />,
-  Sparkles: (s) => <Sparkles size={s} />,
-  Wand2: (s) => <Wand2 size={s} />,
-};
-
 /**
  * 「去设置模型服务」按钮：跳到设置页并滚动高亮模型服务区块（与 TurnCard 同一种跳法）。
  * 单独拆成组件是因为 useNavigate 在 Router 之外会直接抛错——编辑器理论上可能被
@@ -94,10 +77,7 @@ function GoModelSettingsButton() {
   );
 }
 
-function renderIcon(name: string | null, size: number): React.ReactNode {
-  if (name && ICON_MAP[name]) return ICON_MAP[name](size);
-  return <Wand2 size={size} />; // 用户自定义没填图标时的默认占位
-}
+const renderIcon = renderPromptIcon;
 
 // 与提示词管理页「结果插入方式」保持同一套中文文案
 const OUTPUT_MODE_LABEL: Record<PromptOutputMode, string> = {

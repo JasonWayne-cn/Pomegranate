@@ -56,7 +56,7 @@ function parseFolderParam(raw: string | null): {
  *
  * 侧边栏 HiddenPanel 写 URL，本页读 URL，两者通过 searchParams 同步。
  */
-export default function HiddenPage() {
+function DesktopHiddenPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
@@ -415,4 +415,13 @@ export default function HiddenPage() {
       />
     </div>
   );
+}
+
+// 手机端单独一版（v4）
+import { useIsMobile } from "@/hooks/useIsMobile";
+import { MobileHidden } from "./MobileHidden";
+
+export default function HiddenPage() {
+  const isMobile = useIsMobile();
+  return isMobile ? <MobileHidden /> : <DesktopHiddenPage />;
 }

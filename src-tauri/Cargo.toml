@@ -79,6 +79,8 @@ pdf-extract = "0.9"
 zip = "2.2"
 quick-xml = { version = "0.37", features = ["encoding"] }
 sha2 = "0.10"
+# Agent-Reach 零依赖版：B 站 WBI 公开签名需要 MD5（纯 Rust，跨平台）
+md-5 = "0.10"
 # 钉钉机器人加签：HMAC-SHA256
 hmac = "0.12"
 hostname = "0.4"

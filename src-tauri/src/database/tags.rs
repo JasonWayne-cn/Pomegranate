@@ -115,6 +115,11 @@ impl Database {
             color: color.map(|c| c.to_string()),
             note_count: 0,
             parent_id,
+            kind: "tag".to_string(),
+            description: None,
+            start_date: None,
+            end_date: None,
+            archived: false,
         })
     }
 
@@ -132,10 +137,12 @@ impl Database {
         let mut stmt = conn.prepare(
             // 数 n.id 而不是 nt.note_id：关联行在回收站 / 隐藏 / 临时笔记身上也还在，
             // 数关联行会把它们算进去，和点进标签看到的「关联 N 篇」（list_notes_by_tag）对不上
-            "SELECT t.id, t.name, t.color, t.parent_id, COUNT(n.id) as note_count
+            "SELECT t.id, t.name, t.color, t.parent_id, COUNT(n.id) as note_count,
+                    t.kind, t.description, t.start_date, t.end_date, t.archived
              FROM tags t
              LEFT JOIN note_tags nt ON t.id = nt.tag_id
              LEFT JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             WHERE t.is_deleted = 0
              GROUP BY t.id
              ORDER BY COALESCE(t.parent_id, -1), t.sort_order, t.name COLLATE NOCASE",
         )?;
@@ -148,6 +155,11 @@ impl Database {
                     color: row.get(2)?,
                     parent_id: row.get(3)?,
                     note_count: row.get(4)?,
+                    kind: row.get::<_, Option<String>>(5)?.unwrap_or_else(|| "tag".into()),
+                    description: row.get(6)?,
+                    start_date: row.get(7)?,
+                    end_date: row.get(8)?,
+                    archived: row.get::<_, i32>(9)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -298,6 +310,30 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        // v109：项目类标签走软删（tombstone），与旧 projects 删除语义一致，便于跨端同步删除
+        let kind: Option<String> = conn
+            .query_row(
+                "SELECT kind FROM tags WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if kind.as_deref() == Some("project") {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE tasks SET project_id = NULL,
+                                  updated_at = datetime('now','localtime')
+                 WHERE project_id = ?1 AND is_deleted = 0",
+                params![id],
+            )?;
+            let affected = tx.execute(
+                "UPDATE tags SET is_deleted = 1, updated_at = datetime('now','localtime')
+                 WHERE id = ?1 AND is_deleted = 0",
+                params![id],
+            )?;
+            tx.commit()?;
+            return Ok(affected > 0);
+        }
         let tx = conn.transaction()?;
 
         // 1) 把子标签的 parent_id 置 NULL（提升为顶层）
@@ -305,8 +341,9 @@ impl Database {
             "UPDATE tags SET parent_id = NULL WHERE parent_id = ?1",
             params![id],
         )?;
-        // 2) 删文档关联
+        // 2) 删文档关联 / 任务关联（v108 起标签也用于任务）
         tx.execute("DELETE FROM note_tags WHERE tag_id = ?1", params![id])?;
+        tx.execute("DELETE FROM task_tags WHERE tag_id = ?1", params![id])?;
         // 3) 删标签本身
         let affected = tx.execute("DELETE FROM tags WHERE id = ?1", params![id])?;
 
@@ -460,6 +497,80 @@ impl Database {
         Ok(())
     }
 
+    /// 同步 pull 端用：按标签名列表整体替换某任务的标签（v108 与文档标签共用 tags 表）。
+    /// 语义与 `sync_note_tags` 一致：trim/去重/空忽略，按 name find-or-create，不动任务 updated_at。
+    pub fn sync_task_tags(&self, task_id: i64, tag_names: &[String]) -> Result<(), AppError> {
+        let mut seen = std::collections::HashSet::new();
+        let normalized: Vec<&str> = tag_names
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && seen.insert(s.to_string()))
+            .collect();
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])?;
+        for name in normalized {
+            let tag_id: i64 = match tx
+                .query_row(
+                    "SELECT id FROM tags WHERE name = ?1",
+                    params![name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                Some(id) => id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO tags (name, color) VALUES (?1, NULL)",
+                        params![name],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
+                params![task_id, tag_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 同步 V1 用：一次性拿全库 (task_id → [tag_name, ...]) 映射，给 TaskManifestEntry.tags 用。
+    pub fn list_all_task_tag_names(
+        &self,
+    ) -> Result<std::collections::HashMap<i64, Vec<String>>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT tt.task_id, t.name
+             FROM task_tags tt
+             JOIN tags t ON t.id = tt.tag_id
+             ORDER BY tt.task_id, t.name",
+        )?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    crate::database::text_health::get_text_lossy(row, 1, "tags.name")?,
+                ))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut out: std::collections::HashMap<i64, Vec<String>> =
+            std::collections::HashMap::new();
+        for (task_id, name) in rows {
+            out.entry(task_id).or_default().push(name);
+        }
+        Ok(out)
+    }
+
     /// Bug 12a 同步 V1 用：一次性拿全库 (note_id → [tag_name, ...]) 映射，给 compute_local_manifest
     /// 填 ManifestEntry.tags 用。比"每条 entry 单独查 get_note_tags(id)"快很多。
     pub fn list_all_note_tag_names(
@@ -599,11 +710,13 @@ impl Database {
 
         let mut stmt = conn.prepare(
             // 计数口径同 list_tags：只数正常笔记（n.id），不数关联行
-            "SELECT t.id, t.name, t.color, t.parent_id, COUNT(n.id) as note_count
+            "SELECT t.id, t.name, t.color, t.parent_id, COUNT(n.id) as note_count,
+                    t.kind, t.description, t.start_date, t.end_date, t.archived
              FROM tags t
              INNER JOIN note_tags nt ON t.id = nt.tag_id AND nt.note_id = ?1
              LEFT JOIN note_tags nt2 ON t.id = nt2.tag_id
              LEFT JOIN notes n ON nt2.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             WHERE t.is_deleted = 0
              GROUP BY t.id
              ORDER BY t.name",
         )?;
@@ -616,6 +729,11 @@ impl Database {
                     color: row.get(2)?,
                     parent_id: row.get(3)?,
                     note_count: row.get(4)?,
+                    kind: row.get::<_, Option<String>>(5)?.unwrap_or_else(|| "tag".into()),
+                    description: row.get(6)?,
+                    start_date: row.get(7)?,
+                    end_date: row.get(8)?,
+                    archived: row.get::<_, i32>(9)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

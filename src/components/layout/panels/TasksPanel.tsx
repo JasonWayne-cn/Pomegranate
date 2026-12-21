@@ -23,12 +23,12 @@ import {
   Edit3,
   Trash2,
   FolderPlus,
-  NotebookPen,
+  FolderKanban,
 } from "lucide-react";
-import { listen } from "@tauri-apps/api/event";
-import { noteTaskApi, taskApi, taskCategoryApi } from "@/lib/api";
+import { ProjectManageModal } from "@/components/tasks/ProjectManageModal";
+import { tagApi, taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
-import type { Task, TaskStats, TaskCategory } from "@/types";
+import type { Tag, Task, TaskStats } from "@/types";
 import { TaskCategoryManageModal } from "@/components/tasks/TaskCategoryManageModal";
 import { flattenCategoryTree, subtreeCounts } from "@/lib/categoryTree";
 import { useContextMenu } from "@/hooks/useContextMenu";
@@ -67,7 +67,6 @@ type FilterKey =
   | "low"
   | "recurring"
   | "linked"
-  | "notes"
   | "done"
   | "abandoned";
 
@@ -121,7 +120,6 @@ function deriveCounts(todoTasks: Task[]): Record<FilterKey, number> {
     low,
     recurring,
     linked,
-    notes: 0, // 笔记任务单独查（来自笔记正文，不在待办表里）
     done: 0, // 由 stats 覆盖
     // 已放弃不显计数（SmartRow 不传 count），这里占位满足 Record<FilterKey, number>
     abandoned: 0,
@@ -144,33 +142,11 @@ export function TasksPanel() {
 
   const [todoTasks, setTodoTasks] = useState<Task[]>([]);
   const [stats, setStats] = useState<TaskStats | null>(null);
-  /** 笔记里未完成的 - [ ] 数；笔记保存（note:updated）后防抖重算 */
-  const [noteTaskCount, setNoteTaskCount] = useState(0);
-  useEffect(() => {
-    let cancelled = false;
-    let timer: number | undefined;
-    let unlisten: (() => void) | undefined;
-    const refresh = () => {
-      noteTaskApi
-        .list(false)
-        .then((l) => !cancelled && setNoteTaskCount(l.length))
-        .catch(() => {});
-    };
-    refresh();
-    listen("note:updated", () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(refresh, 1500);
-    })
-      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      unlisten?.();
-    };
-  }, [taskStatsTick]);
-  const [categories, setCategories] = useState<TaskCategory[]>([]);
+  /** 待办「分类」= 统一标签（v108 起与文档标签共用 tags 表） */
+  const [categories, setCategories] = useState<Tag[]>([]);
   const [manageOpen, setManageOpen] = useState(false);
+  /** 项目管理 Modal：原在主区顶栏，现迁到左侧「分类」小节 */
+  const [projectManageOpen, setProjectManageOpen] = useState(false);
   /** 折叠的父分类（存 localStorage：切页面回来保持用户的折叠习惯） */
   const [collapsedCats, setCollapsedCats] = useState<Set<number>>(() => {
     try {
@@ -206,27 +182,30 @@ export function TasksPanel() {
     Promise.all([
       taskApi.list({ status: 0 }).catch(() => [] as Task[]),
       taskApi.stats().catch(() => null),
-      taskCategoryApi.list().catch(() => [] as TaskCategory[]),
+      tagApi.list().catch(() => [] as Tag[]),
     ]).then(([list, s, cats]) => {
       if (cancelled) return;
       setTodoTasks(list);
       setStats(s);
-      setCategories(cats);
+      // 待办左侧「分类」只列普通标签；kind='project' 的标签是项目，走「项目管理」
+      setCategories(cats.filter((c) => c.kind !== "project"));
     });
     return () => {
       cancelled = true;
     };
   }, [taskStatsTick]);
 
-  /** 每个分类下的未完成任务数 + 未分类计数 */
+  /** 每个分类（标签）下的未完成任务数 + 未分类计数；一条任务可有多个标签，各自计数 */
   const categoryCounts = useMemo(() => {
     const map = new Map<number, number>();
     let none = 0;
     for (const t of todoTasks) {
-      if (t.category_id == null) {
+      if (!t.tag_ids || t.tag_ids.length === 0) {
         none++;
-      } else {
-        map.set(t.category_id, (map.get(t.category_id) ?? 0) + 1);
+        continue;
+      }
+      for (const id of new Set(t.tag_ids)) {
+        map.set(id, (map.get(id) ?? 0) + 1);
       }
     }
     // 父分类显示「自身 + 子孙」的数：点进去列出来的就是这么多（后端按子树筛选）
@@ -241,9 +220,8 @@ export function TasksPanel() {
   const counts = useMemo(() => {
     const c = deriveCounts(todoTasks);
     c.done = stats?.totalDone ?? 0;
-    c.notes = noteTaskCount;
     return c;
-  }, [todoTasks, stats, noteTaskCount]);
+  }, [todoTasks, stats]);
 
   function goTo(f: FilterKey) {
     if (f === "todo") {
@@ -276,8 +254,8 @@ export function TasksPanel() {
 
   /** 重新拉分类列表（重命名 / 删除后调用） */
   async function reloadCategories() {
-    const list = await taskCategoryApi.list().catch(() => [] as TaskCategory[]);
-    setCategories(list);
+    const list = await tagApi.list().catch(() => [] as Tag[]);
+    setCategories(list.filter((c) => c.kind !== "project"));
   }
 
   const categoryMenuItems: ContextMenuEntry[] = useMemo(() => {
@@ -313,12 +291,12 @@ export function TasksPanel() {
           ctx.close();
           Modal.confirm({
             title: `删除分类「${p.name}」？`,
-            content: "此分类下的任务会自动落到「未分类」（任务本身不会被删除）。",
+            content: "该分类/标签在文档与待办上的关联都会被解除（文档与任务本身不会被删除），对应任务落到「未分类」。",
             okText: "删除",
             okButtonProps: { danger: true },
             async onOk() {
               try {
-                await taskCategoryApi.delete(p.id);
+                await tagApi.delete(p.id);
                 message.success("已删除分类");
                 await reloadCategories();
                 // 当前若正在查看这个分类，跳到未分类
@@ -348,7 +326,7 @@ export function TasksPanel() {
         return;
       }
       try {
-        await taskCategoryApi.update(nameDialog.id, { name });
+        await tagApi.rename(nameDialog.id, name);
         message.success("已重命名");
         setNameDialog(null);
         await reloadCategories();
@@ -357,21 +335,16 @@ export function TasksPanel() {
       }
       return;
     }
-    // 分类名全局唯一（后端也会拦），前端先查一遍省一次往返
+    // 名称全局唯一（与文档标签共用一套，后端也会拦），前端先查一遍省一次往返
     if (categories.some((c) => c.name === name)) {
-      message.warning(`分类名称「${name}」已存在`);
+      message.warning(`名称「${name}」已被现有分类/标签占用`);
       return;
     }
     const { parentId } = nameDialog;
     const parent = parentId == null ? undefined : categories.find((c) => c.id === parentId);
     try {
-      await taskCategoryApi.create({
-        name,
-        // 子分类沿用父分类颜色，一眼看出归属；顶级用默认蓝，之后可在管理弹窗里改
-        color: parent?.color ?? "var(--kb-primary)",
-        sort_order: categories.filter((c) => (c.parent_id ?? null) === parentId).length,
-        parent_id: parentId,
-      });
+      // 子分类沿用父分类颜色，一眼看出归属；顶级用默认蓝，之后可在管理弹窗里改
+      await tagApi.create(name, parent?.color ?? "var(--kb-primary)", parentId);
       message.success("已创建");
       setNameDialog(null);
       if (parentId != null) expandCategory(parentId);
@@ -511,14 +484,6 @@ export function TasksPanel() {
           onClick={() => goTo("linked")}
           token={token}
         />
-        <SmartRow
-          active={currentFilter === "notes"}
-          icon={<NotebookPen size={14} />}
-          label="笔记任务"
-          count={counts.notes}
-          onClick={() => goTo("notes")}
-          token={token}
-        />
 
         {/* 分类 section */}
         <div
@@ -549,6 +514,14 @@ export function TasksPanel() {
             onClick={() => setManageOpen(true)}
             style={{ width: 20, height: 20, padding: 0, fontSize: 11 }}
             title="管理分类"
+          />
+          <Button
+            type="text"
+            size="small"
+            icon={<FolderKanban size={12} />}
+            onClick={() => setProjectManageOpen(true)}
+            style={{ width: 20, height: 20, padding: 0, fontSize: 11 }}
+            title="项目管理"
           />
         </div>
         {categoryRows.map(({ category: c, depth, hasChildren }) => (
@@ -594,7 +567,7 @@ export function TasksPanel() {
                     width: 10,
                     height: 10,
                     borderRadius: 999,
-                    background: c.color,
+                    background: c.color ?? "var(--kb-text-tertiary)",
                   }}
                 />
               </span>
@@ -670,6 +643,13 @@ export function TasksPanel() {
         open={manageOpen}
         onClose={() => setManageOpen(false)}
         onChanged={reloadCategories}
+      />
+
+      {/* 项目管理（项目 CRUD / 归档）：修改后通知主区重拉任务（项目名/甘特图等跟着更新） */}
+      <ProjectManageModal
+        open={projectManageOpen}
+        onClose={() => setProjectManageOpen(false)}
+        onChanged={() => useAppStore.getState().bumpTasksListRefresh()}
       />
 
       {/* 分类右键菜单 */}

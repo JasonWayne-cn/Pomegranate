@@ -34,7 +34,6 @@ import {
   Circle,
   Check as IconCheck,
   Bot,
-  FolderKanban,
 } from "lucide-react";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
@@ -43,11 +42,11 @@ import {
 } from "@/components/ui/ContextMenuOverlay";
 import { NewTodoButton } from "@/components/NewTodoButton";
 import { openPath } from "@tauri-apps/plugin-opener";
-import { taskApi, taskCategoryApi } from "@/lib/api";
+import { tagApi, taskApi } from "@/lib/api";
 import { MicButton } from "@/components/MicButton";
 import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
-import type { Task, TaskPriority, TaskCategory } from "@/types";
+import type { Tag, Task, TaskPriority } from "@/types";
 
 type ViewMode = "list" | "kanban" | "quadrant" | "calendar" | "gantt" | string;
 import { CreateTaskModal } from "@/components/tasks/CreateTaskModal";
@@ -57,7 +56,6 @@ import { KanbanView } from "@/components/tasks/KanbanView";
 import { QuadrantView } from "@/components/tasks/QuadrantView";
 import { CalendarView } from "@/components/tasks/CalendarView";
 import { GanttView } from "@/components/tasks/GanttView";
-import { ProjectManageModal } from "@/components/tasks/ProjectManageModal";
 import { PinToDesktopButton } from "@/components/tasks/PinToDesktopButton";
 
 const { Text, Paragraph } = Typography;
@@ -275,21 +273,20 @@ function DesktopTasksPage() {
   /** 行点击 → 只读详情 Modal（与首页一致）；编辑走 hover Edit / 右键菜单 → setEditing */
   const [detailViewing, setDetailViewing] = useState<Task | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("list");
-  const [projectManageOpen, setProjectManageOpen] = useState(false);
   const pluginViews = usePluginTaskViews();
   const [presetPriority, setPresetPriority] = useState<TaskPriority | undefined>(undefined);
   const [presetImportant, setPresetImportant] = useState<boolean | undefined>(undefined);
   const [presetDueDate, setPresetDueDate] = useState<string | undefined>(undefined);
-  /** 分类列表（用于在任务行内按 category_id 渲染圆点 + 名字） */
-  const [categories, setCategories] = useState<TaskCategory[]>([]);
+  /** 标签列表（v108 起分类=统一标签，用于在任务行内按 tag_ids 渲染圆点 + 名字） */
+  const [categories, setCategories] = useState<Tag[]>([]);
   const categoryMap = useMemo(() => {
-    const m = new Map<number, TaskCategory>();
+    const m = new Map<number, Tag>();
     for (const c of categories) m.set(c.id, c);
     return m;
   }, [categories]);
 
   useEffect(() => {
-    taskCategoryApi
+    tagApi
       .list()
       .then(setCategories)
       .catch(() => setCategories([]));
@@ -390,11 +387,11 @@ function DesktopTasksPage() {
       } else {
         statusArg = filter === "todo" ? undefined : filterToStatusArg(filter);
       }
-      // 分类筛选下放给后端：URL 上的 category 参数转成 category_id / uncategorized
+      // 标签筛选下放给后端：URL 上的 category 参数转成 tag_id / untagged
       const categoryQuery = categoryParam
         ? categoryParam === "none"
-          ? { uncategorized: true }
-          : { category_id: Number(categoryParam) }
+          ? { untagged: true }
+          : { tag_id: Number(categoryParam) }
         : {};
       const list = await taskApi.list({
         status: statusArg,
@@ -522,7 +519,7 @@ function DesktopTasksPage() {
                           width: 12,
                           height: 12,
                           borderRadius: 999,
-                          background: c.color,
+                          background: c.color ?? "var(--kb-text-tertiary)",
                         }}
                       />
                       {c.name}
@@ -564,13 +561,6 @@ function DesktopTasksPage() {
                 : null
             }
           />
-          <Button
-            size="small"
-            icon={<FolderKanban size={14} />}
-            onClick={() => setProjectManageOpen(true)}
-          >
-            项目管理
-          </Button>
           {viewMode === "list" && (
             <Button
               icon={multiSelect ? <IconX size={14} /> : <ListChecks size={14} />}
@@ -911,11 +901,6 @@ function DesktopTasksPage() {
         </div>
       )}
 
-      <ProjectManageModal
-        open={projectManageOpen}
-        onClose={() => setProjectManageOpen(false)}
-        onChanged={loadTasks}
-      />
       <CreateTaskModal
         open={createOpen}
         presetPriority={presetPriority}
@@ -990,8 +975,8 @@ interface SectionProps {
   onToggleSelect?: (id: number) => void;
   /** 显式隐藏标题的留口（备用） */
   hideHeader?: boolean;
-  /** 分类映射（id → category），用于行内渲染分类圆点 */
-  categoryMap?: Map<number, TaskCategory>;
+  /** 标签映射（id → tag），用于行内渲染分类圆点 */
+  categoryMap?: Map<number, Tag>;
 }
 
 function TaskSection({
@@ -1153,7 +1138,11 @@ function TaskSection({
             multiSelect={multiSelect}
             selected={selectedIds?.has(t.id)}
             onToggleSelect={onToggleSelect}
-            category={t.category_id != null ? categoryMap?.get(t.category_id) : undefined}
+            category={
+              t.tag_ids && t.tag_ids.length > 0
+                ? categoryMap?.get(t.tag_ids[0])
+                : undefined
+            }
             contextActive={ctx.state.payload?.id === t.id}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -1202,7 +1191,7 @@ interface RowProps {
   selected?: boolean;
   onToggleSelect?: (id: number) => void;
   /** 任务对应的分类（已 join 好），用于行内渲染圆点 + 名字；缺省/未分类则不渲染 */
-  category?: TaskCategory;
+  category?: Tag;
   /** 右键菜单当前指向本行 → 加蓝色描边提示操作目标 */
   contextActive?: boolean;
   /** 右键事件，由父级 TaskSection 注入 ctx.open */
@@ -1410,7 +1399,7 @@ function TaskRow({
                   width: 8,
                   height: 8,
                   borderRadius: 999,
-                  background: category.color,
+                  background: category.color ?? "var(--kb-text-tertiary)",
                   opacity: done ? 0.4 : 1,
                 }}
               />
@@ -1506,18 +1495,8 @@ function TaskRow({
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { MobileTasks } from "./MobileTasks";
-import { NoteTasksView } from "@/components/tasks/NoteTasksView";
 
 export default function TasksPage() {
   const isMobile = useIsMobile();
-  const [searchParams] = useSearchParams();
-  // 「笔记任务」数据来自笔记正文、不是待办表，和列表 / 看板 / 日历那套筛选视图无关，单独一页
-  if (searchParams.get("filter") === "notes") {
-    return (
-      <div className="w-full h-full flex flex-col min-h-0" style={{ padding: "14px 16px 8px" }}>
-        <NoteTasksView />
-      </div>
-    );
-  }
   return isMobile ? <MobileTasks /> : <DesktopTasksPage />;
 }

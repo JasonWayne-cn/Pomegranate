@@ -18,6 +18,34 @@ pub const TASK_STATUS_TODO: i32 = 0;
 /// 放弃态天然不落进任何一边。
 pub const TASK_STATUS_ABANDONED: i32 = 2;
 
+/// 给一批 Task 填上 `tag_ids`（v108：标签走 task_tags 多对多；批量查询避免 N+1）
+fn fill_task_tag_ids(conn: &Connection, tasks: &mut [Task]) -> Result<(), AppError> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = tasks.iter().map(|t| t.id).collect();
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT task_id, tag_id FROM task_tags WHERE task_id IN ({}) ORDER BY task_id, tag_id",
+        placeholders,
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(ids.iter()), |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    for r in rows {
+        let (tid, tag_id) = r?;
+        map.entry(tid).or_default().push(tag_id);
+    }
+    for t in tasks.iter_mut() {
+        if let Some(v) = map.remove(&t.id) {
+            t.tag_ids = v;
+        }
+    }
+    Ok(())
+}
+
 impl super::Database {
     // ─── 查询 ─────────────────────────────────────
 
@@ -53,23 +81,43 @@ impl super::Database {
             binds.push(Box::new(k.clone()));
             binds.push(Box::new(k));
         }
-        // 分类筛选：category_id 优先；否则看 uncategorized
-        if let Some(cid) = query.category_id {
-            // v66 多级分类：点父分类时连同所有子孙分类下的待办一起列出
+        // 标签筛选（v108：原「分类」已合并进 tags；点父标签连同所有子孙标签下的任务一起列出）
+        if let Some(tid) = query.tag_id {
             where_clauses.push(
-                "t.category_id IN (
-                    WITH RECURSIVE sub(id) AS (
-                        SELECT ?
-                        UNION
-                        SELECT c.id FROM task_categories c JOIN sub ON c.parent_id = sub.id
+                "EXISTS (
+                    SELECT 1 FROM task_tags tt
+                    WHERE tt.task_id = t.id AND tt.tag_id IN (
+                        WITH RECURSIVE sub(id) AS (
+                            SELECT ?
+                            UNION
+                            SELECT c.id FROM tags c JOIN sub ON c.parent_id = sub.id
+                        )
+                        SELECT id FROM sub
                     )
-                    SELECT id FROM sub
                 )"
                 .into(),
             );
-            binds.push(Box::new(cid));
-        } else if query.uncategorized.unwrap_or(false) {
-            where_clauses.push("t.category_id IS NULL".into());
+            binds.push(Box::new(tid));
+        } else if query.untagged.unwrap_or(false) {
+            where_clauses
+                .push("NOT EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id)".into());
+        }
+        // 日记页「当天待办」：due_date / completed_at 可能带时分，取前 10 位比日期
+        if let Some(day) = query.day.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            // 时间段任务覆盖这一天且未完成 → 也算当天待办
+            let mut cond = "substr(t.due_date, 1, 10) = ? OR substr(t.completed_at, 1, 10) = ?
+                 OR (t.status = 0 AND t.start_date IS NOT NULL
+                     AND substr(t.start_date, 1, 10) <= ? AND substr(t.due_date, 1, 10) > ?)"
+                .to_string();
+            for _ in 0..4 {
+                binds.push(Box::new(day.to_string()));
+            }
+            if query.include_overdue.unwrap_or(false) {
+                cond.push_str(" OR (t.status = 0 AND substr(t.due_date, 1, 10) < ?)");
+                binds.push(Box::new(day.to_string()));
+            }
+            where_clauses.push(format!("({})", cond));
+            where_clauses.push(format!("t.status != {}", TASK_STATUS_ABANDONED));
         }
         let where_sql = format!("WHERE {}", where_clauses.join(" AND "));
 
@@ -126,7 +174,7 @@ impl super::Database {
                     repeat_count: row.get(16)?,
                     repeat_done_count: row.get(17)?,
                     source_batch_id: row.get(18)?,
-                    category_id: row.get(19)?,
+                    tag_ids: Vec::new(),
                     parent_task_id: row.get(20)?,
                     kanban_stage: row.get(21)?,
                     project_id: row.get(22)?,
@@ -143,8 +191,9 @@ impl super::Database {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        // 批量拉 links，避免 N+1
+        // 批量拉 links / 标签，避免 N+1
         let mut tasks = rows;
+        fill_task_tag_ids(&conn, &mut tasks)?;
         if !tasks.is_empty() {
             let ids: Vec<String> = tasks.iter().map(|t| t.id.to_string()).collect();
             let placeholders = vec!["?"; ids.len()].join(",");
@@ -221,7 +270,7 @@ impl super::Database {
                         repeat_count: row.get(16)?,
                         repeat_done_count: row.get(17)?,
                         source_batch_id: row.get(18)?,
-                        category_id: row.get(19)?,
+                        tag_ids: Vec::new(),
                         parent_task_id: row.get(20)?,
                         kanban_stage: row.get(21)?,
                         project_id: row.get(22)?,
@@ -241,6 +290,7 @@ impl super::Database {
         let Some(mut task) = task else {
             return Ok(None);
         };
+        fill_task_tag_ids(&conn, std::slice::from_mut(&mut task))?;
 
         let mut stmt = conn.prepare(
             "SELECT id, task_id, kind, target, label
@@ -306,7 +356,7 @@ impl super::Database {
                     repeat_count: row.get(16)?,
                     repeat_done_count: row.get(17)?,
                     source_batch_id: row.get(18)?,
-                    category_id: row.get(19)?,
+                    tag_ids: Vec::new(),
                     parent_task_id: row.get(20)?,
                     kanban_stage: row.get(21)?,
                     project_id: row.get(22)?,
@@ -321,6 +371,8 @@ impl super::Database {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = rows;
+        fill_task_tag_ids(&conn, &mut rows)?;
         Ok(rows)
     }
 
@@ -388,9 +440,9 @@ impl super::Database {
             "INSERT INTO tasks (title, description, priority, important, due_date,
                                 remind_before_minutes, repeat_kind, repeat_interval,
                                 repeat_weekdays, repeat_until, repeat_count,
-                                source_batch_id, category_id, parent_task_id,
+                                source_batch_id, parent_task_id,
                                 project_id, start_date, stable_uuid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 input.title,
                 input.description,
@@ -408,7 +460,6 @@ impl super::Database {
                 input.repeat_until,
                 input.repeat_count,
                 input.source_batch_id,
-                input.category_id,
                 input.parent_task_id,
                 input.project_id,
                 input.start_date,
@@ -416,6 +467,13 @@ impl super::Database {
             ],
         )?;
         let task_id = tx.last_insert_rowid();
+
+        for tag_id in &input.tag_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
+                params![task_id, tag_id],
+            )?;
+        }
 
         if let Some(links) = input.links {
             for l in links {
@@ -427,10 +485,12 @@ impl super::Database {
     }
 
     pub fn update_task(&self, id: i64, input: UpdateTaskInput) -> Result<bool, AppError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tag_change = input.tag_ids.clone();
+        let tx = conn.transaction()?;
 
         let mut sets: Vec<&'static str> = Vec::new();
         let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -504,13 +564,6 @@ impl super::Database {
             sets.push("repeat_count = ?");
             binds.push(Box::new(c));
         }
-        // ─── 分类 ─────────────────────────────────
-        if input.clear_category_id.unwrap_or(false) {
-            sets.push("category_id = NULL");
-        } else if let Some(cid) = input.category_id {
-            sets.push("category_id = ?");
-            binds.push(Box::new(cid));
-        }
         // ─── 项目（v41） ─────────────────────────────
         if input.clear_project_id.unwrap_or(false) {
             sets.push("project_id = NULL");
@@ -525,14 +578,27 @@ impl super::Database {
             sets.push("start_date = ?");
             binds.push(Box::new(sd));
         }
-        if sets.is_empty() {
+        if sets.is_empty() && tag_change.is_none() {
             return Ok(false);
         }
+        // 标签变更也算修改：冒泡 updated_at 让同步层识别更晚的一方
         sets.push("updated_at = datetime('now','localtime')");
         let sql = format!("UPDATE tasks SET {} WHERE id = ?", sets.join(", "));
         binds.push(Box::new(id));
 
-        let affected = conn.execute(&sql, params_from_iter(binds.iter().map(|b| b.as_ref())))?;
+        let affected = tx.execute(&sql, params_from_iter(binds.iter().map(|b| b.as_ref())))?;
+        if let Some(tag_ids) = tag_change {
+            if affected > 0 {
+                tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![id])?;
+                for tag_id in tag_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
+                        params![id, tag_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(affected > 0)
     }
 
@@ -935,7 +1001,7 @@ fn map_reminder_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         repeat_count: row.get(16)?,
         repeat_done_count: row.get(17)?,
         source_batch_id: row.get(18)?,
-        category_id: row.get(19)?,
+        tag_ids: Vec::new(),
         parent_task_id: row.get(20)?,
         // 提醒扫描内部不关心这些字段，用默认值占位
         kanban_stage: "todo".to_string(),
@@ -1108,7 +1174,7 @@ impl super::Database {
                     repeat_count: row.get(16)?,
                     repeat_done_count: row.get(17)?,
                     source_batch_id: row.get(18)?,
-                    category_id: row.get(19)?,
+                    tag_ids: Vec::new(),
                     parent_task_id: row.get(20)?,
                     kanban_stage: "todo".to_string(),
                     project_id: None,
@@ -1206,7 +1272,7 @@ impl super::Database {
                     repeat_count: row.get(16)?,
                     repeat_done_count: row.get(17)?,
                     source_batch_id: get_opt_text_lossy(row, 18, "tasks.source_batch_id")?,
-                    category_id: row.get(19)?,
+                    tag_ids: Vec::new(),
                     parent_task_id: row.get(20)?,
                     kanban_stage: get_text_lossy(row, 21, "tasks.kanban_stage")?,
                     project_id: row.get(22)?,
@@ -1221,6 +1287,8 @@ impl super::Database {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut rows = rows;
+        fill_task_tag_ids(&conn, &mut rows)?;
         Ok(rows)
     }
 
@@ -1253,12 +1321,12 @@ impl super::Database {
             "INSERT INTO tasks (title, description, priority, important, due_date,
                                 remind_before_minutes, repeat_kind, repeat_interval,
                                 repeat_weekdays, repeat_until, repeat_count,
-                                source_batch_id, category_id, parent_task_id,
+                                source_batch_id, parent_task_id,
                                 project_id, start_date, stable_uuid,
                                 status, completed_at, kanban_stage,
                                 created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?19, ?20, ?21, ?21)",
+                     ?18, ?19, ?20, ?20)",
             params![
                 input.title,
                 input.description,
@@ -1272,7 +1340,6 @@ impl super::Database {
                 input.repeat_until,
                 input.repeat_count,
                 input.source_batch_id,
-                input.category_id,
                 input.parent_task_id,
                 input.project_id,
                 input.start_date,
@@ -1284,6 +1351,12 @@ impl super::Database {
             ],
         )?;
         let task_id = tx.last_insert_rowid();
+        for tag_id in &input.tag_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO task_tags (task_id, tag_id) VALUES (?1, ?2)",
+                params![task_id, tag_id],
+            )?;
+        }
         tx.commit()?;
         Ok(task_id)
     }
@@ -1325,7 +1398,6 @@ impl super::Database {
         start_date: Option<&str>,
         completed_at: Option<&str>,
         kanban_stage: &str,
-        category_id: Option<i64>,
         project_id: Option<i64>,
         parent_task_id: Option<i64>,
         repeat_kind: &str,
@@ -1344,11 +1416,11 @@ impl super::Database {
             "UPDATE tasks
              SET title = ?1, description = ?2, priority = ?3, important = ?4, status = ?5,
                  due_date = ?6, start_date = ?7, completed_at = ?8, kanban_stage = ?9,
-                 category_id = ?10, project_id = ?11, parent_task_id = ?12,
-                 repeat_kind = ?13, repeat_interval = ?14, repeat_weekdays = ?15,
-                 repeat_until = ?16, repeat_count = ?17, is_deleted = ?18,
-                 updated_at = ?19
-             WHERE id = ?20",
+                 project_id = ?10, parent_task_id = ?11,
+                 repeat_kind = ?12, repeat_interval = ?13, repeat_weekdays = ?14,
+                 repeat_until = ?15, repeat_count = ?16, is_deleted = ?17,
+                 updated_at = ?18
+             WHERE id = ?19",
             params![
                 title,
                 description,
@@ -1359,7 +1431,6 @@ impl super::Database {
                 start_date,
                 completed_at,
                 kanban_stage,
-                category_id,
                 project_id,
                 parent_task_id,
                 repeat_kind,
@@ -1450,7 +1521,7 @@ mod tests {
             repeat_until: None,
             repeat_count: None,
             source_batch_id: None,
-            category_id: None,
+            tag_ids: Vec::new(),
             parent_task_id: None,
             project_id: None,
             start_date: None,
@@ -1516,7 +1587,7 @@ mod tests {
             repeat_until: None,
             repeat_count: None,
             source_batch_id: None,
-            category_id: None,
+            tag_ids: Vec::new(),
             parent_task_id: parent,
             project_id: None,
             start_date: None,
@@ -1730,5 +1801,53 @@ mod tests {
 
         db.snooze_task(id, 30).unwrap();
         assert!(db.list_recurring_reminder_tasks().unwrap().is_empty());
+    }
+
+    /// 日记页「当天待办」：只返回截止/完成在当天（或时间段覆盖当天）的任务；
+    /// include_overdue 才带上截止早于当天且未完成的；已放弃不出现
+    #[test]
+    fn task_query_day_filters_and_includes_overdue() {
+        use crate::models::TaskQuery;
+        let db = fresh();
+        let today = "2026-03-10";
+        db.create_task(task_input("今天到期", Some("2026-03-10 09:00:00"), None, None)).unwrap();
+        db.create_task(task_input("今天完成", None, None, None)).unwrap();
+        db.create_task(task_input("已逾期", Some("2026-03-01 09:00:00"), None, None)).unwrap();
+        db.create_task(task_input("未来", Some("2026-03-20 09:00:00"), None, None)).unwrap();
+
+        // 把「今天完成」标成已完成并写 completed_at
+        let done_id = db
+            .list_tasks(TaskQuery::default())
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "今天完成")
+            .unwrap()
+            .id;
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE tasks SET status = 1, completed_at = '2026-03-10 18:00:00' WHERE id = ?1",
+                rusqlite::params![done_id],
+            )
+            .unwrap();
+        }
+
+        let only_today = db
+            .list_tasks(TaskQuery { day: Some(today.into()), ..Default::default() })
+            .unwrap();
+        let titles: Vec<_> = only_today.iter().map(|t| t.title.as_str()).collect();
+        assert!(titles.contains(&"今天到期"));
+        assert!(titles.contains(&"今天完成"));
+        assert!(!titles.contains(&"已逾期"), "不传 include_overdue 不应带逾期");
+        assert!(!titles.contains(&"未来"));
+
+        let with_overdue = db
+            .list_tasks(TaskQuery {
+                day: Some(today.into()),
+                include_overdue: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(with_overdue.iter().any(|t| t.title == "已逾期"));
     }
 }

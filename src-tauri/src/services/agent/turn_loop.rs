@@ -542,6 +542,30 @@ pub async fn run_turn(
                             started.elapsed().as_millis() as u64,
                         );
                     }
+                    // 请用户确认导入本地文件夹：挂起等用户确认（不走 dispatch，需响应停止信号）
+                    #[cfg(desktop)]
+                    if tc.name == crate::services::ai_import::TOOL_NAME {
+                        let mut crx = cancel_rx.clone();
+                        return match crate::services::ai_import::request(
+                            &app,
+                            conversation_id,
+                            &tc.args_json,
+                            &mut crx,
+                        )
+                        .await
+                        {
+                            Ok(text) => (
+                                text,
+                                "ok".to_string(),
+                                started.elapsed().as_millis() as u64,
+                            ),
+                            Err(e) => (
+                                format!("导入请求未执行: {}。请向用户说明情况。", e),
+                                "error".to_string(),
+                                started.elapsed().as_millis() as u64,
+                            ),
+                        };
+                    }
                     // 交付证据门：计划中存在 done 步骤时，没有检索/读取证据不允许退出计划模式
                     if tc.name == "exit_plan_mode" && evidence_calls == 0 {
                         let has_done = db

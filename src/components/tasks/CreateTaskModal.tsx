@@ -21,7 +21,7 @@ import dayjs, { type Dayjs } from "dayjs";
 import { Plus, NotebookText, Folder as FolderIcon, File as FileIcon, Link as LinkIcon, X, Settings } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
-import { taskApi, taskCategoryApi, noteApi, configApi, projectApi, aiPlanApi } from "@/lib/api";
+import { tagApi, taskApi, noteApi, configApi, projectApi, aiPlanApi } from "@/lib/api";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
 import { recognizeTask, type DueTime, type RecognizedTask } from "@/lib/taskTextParser";
 import RecognizeResultCard, { type RecognizeSource } from "./RecognizeResultCard";
@@ -36,8 +36,8 @@ import { relativeTime } from "@/lib/utils";
 import type {
   Note,
   Project,
+  Tag as TagItem,
   Task,
-  TaskCategory,
   TaskLinkInput,
   TaskPriority,
   TaskRepeatKind,
@@ -179,9 +179,9 @@ export function CreateTaskModal({
   const [urlInput, setUrlInput] = useState("");
   /** 选日期时用于填充的默认时分（从 app_config.all_day_reminder_time 读，默认 09:00） */
   const [defaultTime, setDefaultTime] = useState("09:00");
-  // ─── 分类 ─────────────────────────────────
-  const [categories, setCategories] = useState<TaskCategory[]>([]);
-  const [categoryId, setCategoryId] = useState<number | null>(null);
+  // ─── 标签（v108 起与文档标签共用 tags 表，原「分类」合并至此） ───
+  const [categories, setCategories] = useState<TagItem[]>([]);
+  const [tagIds, setTagIds] = useState<number[]>([]);
   // ─── 项目 + 起始日（v41） ─────────────────────
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<number | null>(null);
@@ -249,12 +249,12 @@ export function CreateTaskModal({
   /** 回车追加草稿子任务后，保持焦点在输入框（连续录入体验） */
   const draftSubInputRef = useRef<InputRef>(null);
 
-  // 拉分类列表（一次即可；管理弹窗变更后由父组件 onSaved 触发列表刷新）
+  // 拉标签列表（一次即可；管理弹窗变更后由父组件 onSaved 触发列表刷新）
   useEffect(() => {
     if (!open) return;
-    taskCategoryApi
+    tagApi
       .list()
-      .then(setCategories)
+      .then((list) => setCategories(list.filter((c) => c.kind !== "project")))
       .catch(() => setCategories([]));
     // 项目列表：默认不要归档项目（用户给已归档项目挂新任务的场景极少）
     projectApi
@@ -322,7 +322,7 @@ export function CreateTaskModal({
         setDueDate(null);
       }
       setRemindBefore(editing.remind_before_minutes);
-      setCategoryId(editing.category_id);
+      setTagIds(editing.tag_ids ?? []);
       setProjectId(editing.project_id);
       setStartDate(editing.start_date ? dayjs(editing.start_date) : null);
       // 有起始日 = 这条任务本来就是个区间，打开时直接停在「时间段」页签
@@ -367,7 +367,7 @@ export function CreateTaskModal({
         setDueDate(null);
       }
       setRemindBefore(null);
-      setCategoryId(presetCategoryId ?? null);
+      setTagIds(presetCategoryId != null ? [presetCategoryId] : []);
       setProjectId(null);
       setStartDate(null);
       setDateMode("single");
@@ -554,8 +554,7 @@ export function CreateTaskModal({
           clear_due_date: !dueStr,
           remind_before_minutes: remindBefore ?? undefined,
           clear_remind_before_minutes: remindBefore === null,
-          category_id: categoryId ?? undefined,
-          clear_category_id: categoryId === null,
+          tag_ids: tagIds,
           project_id: projectId ?? undefined,
           clear_project_id: projectId === null,
           start_date: startStr ?? undefined,
@@ -578,7 +577,7 @@ export function CreateTaskModal({
           important,
           due_date: dueStr,
           remind_before_minutes: remindBefore,
-          category_id: categoryId,
+          tag_ids: tagIds,
           project_id: projectId,
           start_date: startStr,
           links,
@@ -1172,13 +1171,17 @@ export function CreateTaskModal({
         <div className="grid grid-cols-2 gap-4">
         <div className="min-w-0">
           <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-            分类（可选）
+            标签（可选，可多选）
           </div>
-          {/* v66 多级分类：树形选择，父子都能选 */}
+          {/* v108：原「分类」与文档标签已合并，这里直接多选统一标签树 */}
           <TreeSelect
-            value={categoryId ?? undefined}
-            onChange={(v) => setCategoryId((v as number | undefined) ?? null)}
+            value={tagIds}
+            onChange={(v) => setTagIds((v as number[] | undefined) ?? [])}
             allowClear
+            multiple
+            treeCheckable
+            showCheckedStrategy={TreeSelect.SHOW_PARENT}
+            maxTagCount="responsive"
             placeholder="未分类"
             style={{ width: "100%" }}
             treeDefaultExpandAll
@@ -1191,7 +1194,9 @@ export function CreateTaskModal({
                     width: 10,
                     height: 10,
                     borderRadius: 999,
-                    background: (n as { color?: string }).color,
+                    background:
+                      (n as { color?: string | null }).color ??
+                      "var(--kb-text-tertiary)",
                   }}
                 />
                 {String((n as { title?: unknown }).title ?? "")}
