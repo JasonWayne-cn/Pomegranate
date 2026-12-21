@@ -1,5 +1,8 @@
 use crate::error::AppError;
-use crate::models::{GraphData, GraphEdge, GraphNode, NoteLink};
+use crate::models::{
+    GraphData, GraphEdge, GraphNode, LinkedNote, NoteLink, NoteLinkSummary,
+    WikiLinkSuggestItem,
+};
 
 /// 去 markdown 转义：把 `\X`（X 为非字母数字）中的 `\` 丢弃。
 ///
@@ -205,7 +208,7 @@ impl super::Database {
             "SELECT nl.source_id, n.title, nl.context, n.updated_at
              FROM note_links nl
              JOIN notes n ON n.id = nl.source_id
-             WHERE nl.target_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0
+             WHERE nl.target_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
              ORDER BY n.updated_at DESC",
         )?;
         let links = stmt
@@ -219,6 +222,134 @@ impl super::Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(links)
+    }
+
+    /// 批量取一组文档各自的入链数（文档列表每行「链入 N」用，一次查完一页）。
+    /// 返回 (target_id, 入链数)，没有入链的不在结果里；ids 为空直接返回空。
+    pub fn get_backlink_counts(&self, ids: &[i64]) -> Result<Vec<(i64, i64)>, AppError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT nl.target_id, COUNT(*)
+             FROM note_links nl
+             JOIN notes n ON n.id = nl.source_id
+             WHERE nl.target_id IN ({placeholders})
+               AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             GROUP BY nl.target_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 取当前文档的链接全貌：出链 + 入链 + 断链（编辑器底部状态条一次拿齐）。
+    pub fn get_note_link_summary(&self, note_id: i64) -> Result<NoteLinkSummary, AppError> {
+        // ── 出链 ──
+        let outgoing = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            let mut stmt = conn.prepare(
+                "SELECT n.id, n.title, n.updated_at
+                 FROM note_links nl
+                 JOIN notes n ON n.id = nl.target_id
+                 WHERE nl.source_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+                 ORDER BY n.updated_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([note_id], |row| {
+                    Ok(LinkedNote {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // ── 入链 ──
+        let incoming = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            let mut stmt = conn.prepare(
+                "SELECT n.id, n.title, n.updated_at
+                 FROM note_links nl
+                 JOIN notes n ON n.id = nl.source_id
+                 WHERE nl.target_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+                 ORDER BY n.updated_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([note_id], |row| {
+                    Ok(LinkedNote {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        // ── 断链 ──
+        let content: Option<String> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            conn.query_row(
+                "SELECT content FROM notes WHERE id = ?1 AND is_deleted = 0",
+                rusqlite::params![note_id],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        };
+        let mut broken: Vec<String> = Vec::new();
+        if let Some(content) = content {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (title, explicit_id) in extract_wiki_refs(&content) {
+                let resolved = match explicit_id {
+                    Some(id) => {
+                        let conn = self
+                            .conn
+                            .lock()
+                            .map_err(|e| AppError::Custom(e.to_string()))?;
+                        conn.query_row(
+                            "SELECT id FROM notes
+                             WHERE id = ?1 AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0",
+                            rusqlite::params![id],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .ok()
+                    }
+                    None => self.find_note_id_by_title_loose(&title)?,
+                };
+                // 自引用不算断链
+                let ok = matches!(resolved, Some(tid) if tid == note_id) || resolved.is_some();
+                if !ok && seen.insert(normalize_title(&title)) {
+                    broken.push(title);
+                }
+            }
+        }
+
+        Ok(NoteLinkSummary {
+            outgoing,
+            incoming,
+            broken,
+        })
     }
 
     /// 通过"规范化精确匹配"查找文档 ID
@@ -247,11 +378,13 @@ impl super::Database {
     }
 
     /// 根据标题模糊搜索文档（用于 [[ 自动补全）
+    ///
+    /// 返回带 folder_name 的 `WikiLinkSuggestItem`，重名标题时用直接父文件夹名消歧义。
     pub fn search_notes_by_title(
         &self,
         keyword: &str,
         limit: usize,
-    ) -> Result<Vec<(i64, String)>, AppError> {
+    ) -> Result<Vec<WikiLinkSuggestItem>, AppError> {
         let conn = self
             .conn
             .lock()
@@ -260,11 +393,20 @@ impl super::Database {
         // T-003: wiki link 候选下拉不暴露隐藏文档标题（弱保护）；
         // 用户已经写好的 [[隐藏文档]] 跳转仍可用（走 find_note_id_by_title_loose，那里不过滤）。
         let mut stmt = conn.prepare(
-            "SELECT id, title FROM notes WHERE title LIKE ?1 AND is_deleted = 0 AND is_hidden = 0 ORDER BY updated_at DESC LIMIT ?2",
+            "SELECT n.id, n.title, f.name
+             FROM notes n
+             LEFT JOIN folders f ON f.id = n.folder_id
+             WHERE n.title LIKE ?1 AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             ORDER BY n.updated_at DESC
+             LIMIT ?2",
         )?;
         let results = stmt
             .query_map(rusqlite::params![pattern, limit as i64], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok(WikiLinkSuggestItem {
+                    id: row.get::<_, i64>(0)?,
+                    title: row.get::<_, String>(1)?,
+                    folder_name: row.get::<_, Option<String>>(2)?,
+                })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(results)

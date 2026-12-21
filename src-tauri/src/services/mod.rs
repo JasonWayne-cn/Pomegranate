@@ -97,6 +97,7 @@ pub mod ocr;
 #[cfg(desktop)]
 pub mod mcp_client;
 pub mod mcp_http;
+pub mod model_service;
 pub mod note;
 pub mod note_excerpt;
 // 笔记任务：汇总笔记里的 Markdown 任务框，勾选写回笔记和外部 md

@@ -67,6 +67,70 @@ pub fn toggle_task_status(
     Ok(v)
 }
 
+/// 放弃任务（status=2）。事情黄了但想留个记录时用，区别于删除。
+#[tauri::command]
+pub fn abandon_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    TaskService::abandon(&state.db, id).map_err(|e| e.to_string())?;
+    if let Ok(Some(task)) = state.db.get_task(id) {
+        let _ = app.emit("plugin:task:updated", &task);
+    }
+    notify_reminder(&state);
+    Ok(())
+}
+
+/// 恢复已放弃的任务（回到未完成）
+#[tauri::command]
+pub fn restore_abandoned_task(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    TaskService::restore_abandoned(&state.db, id).map_err(|e| e.to_string())?;
+    if let Ok(Some(task)) = state.db.get_task(id) {
+        let _ = app.emit("plugin:task:updated", &task);
+    }
+    notify_reminder(&state);
+    Ok(())
+}
+
+/// 设置任务在看板上的列归属（todo / doing / done）。拖到 done 列时同步标记完成。
+#[tauri::command]
+pub fn set_task_kanban_stage(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    stage: String,
+) -> Result<(), String> {
+    TaskService::set_kanban_stage(&state.db, id, &stage).map_err(|e| e.to_string())?;
+    if let Ok(Some(task)) = state.db.get_task(id) {
+        let _ = app.emit("plugin:task:updated", &task);
+    }
+    notify_reminder(&state);
+    Ok(())
+}
+
+/// 撤销删除：删除提示条里点「撤销」时调用。返回实际恢复条数。
+#[tauri::command]
+pub fn restore_deleted_tasks(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<usize, String> {
+    let n = TaskService::restore_deleted(&state.db, &ids).map_err(|e| e.to_string())?;
+    for id in &ids {
+        if let Ok(Some(task)) = state.db.get_task(*id) {
+            let _ = app.emit("plugin:task:updated", &task);
+        }
+    }
+    // 恢复的任务可能带提醒，重新排一次
+    notify_reminder(&state);
+    Ok(n)
+}
+
 #[tauri::command]
 pub fn delete_task(app: tauri::AppHandle, state: State<'_, AppState>, id: i64) -> Result<bool, String> {
     let ok = TaskService::delete(&app, &state.db, id).map_err(|e| e.to_string())?;

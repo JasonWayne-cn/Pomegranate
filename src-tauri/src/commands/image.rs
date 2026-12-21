@@ -125,3 +125,61 @@ pub fn get_image_blob(state: State<'_, AppState>, path: String) -> Result<Vec<u8
     }
     ImageService::read_for_render(&state.vault, &abs.to_string_lossy()).map_err(|e| e.to_string())
 }
+
+/// 把文档里的图片 / 任务附件图片直接写进系统剪贴板（接收**相对路径**，加密图自动解密）。
+/// 实际只在桌面生效：移动端返回明确错误，前端据此回退到 Web Clipboard。
+/// 必须 spawn_blocking：write_image 不可在主线程调用（Linux 可能死锁）。
+#[tauri::command]
+pub async fn copy_image_to_clipboard(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, path);
+        Err("当前平台不支持把图片写入系统剪贴板".to_string())
+    }
+    #[cfg(desktop)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri::Manager;
+            use tauri_plugin_clipboard_manager::ClipboardExt;
+
+            let state = app.state::<AppState>();
+            let abs = resolve_copyable_image_path(&state, &path)?;
+            let bytes = ImageService::read_for_render(&state.vault, &abs.to_string_lossy())
+                .map_err(|e| e.to_string())?;
+            // 系统剪贴板要的是 RGBA 位图，PNG/JPEG 原字节喂进去没有平台认，必须先解码
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|e| format!("图片解码失败（格式不支持？）: {}", e))?;
+            let rgba = decoded.to_rgba8();
+            let (width, height) = (rgba.width(), rgba.height());
+            let image = tauri::image::Image::new_owned(rgba.into_raw(), width, height);
+            app.clipboard()
+                .write_image(&image)
+                .map_err(|e| format!("写入剪贴板失败: {}", e))
+        })
+        .await
+        .map_err(|e| format!("复制图片任务异常终止: {}", e))?
+    }
+}
+
+/// 解析可复制图片的绝对路径：允许图片目录或任务附件目录下的相对路径
+#[cfg(desktop)]
+fn resolve_copyable_image_path(
+    state: &AppState,
+    path: &str,
+) -> Result<std::path::PathBuf, String> {
+    // 只接受相对路径：rel_to_abs 会拒绝 `..` / 绝对前缀，挡住逃逸出 data_dir
+    let abs = asset_path::rel_to_abs(path, &state.data_dir)?;
+    let images_root = ImageService::images_dir(&state.data_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let task_root = crate::services::task_attachment::TaskAttachmentService::root_dir(&state.data_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let abs_str = abs.to_string_lossy().replace('\\', "/");
+    let in_images = abs_str.starts_with(&format!("{}/", images_root.trim_end_matches('/')));
+    let in_task = abs_str.starts_with(&format!("{}/", task_root.trim_end_matches('/')));
+    if !in_images && !in_task {
+        return Err(format!("非法路径（不在图片或任务附件目录下）: {}", path));
+    }
+    Ok(abs)
+}

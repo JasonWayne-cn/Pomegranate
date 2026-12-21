@@ -123,6 +123,32 @@ impl TaskService {
         Ok(new_status)
     }
 
+    /// 放弃任务：留在库里可查可恢复，但不再进待办列表 / 不提醒 / 不计入完成率
+    pub fn abandon(db: &Database, id: i64) -> Result<(), AppError> {
+        db.abandon_task(id)
+    }
+
+    /// 恢复已放弃的任务（回到未完成）
+    pub fn restore_abandoned(db: &Database, id: i64) -> Result<(), AppError> {
+        db.restore_abandoned_task(id)
+    }
+
+    /// 设置任务的看板列归属（'todo' / 'doing' / 'done'）。
+    pub fn set_kanban_stage(db: &Database, id: i64, stage: &str) -> Result<(), AppError> {
+        match stage {
+            "todo" | "doing" | "done" => db.set_task_kanban_stage(id, stage),
+            other => Err(AppError::InvalidInput(format!(
+                "非法的看板阶段：{}（仅支持 todo/doing/done）",
+                other
+            ))),
+        }
+    }
+
+    /// 撤销删除（单条 / 批量共用）
+    pub fn restore_deleted(db: &Database, ids: &[i64]) -> Result<usize, AppError> {
+        db.restore_tasks_by_ids(ids)
+    }
+
     pub fn delete(app: &AppHandle, db: &Database, id: i64) -> Result<bool, AppError> {
         let task = db.get_task(id)?;
         let ok = db.delete_task(id)?;

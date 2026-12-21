@@ -164,6 +164,15 @@ impl WriteBackService {
             file_path: path_str,
         })
     }
+
+    /// 解除文档与外部 .md 的双向同步关联（原文件丢失或用户主动解除时调用）
+    pub fn clear_link(db: &Database, note_id: i64) -> Result<(), AppError> {
+        db.set_note_source_file(note_id, None, None)?;
+        db.clear_url_mappings(note_id)?;
+        db.clear_writeback_mtime(note_id)?;
+        log::info!("[writeback] 文档 #{} 已解除外部 .md 关联", note_id);
+        Ok(())
+    }
 }
 
 // ───────── 标题写回 ─────────

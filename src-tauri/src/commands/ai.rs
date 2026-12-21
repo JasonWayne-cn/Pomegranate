@@ -2,10 +2,10 @@ use tauri::{Emitter, State};
 use tokio::sync::watch;
 
 use crate::models::{
-    AiConversation, AiMessage, AiModel, AiModelInput, AiModelTestResult, AttachmentPreview,
-    DraftNoteRequest, DraftNoteResponse, ExcelPreview, MessageAttachment, Note, NoteInput,
-    PlanFromExcelRequest, PlanFromGoalRequest, PlanFromGoalResponse, PlanTodayRequest,
-    PlanTodayResponse, TaskSuggestion,
+    AiConversation, AiMessage, AiModel, AiModelInput, AiModelTestResult, AiRecognizedTask,
+    AttachmentPreview, DraftNoteRequest, DraftNoteResponse, ExcelPreview, MessageAttachment,
+    Note, NoteInput, PlanFromExcelRequest, PlanFromGoalRequest, PlanFromGoalResponse,
+    PlanTodayRequest, PlanTodayResponse, TaskSuggestion,
 };
 use crate::services::ai::AiService;
 use crate::state::AppState;
@@ -80,6 +80,116 @@ pub async fn test_ai_model(input: AiModelInput) -> Result<AiModelTestResult, Str
     AiService::test_model_connection(&input)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// 取模型 API Key 明文（仅供「分享配置」这类用户显式发起的导出）
+#[tauri::command]
+pub fn get_ai_model_api_key(state: State<'_, AppState>, id: i64) -> Result<Option<String>, String> {
+    state
+        .db
+        .get_ai_model(id)
+        .map(|m| m.api_key)
+        .map_err(|e| e.to_string())
+}
+
+/// 测试**已保存**模型的连通性（按 id，后端自取明文）
+#[tauri::command]
+pub async fn test_saved_ai_model(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<AiModelTestResult, String> {
+    let m = state.db.get_ai_model(id).map_err(|e| e.to_string())?;
+    let input = AiModelInput {
+        name: m.name,
+        provider: m.provider,
+        protocol: Some(m.protocol),
+        api_url: m.api_url,
+        api_key: m.api_key,
+        model_id: m.model_id,
+        max_context: Some(m.max_context),
+        supports_tools: Some(m.supports_tools),
+        supports_vision: Some(m.supports_vision),
+        max_output_tokens: m.max_output_tokens,
+    };
+    AiService::test_model_connection(&input)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// 服务商预置（ai-profile crate 全量）
+#[tauri::command]
+pub fn list_ai_provider_presets() -> Vec<ai_profile::ProviderPreset> {
+    crate::services::model_service::presets()
+}
+
+/// 「获取」：零成本验证地址与密钥，拿回已清洗的模型清单与端点上报的限额。
+///
+/// 失败走返回值（`ok: false` + 结构化原因）。`saved_id` 用于编辑已有模型：
+/// 用户不重输 Key 时按 id 去库里取明文补上。
+#[tauri::command]
+pub async fn verify_ai_model_endpoint(
+    state: State<'_, AppState>,
+    provider: String,
+    api_url: String,
+    api_key: Option<String>,
+    model_id: Option<String>,
+    saved_id: Option<i64>,
+) -> Result<crate::services::model_service::VerifyOutcome, String> {
+    let typed = api_key.filter(|k| !k.trim().is_empty());
+    let effective = match (typed, saved_id) {
+        (Some(k), _) => Some(k),
+        (None, Some(id)) => state
+            .db
+            .get_ai_model(id)
+            .map_err(|e| e.to_string())?
+            .api_key,
+        (None, None) => None,
+    };
+    crate::services::model_service::verify(
+        &provider,
+        &api_url,
+        effective.as_deref(),
+        model_id.as_deref().unwrap_or(""),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// 解析 ai.profile（单条或多条打包），已换成 ai_models 字段口径。
+/// 🔴 返回值含明文密钥（导入要用），只回给「导入配置」弹窗。
+#[tauri::command]
+pub fn parse_ai_profile_text(
+    text: String,
+) -> Result<crate::services::model_service::ImportedAiModels, String> {
+    crate::services::model_service::parse_ai_profile(&text).map_err(|e| e.to_string())
+}
+
+/// 生成 ai.profile 文本。密钥由调用方传入（分享流程已经显式取过一次明文）。
+#[tauri::command]
+pub fn ai_model_to_ai_profile(
+    name: String,
+    api_url: String,
+    api_key: String,
+    model_id: String,
+    provider: Option<String>,
+) -> String {
+    crate::services::model_service::to_ai_profile(
+        provider.as_deref().unwrap_or(ai_profile::preset::CUSTOM_PRESET_KEY),
+        &name,
+        &api_url,
+        &api_key,
+        &model_id,
+    )
+}
+
+/// 旧版本导出的模型配置 → 新口径
+#[tauri::command]
+pub fn fix_legacy_ai_model(
+    provider: String,
+    api_url: String,
+    max_context: Option<i64>,
+) -> crate::services::model_service::LegacyAiModelFix {
+    crate::services::model_service::fix_legacy_ai_model(&provider, &api_url, max_context)
 }
 
 // ─── AI 对话 Commands ────────────────────────
@@ -532,6 +642,17 @@ pub async fn ai_extract_task_from_text(
     text: String,
 ) -> Result<TaskSuggestion, String> {
     AiService::extract_task_from_text(&state.db, &text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// AI 识别一段通知 / 消息 → 结构化待办（含时间段、地点、子任务），只回填表单不落库
+#[tauri::command]
+pub async fn ai_recognize_task(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<AiRecognizedTask, String> {
+    AiService::recognize_task(&state.db, &text)
         .await
         .map_err(|e| e.to_string())
 }

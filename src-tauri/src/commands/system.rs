@@ -200,3 +200,114 @@ pub fn get_git_info() -> Result<GitInfo, String> {
         behind,
     })
 }
+
+/// 把文档 content 里任意历史形态的素材 URL 解析成"本机可用的相对路径"。
+/// 返回 `Ok(None)` 表示不是本机能渲染的本地资产（外链 / data: / 本机缺文件）。
+/// async + spawn_blocking，避免文件 stat 压在主线程冻结窗口。
+#[tauri::command]
+pub async fn resolve_content_asset_rel(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let state = app.state::<AppState>();
+        let Some(abs) = asset_path::resolve_content_url(&url, &state.data_dir) else {
+            return Ok(None);
+        };
+        let Some(rel) = asset_path::abs_to_rel(&abs, &state.data_dir) else {
+            return Ok(None);
+        };
+        // 只在本机确实有这份文件时才认；否则返回 None 让前端保持原样
+        match asset_path::rel_to_abs(&rel, &state.data_dir) {
+            Ok(p) if p.exists() => Ok(Some(rel)),
+            _ => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| format!("解析资产路径任务异常终止: {}", e))?
+}
+
+/// 读取用户选中的文本文件（UTF-8）。上限 32MB，非 UTF-8 直接报错。
+#[tauri::command]
+pub fn read_text_file(path: String) -> Result<String, String> {
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败 {}: {}", path, e))?;
+    if meta.len() > MAX_BYTES {
+        return Err(format!(
+            "文件 {} MB 过大（上限 {} MB）",
+            meta.len() / 1024 / 1024,
+            MAX_BYTES / 1024 / 1024
+        ));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败 {}: {}", path, e))
+}
+
+/// 把 base64 编码的二进制数据写入指定路径（导出 PNG / PDF 等走原生 Save 对话框用）
+#[tauri::command]
+pub fn write_binary_file(path: String, base64_data: String) -> Result<(), String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&base64_data)
+        .map_err(|e| format!("base64 解码失败: {}", e))?;
+    std::fs::write(&path, bytes).map_err(|e| format!("写入文件失败 {}: {}", path, e))
+}
+
+/// 将用户选择的图片复制为主题背景图，落到 framework_app_data_dir 根的 `theme-bg.<ext>`。
+/// 返回新文件绝对路径，前端用 convertFileSrc 转 asset URL 注入背景。
+#[tauri::command]
+pub fn copy_theme_bg(app: tauri::AppHandle, src_path: String) -> Result<String, String> {
+    let src = std::path::PathBuf::from(&src_path);
+    if !src.exists() {
+        return Err(format!("源文件不存在: {}", src_path));
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let allowed = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+    if !allowed.contains(&ext.as_str()) {
+        return Err(format!("不支持的图片格式: .{}", ext));
+    }
+    let app_data = crate::framework_app_data_dir(&app)
+        .map_err(|e| format!("无法获取 app_data_dir: {}", e))?;
+    std::fs::create_dir_all(&app_data).map_err(|e| format!("创建 app_data_dir 失败: {}", e))?;
+    // 清理旧的 theme-bg.* 避免不同扩展名残留
+    if let Ok(entries) = std::fs::read_dir(&app_data) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("theme-bg.") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    let dst = app_data.join(format!("theme-bg.{}", ext));
+    std::fs::copy(&src, &dst).map_err(|e| format!("复制图片失败: {}", e))?;
+    Ok(dst.to_string_lossy().into_owned())
+}
+
+/// 删除当前主题背景图（静默处理不存在）
+#[tauri::command]
+pub fn clear_theme_bg(app: tauri::AppHandle) -> Result<(), String> {
+    let app_data = crate::framework_app_data_dir(&app)
+        .map_err(|e| format!("无法获取 app_data_dir: {}", e))?;
+    if let Ok(entries) = std::fs::read_dir(&app_data) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("theme-bg.") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 检查路径是否仍然存在（前端启动时校验 store 里的自定义背景图是否还能用）
+#[tauri::command]
+pub fn path_exists(path: String) -> bool {
+    std::path::Path::new(&path).exists()
+}

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::Folder;
+use crate::models::{EmptyFolderInfo, Folder};
 
 /// 文件夹服务
 pub struct FolderService;
@@ -82,6 +82,73 @@ impl FolderService {
             return Err(AppError::NotFound(format!("文件夹 {} 不存在", id)));
         }
         Ok(())
+    }
+
+    /// 子树统计：返回 `(子孙文件夹数, 子树内未回收文档数, 子树内日记数)`，供级联删除确认弹窗用
+    pub fn subtree_stats(db: &Database, id: i64) -> Result<(i64, i64, i64), AppError> {
+        db.folder_subtree_stats(id)
+    }
+
+    /// 级联删除：子树普通文档软删进回收站（可恢复）+ 物理删除子树文件夹。
+    /// 外部挂载的镜像文件夹不允许走级联删除（应到「外部目录」页处理）。
+    pub fn delete_cascade(db: &Database, id: i64) -> Result<(usize, usize, usize), AppError> {
+        if db.get_folder_mount_info(id)?.is_some() {
+            return Err(AppError::InvalidInput(
+                "这是外部挂载的镜像文件夹，不能级联删除；请到「外部目录」页移除挂载".into(),
+            ));
+        }
+        db.delete_folder_cascade(id)
+    }
+
+    /// 扫描全库空文件夹（子树内无任何未回收文档）
+    pub fn list_empty(db: &Database) -> Result<Vec<EmptyFolderInfo>, AppError> {
+        db.list_empty_folders()
+    }
+
+    /// 清理空文件夹：删除 `ids` 中此刻仍然为空的那些（防止预览到确认之间又被写入）
+    pub fn cleanup_empty(db: &Database, ids: &[i64]) -> Result<usize, AppError> {
+        let still_empty: std::collections::HashSet<i64> = db
+            .list_empty_folders()?
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
+        let targets: Vec<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| still_empty.contains(id))
+            .collect();
+        db.delete_folders_batch(&targets)
+    }
+
+    /// 按时间给某父节点下的直接子文件夹排一次序（`mode`: "updated" / "created"）
+    pub fn sort_children_by_time(
+        db: &Database,
+        parent_id: Option<i64>,
+        mode: &str,
+    ) -> Result<Vec<i64>, AppError> {
+        let by_updated = match mode {
+            "updated" => true,
+            "created" => false,
+            other => return Err(AppError::InvalidInput(format!("未知的排序方式: {other}"))),
+        };
+        db.sort_child_folders_by_time(parent_id, by_updated)
+    }
+
+    /// 设置文件夹颜色（hex `#RRGGBB`，传空字符串/None 清除）
+    pub fn set_color(db: &Database, id: i64, color: Option<&str>) -> Result<(), AppError> {
+        let normalized = color.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(c) = normalized {
+            let hex = c.strip_prefix('#').unwrap_or(c);
+            let hex_ok = (hex.len() == 3 || hex.len() == 6)
+                && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+            if !c.starts_with('#') || !hex_ok {
+                return Err(AppError::InvalidInput(format!(
+                    "无效的颜色值: {} (期望 #RGB 或 #RRGGBB)",
+                    c
+                )));
+            }
+        }
+        db.set_folder_color(id, normalized)
     }
 
     /// 移动文件夹（改父节点，不处理同级排序）

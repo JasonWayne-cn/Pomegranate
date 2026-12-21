@@ -17,3 +17,15 @@ pub fn write_back_source_md(
 ) -> Result<WriteBackResult, String> {
     WriteBackService::write_back(&state.db, note_id, force).map_err(|e| e.to_string())
 }
+
+/// 解除文档与外部 .md 的双向同步关联
+///
+/// 触发场景：原文件已丢失（writeback 返回 Missing），或用户在 UI 上主动点"解除关联"。
+/// 调用后该文档降级为纯本地文档，保存不再写回磁盘。
+#[tauri::command(async)]
+pub fn clear_source_md_link(
+    state: tauri::State<'_, AppState>,
+    note_id: i64,
+) -> Result<(), String> {
+    WriteBackService::clear_link(&state.db, note_id).map_err(|e| e.to_string())
+}

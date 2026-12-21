@@ -43,6 +43,71 @@ impl DailyService {
         }
         db.list_daily_dates(year, month)
     }
+
+    /// 快速记一笔：带 `[HH:MM]` 时间戳追加到今天的日记末尾。
+    /// `images` 可选：已用 save_note_image 存进今天日记的图片相对路径，接在这条后面。
+    /// 返回当天日记的 id。
+    pub fn append_quick_capture(
+        db: &Database,
+        text: &str,
+        images: &[String],
+    ) -> Result<i64, AppError> {
+        let text = text.trim();
+        // 只认素材目录里的普通相对路径：不许跳出目录、不许带引号 / 尖括号
+        let images: Vec<&str> = images
+            .iter()
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for p in &images {
+            if p.contains("..") || p.contains(['"', '<', '>', '\n', '\r']) {
+                return Err(AppError::InvalidInput(format!("图片路径不合法: {}", p)));
+            }
+        }
+        if text.is_empty() && images.is_empty() {
+            return Err(AppError::InvalidInput("内容不能为空".into()));
+        }
+
+        let today = chrono::Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let note = db.get_or_create_daily(&today)?;
+
+        let now = chrono::Local::now().format("%H:%M").to_string();
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        }
+        let body = text
+            .lines()
+            .map(|l| l.trim_end())
+            .filter(|l| !l.is_empty())
+            .map(esc)
+            .collect::<Vec<_>>()
+            .join("<br>");
+        let mut block = if body.is_empty() {
+            format!("<p><strong>[{}]</strong></p>", now)
+        } else {
+            format!("<p><strong>[{}]</strong> {}</p>", now, body)
+        };
+        for p in &images {
+            block.push_str(&format!(
+                "<p><img src=\"kb-asset://{}\"></p>",
+                p.replace('&', "&amp;")
+            ));
+        }
+
+        // 与已有内容之间留一个空行，确保 markdown-it 把它当作独立 HTML 块解析
+        let new_content = if note.content.is_empty() {
+            block
+        } else if note.content.ends_with("\n\n") {
+            format!("{}{}", note.content, block)
+        } else if note.content.ends_with('\n') {
+            format!("{}\n{}", note.content, block)
+        } else {
+            format!("{}\n\n{}", note.content, block)
+        };
+
+        db.update_note_content(note.id, &new_content)?;
+        Ok(note.id)
+    }
 }
 
 /// 验证日期格式 YYYY-MM-DD

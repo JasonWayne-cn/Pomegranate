@@ -1134,6 +1134,13 @@ pub fn run() {
             commands::mcp::mcp_check_install_status,
             commands::mcp::mcp_claude_code_cli_info,
             commands::mcp::mcp_get_setup_doc,
+            // MCP 工具目录 / 工具白名单 / 插件模板 scaffold 与一键安装
+            commands::mcp::mcp_list_all_tools,
+            commands::mcp::mcp_get_tool_whitelist,
+            commands::mcp::mcp_set_tool_whitelist,
+            commands::mcp::plugin_install_from_manifest,
+            commands::mcp::plugin_install_from_file,
+            commands::mcp::plugin_scaffold,
             // MCP HTTP 服务（桌面端）
             #[cfg(desktop)]
             commands::mcp::get_mcp_http_config,
@@ -1154,7 +1161,13 @@ pub fn run() {
             commands::system::get_multi_instance_enabled,
             commands::system::set_multi_instance_enabled,
             commands::system::write_text_file,
+            commands::system::read_text_file,
+            commands::system::write_binary_file,
+            commands::system::path_exists,
             commands::system::resolve_asset_absolute_path,
+            commands::system::resolve_content_asset_rel,
+            commands::system::copy_theme_bg,
+            commands::system::clear_theme_bg,
             commands::system::get_git_info,
             // 诊断（日志目录 / 诊断包 / 数据库文本体检）
             commands::diagnostics::export_diagnostics,
@@ -1391,6 +1404,11 @@ pub fn run() {
             commands::notes::list_hidden_notes,
             commands::notes::list_hidden_folder_ids,
             commands::notes::list_hidden_folder_counts,
+            // AI 引用配图 / 拖拽排序完整 id 列表 / 临时编辑文档
+            commands::notes::get_notes_images,
+            commands::notes::list_note_ids_for_reorder,
+            commands::notes::list_scratch_notes,
+            commands::notes::set_note_scratch,
             // 隐藏文档 PIN（UX 门禁，非真加密）
             commands::hidden_pin::is_hidden_pin_set,
             commands::hidden_pin::set_hidden_pin,
@@ -1399,9 +1417,12 @@ pub fn run() {
             commands::hidden_pin::get_hidden_pin_hint,
             // T-014 网页剪藏
             commands::notes::clip_url_to_note,
+            commands::notes::clip_url_to_html,
             // 多窗口 pop-out（文档对照 / 双显示器分屏）
             #[cfg(desktop)]
             commands::notes::open_note_in_new_window,
+            #[cfg(desktop)]
+            commands::notes::open_mindmap_in_new_window,
             // T-007 文档加密 / Vault
             commands::vault::vault_status,
             commands::vault::vault_setup,
@@ -1422,6 +1443,7 @@ pub fn run() {
             commands::data_dir::get_migration_marker,
             commands::data_dir::get_db_recovery_notice,
             commands::data_dir::clear_db_recovery_notice,
+            commands::data_dir::retry_pending_migration,
             // T-024 同步 V1（多端真同步 + 多 backend）
             commands::sync_v1::sync_v1_list_backends,
             commands::sync_v1::sync_v1_get_scope,
@@ -1456,6 +1478,12 @@ pub fn run() {
             commands::folders::move_folder,
             commands::folders::reorder_folders,
             commands::folders::ensure_folder_path,
+            commands::folders::folder_subtree_stats,
+            commands::folders::delete_folder_cascade,
+            commands::folders::list_empty_folders,
+            commands::folders::cleanup_empty_folders,
+            commands::folders::sort_child_folders,
+            commands::folders::set_folder_color,
             // 搜索模块
             commands::search::search_notes,
             // 回收站模块
@@ -1474,6 +1502,9 @@ pub fn run() {
             commands::daily::get_or_create_daily,
             commands::daily::list_daily_dates,
             commands::daily::get_daily_neighbors,
+            commands::daily::append_quick_capture,
+            commands::daily::scan_daily_convert,
+            commands::daily::apply_daily_convert,
             // 标签模块
             commands::tags::create_tag,
             commands::tags::set_tag_parent,
@@ -1492,6 +1523,9 @@ pub fn run() {
             commands::links::search_link_targets,
             commands::links::find_note_id_by_title_loose,
             commands::links::get_graph_data,
+            commands::links::get_backlink_counts,
+            commands::links::get_note_link_summary,
+            commands::links::rebuild_note_links,
             // LLM 文档图谱（P1）
             commands::llm_graph::extract_note_llm_graph,
             commands::llm_graph::extract_folder_llm_graph,
@@ -1530,6 +1564,13 @@ pub fn run() {
             commands::ai::delete_ai_model,
             commands::ai::set_default_ai_model,
             commands::ai::test_ai_model,
+            commands::ai::test_saved_ai_model,
+            commands::ai::get_ai_model_api_key,
+            commands::ai::list_ai_provider_presets,
+            commands::ai::verify_ai_model_endpoint,
+            commands::ai::parse_ai_profile_text,
+            commands::ai::ai_model_to_ai_profile,
+            commands::ai::fix_legacy_ai_model,
             commands::ai::list_ai_conversations,
             commands::ai::create_ai_conversation,
             commands::ai::delete_ai_conversation,
@@ -1562,6 +1603,7 @@ pub fn run() {
             commands::ai::cancel_ai_write_assist,
             commands::ai::ai_plan_today,
             commands::ai::ai_extract_task_from_text,
+            commands::ai::ai_recognize_task,
             commands::ai::ai_plan_from_goal,
             // Excel 解析仅桌面端（calamine 移动端编译失败，T-M013 后再决策）
             #[cfg(desktop)]
@@ -1641,6 +1683,7 @@ pub fn run() {
             commands::export::render_note_html_for_pdf,
             commands::export::inline_note_html_assets,
             commands::export::resolve_asset_data_urls,
+            commands::export::export_png_to_file,
             // R-005b 专用打印窗口（隔离 window.print 的渲染进程阻塞）
             commands::print::open_print_window,
             commands::print::print_page_html,
@@ -1654,6 +1697,7 @@ pub fn run() {
             commands::image::delete_note_images,
             commands::image::get_images_dir,
             commands::image::get_image_blob,
+            commands::image::copy_image_to_clipboard,
             // 孤儿素材统一清理（替代旧的 scan_orphan_images / clean_orphan_images）
             commands::orphan::scan_orphan_assets,
             commands::orphan::clean_orphan_assets,
@@ -1667,6 +1711,9 @@ pub fn run() {
             commands::attachment::save_note_attachment_from_path,
             commands::attachment::delete_note_attachments,
             commands::attachment::get_attachments_dir,
+            commands::attachment::preview_text_attachment,
+            #[cfg(desktop)]
+            commands::attachment::preview_excel_attachment,
             // 模板模块
             commands::template::list_templates,
             commands::template::get_template,
@@ -1674,6 +1721,7 @@ pub fn run() {
             commands::template::update_template,
             commands::template::delete_template,
             commands::template::create_note_from_template,
+            commands::template::render_template_content,
             // PDF 模块
             commands::pdf::import_pdfs,
             commands::pdf::get_pdf_absolute_path,
@@ -1688,6 +1736,7 @@ pub fn run() {
             commands::source_file::read_file_as_base64,
             // 外部 .md 写回（保存即同步原文件）
             commands::source_writeback::write_back_source_md,
+            commands::source_writeback::clear_source_md_link,
             // 同步模块（V1/V2：本地 ZIP + WebDAV 全量快照）
             commands::sync::sync_export_to_file,
             commands::sync::sync_import_from_file,
@@ -1702,6 +1751,11 @@ pub fn run() {
             commands::sync::sync_delete_webdav_password,
             commands::sync::sync_list_history,
             commands::sync::sync_scheduler_reload,
+            // T-S050 备份密码（端到端加密快照）
+            commands::sync::sync_save_backup_password,
+            commands::sync::sync_has_backup_password,
+            commands::sync::sync_get_backup_password,
+            commands::sync::sync_delete_backup_password,
             // 闪卡 + FSRS 复习
             commands::cards::create_card,
             commands::cards::list_cards,
@@ -1721,6 +1775,10 @@ pub fn run() {
             commands::tasks::toggle_task_status,
             commands::tasks::delete_task,
             commands::tasks::delete_tasks_batch,
+            commands::tasks::restore_deleted_tasks,
+            commands::tasks::abandon_task,
+            commands::tasks::restore_abandoned_task,
+            commands::tasks::set_task_kanban_stage,
             commands::tasks::complete_tasks_batch,
             commands::tasks::add_task_link,
             commands::tasks::remove_task_link,

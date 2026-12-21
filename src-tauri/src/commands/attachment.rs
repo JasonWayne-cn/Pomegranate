@@ -67,3 +67,90 @@ pub fn get_attachments_dir(state: State<'_, AppState>) -> Result<String, String>
     let dir = AttachmentService::ensure_dir(&state.data_dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().into_owned())
 }
+
+/// 文本预览最大字符数（前端 Modal 一次性渲染再多就卡）。30k ≈ 普通笔记 / 中等代码文件
+const TEXT_PREVIEW_MAX_CHARS: usize = 30_000;
+
+/// 把 kb-asset:// 里的相对路径还原成绝对路径（共用安全检查 + 存在性校验）
+fn resolve_attachment_path(state: &AppState, rel: &str) -> Result<std::path::PathBuf, String> {
+    let abs = asset_path::rel_to_abs(rel, &state.data_dir)
+        .map_err(|e| format!("路径解析失败: {}", e))?;
+    if !abs.exists() {
+        return Err(format!("附件不存在或已被移动: {}", abs.display()));
+    }
+    Ok(abs)
+}
+
+/// 把 Excel/ODS 附件解析为前端可直接渲染的结构化数据。
+/// 仅桌面端：依赖 calamine（Android target 编译失败）。
+#[cfg(desktop)]
+#[tauri::command(async)]
+pub fn preview_excel_attachment(
+    state: State<'_, AppState>,
+    rel: String,
+) -> Result<crate::models::ExcelPreviewData, String> {
+    use crate::models::{ExcelPreviewData, ExcelSheetData};
+    use crate::services::excel_parser;
+
+    let abs = resolve_attachment_path(&state, &rel)?;
+    let summary = excel_parser::read_workbook_preview(&abs.to_string_lossy()).map_err(|e| e.to_string())?;
+    let sheets = summary
+        .sheets
+        .into_iter()
+        .map(|s| ExcelSheetData {
+            name: s.name,
+            headers: s.headers,
+            rows: s.rows,
+            total_rows: s.total_rows,
+            truncated_rows: s.truncated_rows,
+        })
+        .collect();
+    Ok(ExcelPreviewData {
+        sheets,
+        total_rows: summary.total_rows,
+    })
+}
+
+/// 读取文本文件做预览（md/txt/json/csv/代码等）。
+/// 超过 TEXT_PREVIEW_MAX_CHARS 时尾部截断并标记 truncated=true，避免 Modal 卡死。
+#[tauri::command(async)]
+pub fn preview_text_attachment(
+    state: State<'_, AppState>,
+    rel: String,
+) -> Result<crate::models::TextPreviewData, String> {
+    use crate::models::TextPreviewData;
+
+    let abs = resolve_attachment_path(&state, &rel)?;
+    let raw = std::fs::read_to_string(&abs).map_err(|e| friendly_read_error(&abs, &e))?;
+    let total_lines = raw.lines().count();
+    let char_count = raw.chars().count();
+    if char_count <= TEXT_PREVIEW_MAX_CHARS {
+        return Ok(TextPreviewData {
+            content: raw,
+            total_lines,
+            truncated: false,
+        });
+    }
+    // 字符级截断（按 char 不按 byte，避免劈到 UTF-8 字符中间）
+    let mut truncated_content: String = raw.chars().take(TEXT_PREVIEW_MAX_CHARS).collect();
+    truncated_content.push_str("\n\n... [文件过大，已截断显示] ...");
+    Ok(TextPreviewData {
+        content: truncated_content,
+        total_lines,
+        truncated: true,
+    })
+}
+
+/// 把 `read_to_string` 的底层错误翻译成用户能看懂的话。
+fn friendly_read_error(abs: &std::path::Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        let name = abs
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| abs.display().to_string());
+        return format!(
+            "「{name}」不是纯文本文件（可能是 PDF / 图片 / 压缩包等二进制格式），无法按文本预览。请用系统应用打开。"
+        );
+    }
+    format!("读取文件失败: {e}")
+}

@@ -44,3 +44,36 @@ pub fn get_daily_neighbors(
 ) -> Result<(Option<String>, Option<String>), String> {
     DailyService::get_neighbors(&state.db, &date).map_err(|e| e.to_string())
 }
+
+/// 快速记一笔：带 `[HH:MM]` 时间戳追加到今天的日记末尾。
+/// `images` 可选：已用 save_note_image 存进今天日记的图片相对路径。
+/// 返回当天日记的 id（前端可决定是否跳转）。
+#[tauri::command]
+pub fn append_quick_capture(
+    state: tauri::State<'_, AppState>,
+    text: String,
+    images: Option<Vec<String>>,
+) -> Result<i64, String> {
+    DailyService::append_quick_capture(&state.db, &text, images.as_deref().unwrap_or(&[]))
+        .map_err(|e| e.to_string())
+}
+
+/// 扫描库里「文件夹名是日期」的普通文档，生成历史日记转换计划（只读）。
+#[tauri::command(async)]
+pub fn scan_daily_convert(
+    state: tauri::State<'_, AppState>,
+) -> Result<crate::services::daily_import::DailyConvertPlan, String> {
+    crate::services::daily_import::DailyImportService::scan_library(&state.db)
+        .map_err(|e| e.to_string())
+}
+
+/// 执行历史日记转换（会改数据：合并模式下被并入的文档进回收站，可捞回）。
+#[tauri::command]
+pub fn apply_daily_convert(
+    state: tauri::State<'_, AppState>,
+    plan: crate::services::daily_import::DailyConvertPlan,
+    options: crate::services::daily_import::DailyConvertOptions,
+) -> Result<crate::services::daily_import::DailyConvertResult, String> {
+    crate::services::daily_import::DailyImportService::apply(&state.db, &plan, &options)
+        .map_err(|e| e.to_string())
+}

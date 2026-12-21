@@ -1,7 +1,9 @@
-use rusqlite::{params, params_from_iter, OptionalExtension};
+use std::collections::HashMap;
+
+use rusqlite::{params, params_from_iter, types::Value, OptionalExtension};
 
 use crate::error::AppError;
-use crate::models::Folder;
+use crate::models::{EmptyFolderInfo, Folder};
 
 use super::Database;
 
@@ -63,6 +65,7 @@ struct FolderRow {
     pdf_count: usize,
     mount_id: Option<i64>,
     is_encrypted: bool,
+    color: Option<String>,
 }
 
 impl Database {
@@ -93,6 +96,7 @@ impl Database {
             pdf_count: 0,
             mount_id: None,
             is_encrypted: false,
+            color: None,
         })
     }
 
@@ -472,6 +476,231 @@ impl Database {
         Ok(deleted)
     }
 
+    /// 设置文件夹颜色（hex `#RRGGBB`，传 None 清除）；格式校验由 Service 层负责
+    pub fn set_folder_color(&self, id: i64, color: Option<&str>) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let affected = conn.execute(
+            "UPDATE folders SET color = ?1 WHERE id = ?2",
+            params![color, id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("文件夹 {} 不存在", id)));
+        }
+        Ok(())
+    }
+
+    /// 整棵子树统计：返回 `(子孙文件夹数（不含 root）, 子树内未回收的普通笔记数, 子树内未回收的日记数)`
+    pub fn folder_subtree_stats(&self, root_id: i64) -> Result<(i64, i64, i64), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let ids = bfs_descendant_ids(&conn, root_id)?;
+        let descendant_folders = (ids.len() as i64 - 1).max(0);
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let args: Vec<Value> = ids.iter().map(|id| Value::Integer(*id)).collect();
+        let note_sql = format!(
+            "SELECT COUNT(*) FROM notes
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND ext_index_only = 0",
+            placeholders
+        );
+        let active_notes: i64 =
+            conn.query_row(&note_sql, params_from_iter(args.iter()), |row| row.get(0))?;
+        let daily_sql = format!(
+            "SELECT COUNT(*) FROM notes
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 1",
+            placeholders
+        );
+        let dailies: i64 =
+            conn.query_row(&daily_sql, params_from_iter(args.iter()), |row| row.get(0))?;
+        Ok((descendant_folders, active_notes, dailies))
+    }
+
+    /// 级联删除文件夹子树：子树内普通笔记软删进回收站（可恢复）+ 物理删除子树文件夹。
+    /// 日记不软删，仅因文件夹消失被 ON DELETE SET NULL 置为未分类。
+    /// 返回 `(软删笔记数, 删除文件夹数, 脱离文件夹的日记数)`。
+    pub fn delete_folder_cascade(&self, root_id: i64) -> Result<(usize, usize, usize), AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let ids = bfs_descendant_ids(&*tx, root_id)?;
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let args: Vec<Value> = ids.iter().map(|id| Value::Integer(*id)).collect();
+
+        // 0) 先数日记（删完文件夹 folder_id 已被 SET NULL）
+        let daily_sql = format!(
+            "SELECT COUNT(*) FROM notes
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 1",
+            placeholders
+        );
+        let dailies_detached: usize =
+            tx.query_row(&daily_sql, params_from_iter(args.iter()), |row| {
+                row.get::<_, i64>(0)
+            })? as usize;
+
+        // 1) 软删子树内未回收的普通笔记（日记不动）
+        let note_sql = format!(
+            "UPDATE notes SET is_deleted = 1, deleted_at = datetime('now', 'localtime') \
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND ext_index_only = 0",
+            placeholders
+        );
+        let notes_trashed = tx.execute(&note_sql, params_from_iter(args.iter()))?;
+
+        // 2) 物理删除整棵子树的文件夹
+        let folder_sql = format!("DELETE FROM folders WHERE id IN ({})", placeholders);
+        let folders_deleted = tx.execute(&folder_sql, params_from_iter(args.iter()))?;
+
+        tx.commit()?;
+        Ok((notes_trashed, folders_deleted, dailies_detached))
+    }
+
+    /// 把某父节点下的直接子文件夹按时间排一次，结果写回 sort_order，返回排好的 id 列表。
+    /// - by_updated = true：按子树内最近一篇未删笔记的 updated_at 降序
+    /// - by_updated = false：按文件夹 created_at 降序
+    pub fn sort_child_folders_by_time(
+        &self,
+        parent_id: Option<i64>,
+        by_updated: bool,
+    ) -> Result<Vec<i64>, AppError> {
+        let order = if by_updated {
+            "t.last_updated IS NULL, t.last_updated DESC, f.name"
+        } else {
+            "f.created_at DESC, f.id DESC"
+        };
+        let sql = format!(
+            "WITH RECURSIVE sub(root, id) AS (
+                 SELECT id, id FROM folders WHERE parent_id IS ?1
+                 UNION ALL
+                 SELECT sub.root, f.id FROM folders f JOIN sub ON f.parent_id = sub.id
+             )
+             SELECT f.id FROM folders f
+             LEFT JOIN (
+                 SELECT sub.root AS root, MAX(n.updated_at) AS last_updated
+                 FROM sub JOIN notes n ON n.folder_id = sub.id AND n.is_deleted = 0
+                 GROUP BY sub.root
+             ) t ON t.root = f.id
+             WHERE f.parent_id IS ?1
+             ORDER BY {order}"
+        );
+        let ids: Vec<i64> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![parent_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        self.set_folder_sort_orders(&ids)?;
+        Ok(ids)
+    }
+
+    /// 扫描全库「空文件夹」：子树内（含自身）没有任何未回收笔记（日记 / 隐藏 / 加密都算有内容）
+    pub fn list_empty_folders(&self) -> Result<Vec<EmptyFolderInfo>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+
+        let mut stmt = conn.prepare("SELECT id, name, parent_id FROM folders")?;
+        let rows: Vec<(i64, String, Option<i64>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut own: HashMap<i64, i64> = HashMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT folder_id, COUNT(*) FROM notes
+             WHERE is_deleted = 0 AND folder_id IS NOT NULL
+             GROUP BY folder_id",
+        )?;
+        for r in stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))? {
+            let (fid, n) = r?;
+            own.insert(fid, n);
+        }
+        drop(stmt);
+
+        let mut parent_of: HashMap<i64, Option<i64>> = HashMap::new();
+        let mut name_of: HashMap<i64, String> = HashMap::new();
+        let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (id, name, parent) in &rows {
+            parent_of.insert(*id, *parent);
+            name_of.insert(*id, name.clone());
+            if let Some(p) = parent {
+                children.entry(*p).or_default().push(*id);
+            }
+        }
+
+        // 自底向上累加子树笔记数，按父链深度倒序处理避免递归爆栈
+        let mut depth: HashMap<i64, usize> = HashMap::new();
+        for (id, _, _) in &rows {
+            let mut d = 0usize;
+            let mut cursor = parent_of.get(id).copied().flatten();
+            while let Some(p) = cursor {
+                d += 1;
+                if d > rows.len() {
+                    log::warn!("[folders] 文件夹 {} 的父链疑似成环，深度计算截断", id);
+                    break;
+                }
+                cursor = parent_of.get(&p).copied().flatten();
+            }
+            depth.insert(*id, d);
+        }
+        let mut order: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+        order.sort_by_key(|id| std::cmp::Reverse(depth.get(id).copied().unwrap_or(0)));
+
+        let mut subtree: HashMap<i64, i64> = HashMap::new();
+        for id in &order {
+            let mut total = own.get(id).copied().unwrap_or(0);
+            if let Some(kids) = children.get(id) {
+                for k in kids {
+                    total += subtree.get(k).copied().unwrap_or(0);
+                }
+            }
+            subtree.insert(*id, total);
+        }
+
+        let mut result: Vec<EmptyFolderInfo> = rows
+            .iter()
+            .filter(|(id, _, _)| subtree.get(id).copied().unwrap_or(0) == 0)
+            .map(|(id, _, _)| EmptyFolderInfo {
+                id: *id,
+                path: folder_full_path(*id, &name_of, &parent_of),
+            })
+            .collect();
+        result.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(result)
+    }
+
+    /// 批量物理删除文件夹（调用方负责确认它们是空的）。按 500 一批分块，返回实际删除条数。
+    pub fn delete_folders_batch(&self, ids: &[i64]) -> Result<usize, AppError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        for chunk in ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!("DELETE FROM folders WHERE id IN ({})", placeholders);
+            let args: Vec<Value> = chunk.iter().map(|id| Value::Integer(*id)).collect();
+            deleted += tx.execute(&sql, params_from_iter(args.iter()))?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// 获取所有文件夹（平铺查询，含每个文件夹的文档数），构建为树形结构
     pub fn list_folders_tree(&self) -> Result<Vec<Folder>, AppError> {
         let conn = self
@@ -490,7 +719,7 @@ impl Database {
                     (SELECT COUNT(*) FROM notes n
                        WHERE n.folder_id = f.id AND n.is_deleted = 0 AND n.ext_index_only = 1
                          AND lower(COALESCE(n.source_file_type, '')) = 'pdf') AS pdf_count,
-                    f.mount_id, f.is_encrypted
+                    f.mount_id, f.is_encrypted, f.color
              FROM folders f ORDER BY f.sort_order, f.name",
         )?;
 
@@ -506,6 +735,7 @@ impl Database {
                     pdf_count: row.get(6)?,
                     mount_id: row.get(7)?,
                     is_encrypted: row.get::<_, i32>(8)? != 0,
+                    color: row.get(9)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -545,10 +775,34 @@ fn build_folder_tree(rows: &[FolderRow]) -> Vec<Folder> {
                     pdf_count,
                     mount_id: r.mount_id,
                     is_encrypted: r.is_encrypted,
+                    color: r.color.clone(),
                 }
             })
             .collect()
     }
 
     build_children(rows, None)
+}
+
+/// 从根到目标文件夹的完整路径（`日记/2020/2020-05-26`）
+fn folder_full_path(
+    id: i64,
+    name_of: &HashMap<i64, String>,
+    parent_of: &HashMap<i64, Option<i64>>,
+) -> String {
+    let mut segs: Vec<&str> = Vec::new();
+    let mut cursor = Some(id);
+    let limit = name_of.len() + 1;
+    while let Some(cur) = cursor {
+        match name_of.get(&cur) {
+            Some(name) => segs.push(name.as_str()),
+            None => break,
+        }
+        if segs.len() > limit {
+            break;
+        }
+        cursor = parent_of.get(&cur).copied().flatten();
+    }
+    segs.reverse();
+    segs.join("/")
 }

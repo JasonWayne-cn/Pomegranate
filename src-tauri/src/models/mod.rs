@@ -392,6 +392,46 @@ pub struct Folder {
     /// 只看自身标记，祖先是否加密由前端顺着树算。
     #[serde(default)]
     pub is_encrypted: bool,
+    /// v35 文件夹自定义颜色（hex `#RRGGBB`，None = 跟随主题）
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// 一个「空文件夹」——子树内（含自身）没有任何未回收笔记。
+/// 供"清理空文件夹"预览使用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmptyFolderInfo {
+    pub id: i64,
+    /// 从根到该文件夹的完整路径（`日记/2020/2020-05-26`）
+    pub path: String,
+}
+
+/// 链接全貌里的单篇笔记摘要
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedNote {
+    pub id: i64,
+    pub title: String,
+    pub updated_at: String,
+}
+
+/// 当前笔记的链接全貌：出链 + 入链 + 断链（编辑器底部状态条一次取齐）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteLinkSummary {
+    pub outgoing: Vec<LinkedNote>,
+    pub incoming: Vec<LinkedNote>,
+    /// 正文里写了 `[[X]]` 但 X 不存在 / 已删 / 已隐藏，按原文标题去重
+    pub broken: Vec<String>,
+}
+
+/// wiki 链接候选项（`[[` 补全下拉用）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WikiLinkSuggestItem {
+    pub id: i64,
+    pub title: String,
+    /// 直接父文件夹名；笔记不在任何文件夹下时为 None
+    pub folder_name: Option<String>,
 }
 
 // ─── 标签 ─────────────────────────────────────
@@ -3694,4 +3734,72 @@ pub struct DingTalkConfig {
     pub webhook_masked: Option<String>,
     /// 是否配置了加签密钥
     pub has_secret: bool,
+}
+
+// ─── 附件预览（Excel / 纯文本） ─────────────────
+
+/// Excel/ODS 单个 Sheet 的预览数据
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelSheetData {
+    pub name: String,
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    /// 原始总行数（截断前）
+    pub total_rows: usize,
+    /// 被截断省略的中间行数（0 = 没截断）
+    pub truncated_rows: usize,
+}
+
+/// Excel/ODS 的多 Sheet 预览数据包
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExcelPreviewData {
+    pub sheets: Vec<ExcelSheetData>,
+    /// 文件总行数（所有 sheet 累计）
+    pub total_rows: usize,
+}
+
+/// 纯文本预览（md/txt/json/csv/代码等）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPreviewData {
+    pub content: String,
+    pub total_lines: usize,
+    /// 超大文件尾部被截断（避免一次塞死前端）
+    pub truncated: bool,
+}
+
+// ─── AI 识别通知 → 待办（新建待办弹窗「AI 识别」用） ──────────
+
+/// AI 识别通知 / 消息得到的待办（未落库）。比 TaskSuggestion 多了时间段、地点、子任务
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRecognizedTask {
+    pub title: String,
+    /// 'YYYY-MM-DD HH:MM:SS' 或 'YYYY-MM-DD'；时间段时为结束时间
+    #[serde(default)]
+    pub due_date: Option<String>,
+    /// 时间段起始日 'YYYY-MM-DD'；不是时间段为 null
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub remind_before: Option<i32>,
+    /// 0=紧急 / 1=一般 / 2=不急
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub important: Option<bool>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub subtasks: Vec<AiRecognizedSubtask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRecognizedSubtask {
+    pub title: String,
+    #[serde(default)]
+    pub due_date: Option<String>,
 }

@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local};
+use chrono::{Datelike, Local, NaiveDate};
 
 use crate::database::Database;
 use crate::error::AppError;
@@ -11,9 +11,10 @@ use crate::models::{NoteTemplate, NoteTemplateInput};
 ///
 /// **注意**：替换顺序很重要，长 key 必须在短 key 之前替换 —— 但本变量集里
 /// `{{datetime}}` 不包含 `{{date}}` 子串（前者整体是 12 字符 token），所以现行顺序安全。
-pub fn render_variables(content: &str, title: &str) -> String {
+pub fn render_variables(content: &str, title: &str, for_date: Option<NaiveDate>) -> String {
     let now = Local::now();
-    let weekday = match now.weekday() {
+    let date = for_date.unwrap_or_else(|| now.date_naive());
+    let weekday = match date.weekday() {
         chrono::Weekday::Mon => "星期一",
         chrono::Weekday::Tue => "星期二",
         chrono::Weekday::Wed => "星期三",
@@ -22,13 +23,15 @@ pub fn render_variables(content: &str, title: &str) -> String {
         chrono::Weekday::Sat => "星期六",
         chrono::Weekday::Sun => "星期日",
     };
+    let date_str = date.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
     content
-        .replace("{{datetime}}", &now.format("%Y-%m-%d %H:%M").to_string())
-        .replace("{{date}}", &now.format("%Y-%m-%d").to_string())
-        .replace("{{time}}", &now.format("%H:%M").to_string())
-        .replace("{{year}}", &now.format("%Y").to_string())
-        .replace("{{month}}", &now.format("%m").to_string())
-        .replace("{{day}}", &now.format("%d").to_string())
+        .replace("{{datetime}}", &format!("{} {}", date_str, time_str))
+        .replace("{{date}}", &date_str)
+        .replace("{{time}}", &time_str)
+        .replace("{{year}}", &date.format("%Y").to_string())
+        .replace("{{month}}", &date.format("%m").to_string())
+        .replace("{{day}}", &date.format("%d").to_string())
         .replace("{{weekday}}", weekday)
         .replace("{{title}}", title)
 }
