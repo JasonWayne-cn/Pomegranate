@@ -14,13 +14,15 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useParams } from "react-router-dom";
-import { App as AntdApp, Checkbox, Input, Select, Spin } from "antd";
+import { App as AntdApp, Checkbox, Input, Select, Slider, Spin } from "antd";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import dayjs from "dayjs";
 import { Check, ChevronRight, MoreHorizontal, Plus, Repeat, Star, X } from "lucide-react";
 
 import { tagApi, taskApi, taskWidgetApi } from "@/lib/api";
+import { useTaskWidgetWindowOpacity } from "@/hooks/useTaskWidgetWindowOpacity";
+import { EdgeDockPicker } from "@/components/tasks/EdgeDockPicker";
 import {
   WIDGET_COLOR_OPTIONS,
   WIDGET_LAYER_OPTIONS,
@@ -85,6 +87,7 @@ export default function TaskWidgetPage() {
   const [draft, setDraft] = useState("");
   const [adding, setAdding] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
+  useTaskWidgetWindowOpacity(widget?.opacity ?? 1);
   // 正在提交勾选的任务：防止连点两下把状态翻回去
   const [pending, setPending] = useState<Set<number>>(new Set());
 
@@ -557,6 +560,10 @@ function SettingsPanel({
   onClose: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const [opacityPct, setOpacityPct] = useState(Math.round((widget.opacity ?? 1) * 100));
+  useEffect(() => {
+    setOpacityPct(Math.round((widget.opacity ?? 1) * 100));
+  }, [widget.opacity]);
   const views = useMemo(
     () => Object.entries(WIDGET_VIEW_LABELS) as [Exclude<TaskWidgetView, "category">, string][],
     [],
@@ -614,6 +621,25 @@ function SettingsPanel({
         getPopupContainer={() => panelRef.current ?? document.body}
       />
 
+      <div style={{ ...label, display: "flex", justifyContent: "space-between" }}>
+        <span>透明度</span>
+        <span>{opacityPct}%</span>
+      </div>
+      <Slider
+        min={40}
+        max={100}
+        step={5}
+        value={opacityPct}
+        tooltip={{ formatter: (v) => `${v}%` }}
+        onChange={(v) => {
+          const next = v as number;
+          setOpacityPct(next);
+          document.body.style.opacity = String(next / 100);
+        }}
+        onChangeComplete={(v) => void onPatch({ opacity: (v as number) / 100 })}
+        style={{ margin: "0 4px" }}
+      />
+
       <div style={label}>颜色</div>
       <div className="flex gap-2">
         {WIDGET_COLOR_OPTIONS.map((c) => (
@@ -666,18 +692,28 @@ function SettingsPanel({
       >
         显示今天已完成的
       </Checkbox>
-      <Checkbox
-        checked={widget.edgeHide}
-        disabled={widget.layer !== "top"}
-        onChange={(e) => void onPatch({ edgeHide: e.target.checked })}
-        style={{ marginTop: 6, marginInlineStart: 0, fontSize: 12, display: "flex" }}
-      >
-        拖到屏幕边缘时自动隐藏
-      </Checkbox>
-      <div style={{ fontSize: 11, color: "#6b6878", marginTop: 2, paddingLeft: 24, lineHeight: 1.5 }}>
-        {widget.layer === "top"
-          ? "拖到左 / 右 / 上边缘松手，鼠标移开就缩进去，碰到边缘再滑出来"
-          : "仅在层级为「置顶」时生效"}
+      <div style={{ ...label, marginBottom: 2 }}>贴边自动隐藏 / 固定桌面</div>
+      <EdgeDockPicker
+        value={
+          widget.layer === "bottom"
+            ? null
+            : widget.edgeHide
+              ? (widget.edgeSide ?? null)
+              : null
+        }
+        edgesDisabled={widget.layer === "bottom"}
+        onChange={(side) =>
+          void onPatch(
+            side ? { edgeHide: true, edgeSide: side } : { edgeHide: false },
+          )
+        }
+        pinned={widget.layer === "bottom"}
+        onTogglePinned={(pinned) =>
+          void onPatch({ layer: pinned ? "bottom" : "normal" })
+        }
+      />
+      <div style={{ fontSize: 11, color: "#6b6878", marginTop: 4, lineHeight: 1.5 }}>
+        点击四边：窗口立即贴到该边，鼠标移开自动缩进去；点击中心钉子高亮：固定在桌面（始终位于普通窗口下方，此时不再贴边隐藏）。再次点击可取消。
       </div>
 
       <button

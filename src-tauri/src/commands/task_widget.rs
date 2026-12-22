@@ -5,7 +5,7 @@
 
 use tauri::{Emitter, State};
 
-use crate::services::task_widget::{self, TaskWidget, TaskWidgetPatch};
+use crate::services::task_widget::{self, TaskWidget, TaskWidgetPage, TaskWidgetPatch};
 use crate::services::task_widget_dock;
 use crate::state::AppState;
 
@@ -27,8 +27,10 @@ pub async fn task_widget_create(
     view: String,
     category_id: Option<i64>,
     color: Option<String>,
+    page: Option<TaskWidgetPage>,
 ) -> Result<TaskWidget, String> {
-    task_widget::create(&app, &state.data_dir, &view, category_id, color).map_err(|e| e.to_string())
+    task_widget::create(&app, &state.data_dir, &view, category_id, color, page)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -59,6 +61,30 @@ pub fn task_widget_save_bounds(
 #[tauri::command(async)]
 pub fn task_widget_set_dock_busy(id: i64, busy: bool) {
     task_widget_dock::set_busy(id, busy);
+}
+
+/// 按内容所需逻辑尺寸自动调整便签窗口大小（限制在当前显示器工作区内）
+#[tauri::command(async)]
+pub fn task_widget_auto_size(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    task_widget::auto_size_window(&app, &state.data_dir, id, width, height)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// 满高：把便签窗口高度铺满当前显示器工作区
+#[tauri::command(async)]
+pub fn task_widget_full_height(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<(), String> {
+    task_widget::full_height_window(&app, &state.data_dir, id).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]

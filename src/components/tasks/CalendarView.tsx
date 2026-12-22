@@ -25,6 +25,11 @@ interface Props {
    * 不传时「按分类」模式回退成灰色，不会报错。
    */
   categoryMap?: Map<number, Tag>;
+  /**
+   * 月份紧凑模式（桌面整页便签窗口用）：只生成覆盖本月所需的周数（4-6 周），
+   * 不补足 6 周，避免小窗口里多出下月一行导致出现纵向滚动条。
+   */
+  compactMonth?: boolean;
 }
 
 const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
@@ -36,13 +41,16 @@ const WEEKDAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周�
  */
 const INBOX_MAX_HEIGHT = 76;
 
-/** 构造 42 格（6 周）的月视图 */
-function buildGrid(anchor: Dayjs): Dayjs[] {
+/** 构造月视图网格；默认 42 格（6 周），compact 时只取覆盖本月所需的周数 */
+function buildGrid(anchor: Dayjs, compact = false): Dayjs[] {
   // 让周一在第一列；start = 当月第一天 - (isoWeekday - 1)
   const first = anchor.startOf("month");
   const offset = (first.day() + 6) % 7; // day: 0=Sun..6=Sat → 周一起算
   const gridStart = first.subtract(offset, "day");
-  return Array.from({ length: 42 }, (_, i) => gridStart.add(i, "day"));
+  const cells = compact
+    ? Math.ceil((offset + anchor.daysInMonth()) / 7) * 7
+    : 42;
+  return Array.from({ length: cells }, (_, i) => gridStart.add(i, "day"));
 }
 
 /** 由 priority + important 推导四象限（与 QuadrantView 口径一致） */
@@ -77,7 +85,11 @@ function quadrantColor(
  * 非法颜色值，这里退回原色而不是渲染出坏样式。
  */
 function withAlpha(color: string, alphaHex: string) {
-  return /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}${alphaHex}` : color;
+  if (/^#[0-9a-fA-F]{6}$/.test(color)) return `${color}${alphaHex}`;
+  // 非 #rrggbb（如 rgb()/命名色/浅色主题色）：用 color-mix 生成半透明底，
+  // 避免直接返回不透明浅色导致玻璃主题下白字看不清
+  const pct = Math.round((parseInt(alphaHex, 16) / 255) * 100);
+  return `color-mix(in srgb, ${color} ${pct}%, transparent)`;
 }
 
 /**
@@ -110,6 +122,7 @@ export function CalendarView({
   onEdit,
   onNewOnDate,
   categoryMap,
+  compactMonth = false,
 }: Props) {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
@@ -118,7 +131,7 @@ export function CalendarView({
   const colorBy = useAppStore((s) => s.tasksCalendarColorBy);
   const setColorBy = useAppStore((s) => s.setTasksCalendarColorBy);
 
-  const grid = useMemo(() => buildGrid(anchor), [anchor]);
+  const grid = useMemo(() => buildGrid(anchor, compactMonth), [anchor, compactMonth]);
   const todayYmd = dayjs().format("YYYY-MM-DD");
 
   // 6 周 × 7 天：条带按"周"布局，跨天任务在周内连成一条、跨周则在边界截断
@@ -230,31 +243,34 @@ export function CalendarView({
   }
 
   return (
-    <div className="flex flex-col gap-3 h-full">
+    <div className={`flex flex-col gap-3 h-full ${compactMonth ? "kb-tcal-compact" : ""}`}>
       {/* 月份导航 + 图例 */}
       <div
         className="flex items-center justify-between px-3 py-2 rounded-t-lg border kb-surface"
         style={{
           background: token.colorBgContainer,
           borderColor: token.colorBorderSecondary,
+          justifyContent: compactMonth ? "flex-start" : "space-between",
         }}
       >
-        <div className="flex items-center gap-2">
-          <Button size="small" onClick={() => setAnchor(dayjs())}>
-            今天
-          </Button>
-          <Button
-            size="small"
-            icon={<ChevronLeft size={14} />}
-            onClick={() => setAnchor(anchor.subtract(1, "month"))}
-          />
-          <Button
-            size="small"
-            icon={<ChevronRight size={14} />}
-            onClick={() => setAnchor(anchor.add(1, "month"))}
-          />
-          <span className="ml-2 font-semibold text-sm">{anchor.format("YYYY 年 M 月")}</span>
-        </div>
+        {!compactMonth && (
+          <div className="flex items-center gap-2">
+            <Button size="small" onClick={() => setAnchor(dayjs())}>
+              今天
+            </Button>
+            <Button
+              size="small"
+              icon={<ChevronLeft size={14} />}
+              onClick={() => setAnchor(anchor.subtract(1, "month"))}
+            />
+            <Button
+              size="small"
+              icon={<ChevronRight size={14} />}
+              onClick={() => setAnchor(anchor.add(1, "month"))}
+            />
+            <span className="ml-2 font-semibold text-sm">{anchor.format("YYYY 年 M 月")}</span>
+          </div>
+        )}
         <div
           className="flex items-center gap-3 text-[11px] flex-wrap justify-end"
           style={{ color: token.colorTextSecondary }}
@@ -300,7 +316,7 @@ export function CalendarView({
           用户反馈的"日历无法显示当月全部日期"（8 月只显示到 23 号）就是这么来的。
           宁可出现滚动条，也不能让日期凭空消失。 */}
       <div
-        className="rounded-b-lg border border-t-0 overflow-x-hidden overflow-y-auto flex-1 flex flex-col min-h-0 kb-surface"
+        className="kb-tcal-grid rounded-b-lg border border-t-0 overflow-x-hidden overflow-y-auto flex-1 flex flex-col min-h-0 kb-surface"
         style={{
           background: token.colorBgContainer,
           borderColor: token.colorBorderSecondary,
@@ -309,7 +325,7 @@ export function CalendarView({
         {/* 星期表头：sticky + flex-shrink-0 —— 网格改成可滚动后，表头必须钉住，
             否则往下滚就看不到"周一…周日"了；不加 shrink-0 还会在 flex column 里被压扁 */}
         <div
-          className="grid grid-cols-7 text-xs font-semibold flex-shrink-0 sticky top-0 z-10"
+          className="kb-tcal-weekday-head grid grid-cols-7 text-xs font-semibold flex-shrink-0 sticky top-0 z-10"
           style={{
             // 🔴 sticky 表头的背景**必须不透明**。
             // 原来直接用 token.colorFillSecondary，而它是半透明色（antd 默认
@@ -353,10 +369,11 @@ export function CalendarView({
             return (
               <div
                 key={week[0].format("YYYY-MM-DD")}
-                className="relative flex-1 min-h-[104px]"
+                className="kb-tcal-week relative flex-1 min-h-[104px] flex"
               >
-                {/* 背景层：日期格 + 拖放目标 */}
-                <div className="grid grid-cols-7 h-full">
+                {/* 背景层：日期格 + 拖放目标；flex-1 铺满整行高度，
+                    行高随可用空间缩放时单元格边框也能延伸到底 */}
+                <div className="grid grid-cols-7 flex-1 min-w-0">
                   {week.map((d, ci) => {
                     const ymd = d.format("YYYY-MM-DD");
                     const sameMonth = d.month() === anchor.month();
@@ -373,7 +390,9 @@ export function CalendarView({
                         onDragLeave={() => setHoverCell(null)}
                         onDrop={(e) => handleDropOnDate(e, ymd)}
                         onDoubleClick={() => onNewOnDate?.(ymd)}
-                        className="p-1.5 transition cursor-pointer flex flex-col"
+                        className={`kb-tcal-cell p-1.5 transition cursor-pointer flex flex-col${
+                          ci >= 5 ? " kb-tcal-weekend" : ""
+                        }${!sameMonth ? " kb-tcal-out" : ""}${isToday ? " kb-tcal-today" : ""}`}
                         style={{
                           background: isToday
                             ? token.colorPrimaryBg
@@ -384,12 +403,16 @@ export function CalendarView({
                           borderBottom: `1px solid ${token.colorBorderSecondary}`,
                           outline: isHover ? `1.5px solid ${token.colorPrimary}` : "none",
                           outlineOffset: -1,
+                          justifyContent: "flex-start",
+                          alignItems: "stretch",
                         }}
                         title="双击空白可在这一天新建待办"
                       >
                         <div
                           className="text-xs font-semibold flex items-center gap-1"
                           style={{
+                            alignSelf: "flex-start",
+                            lineHeight: 1.3,
                             color: sameMonth ? token.colorText : token.colorTextQuaternary,
                           }}
                         >
@@ -488,7 +511,10 @@ export function CalendarView({
                             background: isDone
                               ? token.colorFillTertiary
                               : withAlpha(color, "1a"),
-                            color: isDone ? token.colorTextTertiary : color,
+                            // 文字统一用正文高对比色：四象限配色（尤其玻璃主题）下
+                            // 若直接用象限色做文字色，与半透明底色对比不足会看不清；
+                            // 象限/标签色仍通过左侧竖条 + 底色体现。
+                            color: isDone ? token.colorTextTertiary : token.colorText,
                             // 跨周截断的一侧不画左竖条 / 不倒圆角，视觉上"还没结束"
                             borderLeft: b.continuesLeft
                               ? "none"

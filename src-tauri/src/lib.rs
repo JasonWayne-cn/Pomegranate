@@ -1181,6 +1181,9 @@ pub fn run() {
             commands::config::set_config,
             commands::config::set_configs,
             commands::config::delete_config,
+            // 互联网渠道（Agent-Reach 零依赖原生版）
+            commands::web_reach::web_reach_list_channels,
+            commands::web_reach::web_reach_probe,
             // 问题反馈（Gitee OpenAPI 代理）
             commands::feedback::feedback_get_channels,
             commands::feedback::feedback_get_dingtalk_config,
@@ -1814,6 +1817,10 @@ pub fn run() {
             commands::task_widget::task_widget_open_main,
             #[cfg(desktop)]
             commands::task_widget::task_widget_set_dock_busy,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_auto_size,
+            #[cfg(desktop)]
+            commands::task_widget::task_widget_full_height,
             // 全局快捷键（仅桌面端；移动端无此概念）
             #[cfg(desktop)]
             commands::shortcut::list_shortcut_bindings,

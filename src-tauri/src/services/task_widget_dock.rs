@@ -48,6 +48,7 @@ pub enum Edge {
     Left,
     Right,
     Top,
+    Bottom,
 }
 
 /// 物理像素矩形：x, y, w, h
@@ -130,6 +131,7 @@ pub fn shown_pos(edge: Edge, win: IRect, work: IRect) -> (i32, i32) {
         Edge::Left => (ax, clamp_axis(wy, ay, ah, wh)),
         Edge::Right => (ax + aw - ww, clamp_axis(wy, ay, ah, wh)),
         Edge::Top => (clamp_axis(wx, ax, aw, ww), ay),
+        Edge::Bottom => (clamp_axis(wx, ax, aw, ww), ay + ah - wh),
     }
 }
 
@@ -137,11 +139,12 @@ pub fn shown_pos(edge: Edge, win: IRect, work: IRect) -> (i32, i32) {
 pub fn hidden_pos(edge: Edge, win: IRect, work: IRect, strip: i32) -> (i32, i32) {
     let (sx, sy) = shown_pos(edge, win, work);
     let (_, _, ww, wh) = win;
-    let (ax, ay, aw, _) = work;
+    let (ax, ay, aw, ah) = work;
     match edge {
         Edge::Left => (ax - ww + strip, sy),
         Edge::Right => (ax + aw - strip, sy),
         Edge::Top => (sx, ay - wh + strip),
+        Edge::Bottom => (sx, ay + ah - strip),
     }
 }
 
@@ -153,16 +156,11 @@ fn grow(r: IRect, m: i32) -> IRect {
 
 #[derive(Debug)]
 struct Dock {
-    /// 层级 = 置顶且开着贴边隐藏
-    enabled: bool,
+    /// 选中的贴边方向；Some = 启用并固定贴在该边，None = 关闭
+    side: Option<Edge>,
     /// 前端报的「正在输入 / 开着设置」
     busy: bool,
-    last_rect: Option<IRect>,
-    stable_since: Instant,
-    /// 这次停稳后判断过要不要贴边了
-    evaluated: bool,
-    edge: Option<Edge>,
-    /// 贴边时所在显示器的工作区和缩放
+    /// 当前所在显示器的工作区和缩放
     work: IRect,
     scale: f64,
     hidden: bool,
@@ -173,15 +171,11 @@ struct Dock {
 }
 
 impl Dock {
-    fn new(enabled: bool) -> Self {
+    fn new(side: Option<Edge>) -> Self {
         let now = Instant::now();
         Dock {
-            enabled,
+            side,
             busy: false,
-            last_rect: None,
-            stable_since: now,
-            evaluated: false,
-            edge: None,
             work: (0, 0, 0, 0),
             scale: 1.0,
             hidden: false,
@@ -192,7 +186,6 @@ impl Dock {
     }
 
     fn undock(&mut self) {
-        self.edge = None;
         self.hidden = false;
         self.outside_since = None;
     }
@@ -206,10 +199,20 @@ fn with_docks<T>(f: impl FnOnce(&mut HashMap<i64, Dock>) -> T) -> T {
     f(g.get_or_insert_with(HashMap::new))
 }
 
-/// 建窗 / 改层级时调用：设置这张便签要不要贴边隐藏。关掉时如果正缩着，下一拍会滑出来。
-pub fn configure(app: &AppHandle, id: i64, enabled: bool) {
+/// 建窗 / 改设置时调用：设置这张便签固定贴在哪一边（None = 关闭）。
+/// 关闭时如果正缩着，下一拍会滑出来；切换方向时下一拍会贴到新边。
+pub fn configure(app: &AppHandle, id: i64, side: Option<Edge>) {
     with_docks(|m| {
-        m.entry(id).or_insert_with(|| Dock::new(enabled)).enabled = enabled;
+        let d = m.entry(id).or_insert_with(|| Dock::new(side));
+        if d.side != side {
+            d.side = side;
+            d.outside_since = None;
+            if side.is_some() {
+                // 换到另一条边：放弃隐藏态，下一拍重新贴到新边
+                d.hidden = false;
+                d.ignore_until = Instant::now();
+            }
+        }
     });
     ensure_watcher(app);
 }
@@ -300,7 +303,7 @@ fn monitor_rects(app: &AppHandle) -> Vec<(IRect, IRect, f64)> {
 fn tick(app: &AppHandle) -> bool {
     let enabled_ids: Vec<i64> = with_docks(|m| {
         m.iter()
-            .filter(|(_, d)| d.enabled || d.hidden)
+            .filter(|(_, d)| d.side.is_some() || d.hidden)
             .map(|(id, _)| *id)
             .collect()
     });
@@ -334,80 +337,33 @@ fn tick(app: &AppHandle) -> bool {
         return true;
     };
     let (cx, cy) = (cursor.x.round() as i32, cursor.y.round() as i32);
-    // 显示器只在需要判断贴边时才查（要派发到主线程）
-    let mut monitors: Option<Vec<(IRect, IRect, f64)>> = None;
+    // 固定贴边需要工作区来贴合/夹紧，只在本拍有启用项时查询
+    let mons = monitor_rects(app);
+    let fulls: Vec<IRect> = mons.iter().map(|m| m.0).collect();
 
     let now = Instant::now();
     let mut actions = Vec::new();
     for s in samples {
-        // 先在锁内判断这张便签处在哪一步、需不需要显示器信息
-        let need_monitors = with_docks(|m| {
-            let Some(d) = m.get_mut(&s.id) else {
-                return false;
-            };
-            if d.last_rect != Some(s.rect) {
-                let user_moved = now >= d.ignore_until;
-                d.last_rect = Some(s.rect);
-                d.stable_since = now;
-                if user_moved {
-                    // 用户在拖（或改了大小）：退出贴边，停稳后重新判断
-                    d.evaluated = false;
-                    d.undock();
-                }
-                return false;
-            }
-            d.enabled && d.edge.is_none() && !d.evaluated && now - d.stable_since >= SETTLE
-        });
-        if need_monitors && monitors.is_none() {
-            monitors = Some(monitor_rects(app));
-        }
-
         let action = with_docks(|m| {
             let d = m.get_mut(&s.id)?;
 
-            // 关掉了贴边隐藏（改了层级）：缩着的先滑出来
-            if !d.enabled {
+            // 关闭贴边隐藏：缩着的先滑出来
+            let Some(side) = d.side else {
                 if d.hidden {
                     let to = d.shown_at;
                     d.undock();
                     d.ignore_until = now + IGNORE_AFTER_SET;
-                    d.last_rect = Some((to.0, to.1, s.rect.2, s.rect.3));
                     return Some(Action::Move(s.win.clone(), to));
                 }
                 d.undock();
                 return None;
-            }
+            };
 
-            if need_monitors {
-                d.evaluated = true;
-                let mons = monitors.as_deref().unwrap_or(&[]);
-                let fulls: Vec<IRect> = mons.iter().map(|m| m.0).collect();
-                let i = monitor_of(s.rect, &fulls)?;
-                let (_, work, scale) = mons[i];
-                let others: Vec<IRect> = fulls
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, _)| j != i)
-                    .map(|(_, r)| *r)
-                    .collect();
-                let snap = (SNAP_LOGICAL * scale).round() as i32;
-                let edge = detect_edge(s.rect, work, &others, snap)?;
-                d.edge = Some(edge);
-                d.work = work;
-                d.scale = scale;
-                d.hidden = false;
-                d.outside_since = None;
-                let to = shown_pos(edge, s.rect, work);
-                d.shown_at = to;
-                if to != (s.rect.0, s.rect.1) {
-                    d.ignore_until = now + IGNORE_AFTER_SET;
-                    d.last_rect = Some((to.0, to.1, s.rect.2, s.rect.3));
-                    return Some(Action::Move(s.win.clone(), to));
-                }
-                return None;
-            }
+            let i = monitor_of(s.rect, &fulls)?;
+            let (_, work, scale) = mons[i];
+            d.work = work;
+            d.scale = scale;
 
-            let edge = d.edge?;
             if now < d.ignore_until {
                 return None;
             }
@@ -418,11 +374,20 @@ fn tick(app: &AppHandle) -> bool {
                     d.hidden = false;
                     d.outside_since = None;
                     d.ignore_until = now + IGNORE_AFTER_SET;
-                    d.last_rect = Some((to.0, to.1, s.rect.2, s.rect.3));
                     return Some(Action::Move(s.win.clone(), to));
                 }
                 return None;
             }
+
+            // 无需拖动：窗口始终吸附在选中的那条边（另一方向夹在工作区内）
+            let shown = shown_pos(side, s.rect, work);
+            d.shown_at = shown;
+            if shown != (s.rect.0, s.rect.1) {
+                d.outside_since = None;
+                d.ignore_until = now + IGNORE_AFTER_SET;
+                return Some(Action::Move(s.win.clone(), shown));
+            }
+
             let margin = (HOVER_MARGIN_LOGICAL * d.scale).round() as i32;
             if d.busy || contains(grow(s.rect, margin), cx, cy) {
                 d.outside_since = None;
@@ -433,12 +398,11 @@ fn tick(app: &AppHandle) -> bool {
                 return None;
             }
             let strip = ((STRIP_LOGICAL * d.scale).round() as i32).max(2);
-            let to = hidden_pos(edge, s.rect, d.work, strip);
+            let to = hidden_pos(side, s.rect, work, strip);
             d.shown_at = (s.rect.0, s.rect.1);
             d.hidden = true;
             d.outside_since = None;
             d.ignore_until = now + IGNORE_AFTER_SET;
-            d.last_rect = Some((to.0, to.1, s.rect.2, s.rect.3));
             Some(Action::Move(s.win.clone(), to))
         });
         if let Some(a) = action {
@@ -511,6 +475,10 @@ mod tests {
         let win = (1800, 4, 300, 380);
         assert_eq!(shown_pos(Edge::Top, win, WORK), (1620, 0));
         assert_eq!(hidden_pos(Edge::Top, win, WORK, 5), (1620, -375));
+        // 下边缘：贴工作区底部，收起时露出底部一条
+        let win = (1700, 500, 300, 380);
+        assert_eq!(shown_pos(Edge::Bottom, win, WORK), (1620, 660));
+        assert_eq!(hidden_pos(Edge::Bottom, win, WORK, 5), (1620, 1035));
     }
 
     #[test]

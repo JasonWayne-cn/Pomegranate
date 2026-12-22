@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   App as AntdApp,
   Empty,
@@ -99,7 +99,8 @@ export function GanttView({ tasks, onEdit }: Props) {
   const pxPerDay = pxPerDayFor(unit);
   const totalWidth = days * pxPerDay;
   const rowHeight = 32;
-  const labelWidth = 240;
+  const [labelWidth, setLabelWidth] = useState(160);
+  const ganttContainerRef = useRef<HTMLDivElement>(null);
 
   // 按项目分组（如果选了"全部"，每个项目一个 group；否则单组）
   const groups = useMemo(() => {
@@ -136,6 +137,49 @@ export function GanttView({ tasks, onEdit }: Props) {
     () => todayOffsetPx(rangeStart, rangeEnd, pxPerDay),
     [rangeStart, rangeEnd, pxPerDay],
   );
+
+  // 左侧任务列宽：按当前任务名 / 分组名实际文字宽度收紧，最多占容器宽度的 1/3
+  useEffect(() => {
+    const measure = () => {
+      const family = getComputedStyle(document.body).fontFamily || "sans-serif";
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+      const textWidth = (text: string, font: string) => {
+        if (!ctx) return text.length * 12;
+        ctx.font = font;
+        return ctx.measureText(text).width;
+      };
+      let max = textWidth(`任务 / ${filteredTasks.length} 条`, `600 12px ${family}`) + 20;
+      for (const t of scheduled) {
+        max = Math.max(max, textWidth(t.title, `12px ${family}`) + 20);
+      }
+      if (filterProjectId === "all") {
+        for (const g of groups) {
+          const name = g.project?.name ?? "无项目";
+          const w =
+            8 +
+            8 +
+            textWidth(name, `600 12px ${family}`) +
+            8 +
+            textWidth(`· ${g.tasks.length}`, `10px ${family}`) +
+            20;
+          max = Math.max(max, w);
+        }
+      }
+      const containerW = ganttContainerRef.current?.clientWidth ?? 800;
+      const cap = Math.max(100, Math.floor(containerW / 3));
+      const next = Math.min(Math.max(96, Math.ceil(max) + 2), cap);
+      setLabelWidth((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    if (ganttContainerRef.current) ro.observe(ganttContainerRef.current);
+    window.addEventListener("resize", measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [filteredTasks.length, scheduled, groups, filterProjectId]);
 
   return (
     <div className="flex flex-col gap-2 h-full">
@@ -182,6 +226,7 @@ export function GanttView({ tasks, onEdit }: Props) {
         </div>
       ) : (
         <div
+          ref={ganttContainerRef}
           className="overflow-auto border rounded kb-surface"
           style={{
             borderColor: token.colorBorderSecondary,

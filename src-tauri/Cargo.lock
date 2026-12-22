@@ -5258,6 +5258,7 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+ "window-vibrancy",
  "windows-sys 0.59.0",
  "zeroize",
  "zip 2.4.2",

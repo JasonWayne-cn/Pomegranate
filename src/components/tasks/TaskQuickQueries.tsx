@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { Select, theme as antdTheme } from "antd";
 import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
@@ -68,6 +68,7 @@ export function TaskQuickQueries({
   layout?: "column" | "row";
 }) {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
   const taskStatsTick = useAppStore((s) => s.taskStatsTick);
@@ -76,7 +77,7 @@ export function TaskQuickQueries({
   const projectParts = splitParam(searchParams.get("taskProject"));
   const archiveParts = splitParam(searchParams.get("taskArchive"));
   const dateValue = splitParam(filterParam).filter((v) =>
-    ["todo", "overdue", "today", "week", "no-date"].includes(v),
+    ["overdue", "today", "week", "no-date"].includes(v),
   );
   const tagValue = categoryParts.map((v) => `cat:${v}`);
   const projectValue = projectParts.map((v) => `project:${v}`);
@@ -131,7 +132,9 @@ export function TaskQuickQueries({
     const next = new URLSearchParams(searchParams);
     if (values.length > 0) next.set(key, values.join(","));
     else next.delete(key);
-    navigate(`/daily?${next.toString()}`);
+    // 跟随当前路由：日记页是 /daily，桌面整页便签窗口是 /task-page-widget/:id
+    const qs = next.toString();
+    navigate(qs ? `${location.pathname}?${qs}` : location.pathname);
   }
 
   const rowStyle: React.CSSProperties = {
@@ -148,7 +151,6 @@ export function TaskQuickQueries({
   };
 
   const dateOptions = [
-    { value: "todo", label: withCount("全部", counts.todo) },
     { value: "overdue", label: withCount("逾期", counts.overdue) },
     { value: "today", label: withCount("今天", counts.today) },
     { value: "week", label: withCount("本周", counts.week) },
@@ -211,9 +213,19 @@ export function TaskQuickQueries({
     ),
   }));
   const archiveOptions = [
+    { value: "todo", label: withCount("未完成", counts.todo) },
     { value: "done", label: withCount("已完成", counts.done) },
     { value: "abandoned", label: "已放弃" },
   ];
+
+  /**
+   * 日期筛选没有「全部」选项：清空选择时写入 taskFilter=all，
+   * 既保持嵌入待办视图不退出，又表示不按日期过滤（显示全部）。
+   */
+  const setDateFilter = (vals: unknown) => {
+    const next = ((vals as string[] | undefined) ?? []).map(String).filter(Boolean);
+    setMultiParam("taskFilter", next.length > 0 ? next : ["all"]);
+  };
 
   /** 下拉底部「清除选择」快捷按钮 */
   const withClear = (menu: React.ReactNode, onClear: () => void) => (
@@ -264,9 +276,9 @@ export function TaskQuickQueries({
           value={dateValue}
           options={dateOptions}
           maxTagCount="responsive"
-          onChange={(vals) => setMultiParam("taskFilter", vals.map(String))}
+          onChange={setDateFilter}
           dropdownRender={(menu) =>
-            withClear(menu, () => setMultiParam("taskFilter", []))
+            withClear(menu, () => setDateFilter([]))
           }
         />
         <Select
@@ -328,9 +340,9 @@ export function TaskQuickQueries({
           value={dateValue}
           options={dateOptions}
           maxTagCount="responsive"
-          onChange={(vals) => setMultiParam("taskFilter", vals.map(String))}
+          onChange={setDateFilter}
           dropdownRender={(menu) =>
-            withClear(menu, () => setMultiParam("taskFilter", []))
+            withClear(menu, () => setDateFilter([]))
           }
         />
       </div>

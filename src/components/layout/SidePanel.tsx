@@ -24,9 +24,6 @@ const NotesTagsPanel = lazy(() =>
 const DailyPanel = lazy(() =>
   import("./panels/DailyPanel").then((m) => ({ default: m.DailyPanel })),
 );
-const TasksPanel = lazy(() =>
-  import("./panels/TasksPanel").then((m) => ({ default: m.TasksPanel })),
-);
 const HiddenPanel = lazy(() =>
   import("./panels/HiddenPanel").then((m) => ({ default: m.HiddenPanel })),
 );
@@ -38,7 +35,6 @@ const AiPanel = lazy(() =>
 const VIEWS_WITH_PANEL = new Set<ActiveView>([
   "notes",
   "tags",
-  "tasks",
   "daily",
   "hidden",
   "ai",
@@ -85,9 +81,6 @@ export function SidePanel() {
       break;
     case "daily":
       node = <DailyPanel />;
-      break;
-    case "tasks":
-      node = <TasksPanel />;
       break;
     case "hidden":
       node = <HiddenPanel />;

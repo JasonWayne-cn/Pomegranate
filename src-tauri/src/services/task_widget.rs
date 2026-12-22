@@ -28,12 +28,25 @@ pub const MAX_WIDGETS: usize = 8;
 
 const DEFAULT_W: f64 = 300.0;
 const DEFAULT_H: f64 = 380.0;
+const PAGE_DEFAULT_W: f64 = 560.0;
+const PAGE_DEFAULT_H: f64 = 680.0;
 const MIN_W: f64 = 220.0;
 const MIN_H: f64 = 120.0;
+const PAGE_MIN_W: f64 = 360.0;
+const PAGE_MIN_H: f64 = 420.0;
 
-const VIEWS: &[&str] = &["today", "important", "todo", "category"];
+const VIEWS: &[&str] = &["today", "important", "todo", "category", "page"];
+const PAGE_FILTERS: &[&str] = &["all", "todo", "overdue", "today", "week", "no-date"];
+const PAGE_ARCHIVES: &[&str] = &["todo", "done", "abandoned"];
+const PAGE_VIEW_MODES: &[&str] = &["list", "kanban", "quadrant", "calendar", "gantt"];
 const COLORS: &[&str] = &["yellow", "blue", "green", "pink", "purple", "dark"];
 const LAYERS: &[&str] = &["top", "normal", "bottom"];
+const EDGE_SIDES: &[&str] = &["left", "right", "top", "bottom"];
+const STYLES: &[&str] = &["glass", "classic"];
+const THEMES: &[&str] = &["blue", "midnight", "teal", "violet"];
+/// 窗口内容不透明度范围（1.0 = 完全不透明）
+const OPACITY_MIN: f64 = 0.4;
+const OPACITY_MAX: f64 = 1.0;
 
 #[cfg(debug_assertions)]
 const STORE_FILENAME: &str = "task-widgets-dev.json";
@@ -45,6 +58,47 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 fn default_true() -> bool {
     true
+}
+
+fn default_page_view_mode() -> String {
+    "list".into()
+}
+
+fn default_opacity() -> f64 {
+    OPACITY_MAX
+}
+
+fn default_style() -> String {
+    "glass".into()
+}
+
+fn default_theme() -> String {
+    "blue".into()
+}
+
+fn normalize_opacity(v: f64) -> f64 {
+    if !v.is_finite() {
+        return OPACITY_MAX;
+    }
+    v.clamp(OPACITY_MIN, OPACITY_MAX)
+}
+
+/// 整页待办便签的页面状态快照（筛选条件 + 搜索词 + 视图模式）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskWidgetPage {
+    #[serde(default)]
+    pub filters: Vec<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub archive: Option<String>,
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default = "default_page_view_mode")]
+    pub view_mode: String,
 }
 
 /// 一张便签的配置
@@ -73,9 +127,30 @@ pub struct TaskWidget {
     /// 是否显示今天已完成的
     #[serde(default = "default_true")]
     pub show_done: bool,
-    /// 置顶时拖到屏幕边缘是否自动缩进去（像 QQ 那样）。旧配置没有这个字段，默认开
+    /// 是否开启贴边自动隐藏（配合 edge_side 使用；需先选择停靠在哪一条边）
     #[serde(default = "default_true")]
     pub edge_hide: bool,
+    /// 固定贴靠的边：left / right / top / bottom；未选择时 edge_hide 不生效
+    #[serde(default)]
+    pub edge_side: Option<String>,
+    /// 窗口风格：glass（半透明毛玻璃）/ classic（经典浅色）
+    #[serde(default = "default_style")]
+    pub style: String,
+    /// 玻璃主题：blue / midnight / teal / violet
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 窗口内容不透明度（0.4 ~ 1.0，默认 1.0；前端用 CSS opacity 实现）
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
+    /// 是否根据内容自动调整窗口大小（满足内容所需高度 / 宽度）
+    #[serde(default)]
+    pub auto_size: bool,
+    /// 是否铺满屏幕工作区高度（满高）
+    #[serde(default)]
+    pub full_height: bool,
+    /// view = page 时的页面状态快照
+    #[serde(default)]
+    pub page: Option<TaskWidgetPage>,
 }
 
 /// 前端改设置时传的增量；不传的字段不动
@@ -88,6 +163,13 @@ pub struct TaskWidgetPatch {
     pub layer: Option<String>,
     pub show_done: Option<bool>,
     pub edge_hide: Option<bool>,
+    pub edge_side: Option<String>,
+    pub style: Option<String>,
+    pub theme: Option<String>,
+    pub opacity: Option<f64>,
+    pub auto_size: Option<bool>,
+    pub full_height: Option<bool>,
+    pub page: Option<TaskWidgetPage>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -117,10 +199,99 @@ fn check_view(view: &str, category_id: Option<i64>) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 规范化逗号分隔 id 列表（允许 none 时接受 "none"）；去空、排序去重
+fn normalize_id_list(
+    kind: &str,
+    raw: Option<String>,
+    allow_none: bool,
+) -> Result<Option<String>, AppError> {
+    let Some(v) = raw else { return Ok(None) };
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for p in trimmed.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if p == "none" {
+            if !allow_none {
+                return Err(AppError::InvalidInput(format!("{}参数无效：none", kind)));
+            }
+        } else if !p.chars().all(|c| c.is_ascii_digit()) {
+            return Err(AppError::InvalidInput(format!("{}参数无效：{}", kind, p)));
+        }
+        parts.push(p.to_string());
+    }
+    parts.sort();
+    parts.dedup();
+    Ok(if parts.is_empty() { None } else { Some(parts.join(",")) })
+}
+
+fn normalize_enum_list(
+    kind: &str,
+    raw: Option<String>,
+    allowed: &[&str],
+) -> Result<Vec<String>, AppError> {
+    let Some(v) = raw else { return Ok(Vec::new()) };
+    let mut out: Vec<String> = Vec::new();
+    for p in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !allowed.contains(&p) {
+            return Err(AppError::InvalidInput(format!("未知的{}：{}", kind, p)));
+        }
+        out.push(p.to_string());
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn normalize_page(page: TaskWidgetPage) -> Result<TaskWidgetPage, AppError> {
+    let mut filters: Vec<String> = Vec::new();
+    for f in page.filters.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !PAGE_FILTERS.contains(&f) {
+            return Err(AppError::InvalidInput(format!("未知的日期筛选：{}", f)));
+        }
+        filters.push(f.to_string());
+    }
+    filters.sort();
+    filters.dedup();
+
+    let archive_vec = normalize_enum_list("归档状态", page.archive.clone(), PAGE_ARCHIVES)?;
+    let archive = if archive_vec.is_empty() {
+        None
+    } else {
+        Some(archive_vec.join(","))
+    };
+    let category = normalize_id_list("标签", page.category, true)?;
+    let project = normalize_id_list("项目", page.project, false)?;
+    let keyword: String = page.keyword.trim().chars().take(200).collect();
+    let view_mode = if PAGE_VIEW_MODES.contains(&page.view_mode.as_str()) {
+        page.view_mode
+    } else {
+        default_page_view_mode()
+    };
+    Ok(TaskWidgetPage {
+        filters,
+        category,
+        project,
+        archive,
+        keyword,
+        view_mode,
+    })
+}
+
 /// 同一个列表只贴一张：已有就复用（包括之前被 ✕ 掉的）
-fn find_same(list: &[TaskWidget], view: &str, category_id: Option<i64>) -> Option<usize> {
+fn find_same(
+    list: &[TaskWidget],
+    view: &str,
+    category_id: Option<i64>,
+    page: Option<&TaskWidgetPage>,
+) -> Option<usize> {
     list.iter()
-        .position(|w| w.view == view && (view != "category" || w.category_id == category_id))
+        .position(|w| match view {
+            "category" => w.view == "category" && w.category_id == category_id,
+            "page" => w.view == "page" && w.page.as_ref() == page,
+            _ => w.view == view,
+        })
 }
 
 fn next_id(list: &[TaskWidget]) -> i64 {
@@ -128,6 +299,13 @@ fn next_id(list: &[TaskWidget]) -> i64 {
 }
 
 fn apply_patch(w: &mut TaskWidget, patch: TaskWidgetPatch) -> Result<(), AppError> {
+    if let Some(page) = patch.page {
+        let page = normalize_page(page)?;
+        w.view = "page".into();
+        w.category_id = None;
+        w.page = Some(page);
+        return Ok(());
+    }
     if let Some(view) = patch.view {
         let cat = if view == "category" {
             patch.category_id.or(w.category_id)
@@ -135,6 +313,9 @@ fn apply_patch(w: &mut TaskWidget, patch: TaskWidgetPatch) -> Result<(), AppErro
             None
         };
         check_view(&view, cat)?;
+        if view == "page" && w.page.is_none() {
+            return Err(AppError::InvalidInput("整页便签需要页面状态".into()));
+        }
         w.view = view;
         w.category_id = cat;
     } else if let Some(cat) = patch.category_id {
@@ -155,6 +336,33 @@ fn apply_patch(w: &mut TaskWidget, patch: TaskWidgetPatch) -> Result<(), AppErro
     }
     if let Some(v) = patch.edge_hide {
         w.edge_hide = v;
+    }
+    if let Some(side) = patch.edge_side {
+        if side.is_empty() {
+            w.edge_side = None;
+            w.edge_hide = false;
+        } else {
+            check_one_of("贴边方向", &side, EDGE_SIDES)?;
+            w.edge_side = Some(side);
+            w.edge_hide = true;
+        }
+    }
+    if let Some(style) = patch.style {
+        check_one_of("风格", &style, STYLES)?;
+        w.style = style;
+    }
+    if let Some(theme) = patch.theme {
+        check_one_of("主题", &theme, THEMES)?;
+        w.theme = theme;
+    }
+    if let Some(v) = patch.opacity {
+        w.opacity = normalize_opacity(v);
+    }
+    if let Some(v) = patch.auto_size {
+        w.auto_size = v;
+    }
+    if let Some(v) = patch.full_height {
+        w.full_height = v;
     }
     Ok(())
 }
@@ -242,9 +450,23 @@ pub fn get(data_dir: &Path, id: i64) -> Result<TaskWidget, AppError> {
 
 // ─── 窗口 ───────────────────────────────────────
 
-/// 这张便签要不要贴边自动隐藏：只在置顶时有意义（普通 / 贴桌面的窗口缩到边上会被别的窗口盖住，找不回来）
+/// 这张便签固定贴靠的边：未开启贴边、未选择方向、或已固定在桌面（layer=bottom）时返回 None
+pub fn edge_side_of(w: &TaskWidget) -> Option<super::task_widget_dock::Edge> {
+    use super::task_widget_dock::Edge;
+    if !w.edge_hide || w.layer == "bottom" {
+        return None;
+    }
+    match w.edge_side.as_deref()? {
+        "left" => Some(Edge::Left),
+        "right" => Some(Edge::Right),
+        "top" => Some(Edge::Top),
+        "bottom" => Some(Edge::Bottom),
+        _ => None,
+    }
+}
+
 pub fn edge_hide_active(w: &TaskWidget) -> bool {
-    w.layer == "top" && w.edge_hide
+    edge_side_of(w).is_some()
 }
 
 pub fn label_of(id: i64) -> String {
@@ -323,7 +545,7 @@ fn open_window(
     focus: bool,
 ) -> Result<(), AppError> {
     let label = label_of(w.id);
-    super::task_widget_dock::configure(app, w.id, edge_hide_active(w));
+    super::task_widget_dock::configure(app, w.id, edge_side_of(w));
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.unminimize();
         let _ = win.show();
@@ -333,11 +555,21 @@ fn open_window(
         return Ok(());
     }
 
-    let url = format!("index.html#/task-widget/{}", w.id);
+    let is_page = w.view == "page";
+    let url = if is_page {
+        format!("index.html#/task-page-widget/{}", w.id)
+    } else {
+        format!("index.html#/task-widget/{}", w.id)
+    };
+    let (min_w, min_h) = if is_page {
+        (PAGE_MIN_W, PAGE_MIN_H)
+    } else {
+        (MIN_W, MIN_H)
+    };
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
-        .title("待办便签")
-        .inner_size(w.width.max(MIN_W), w.height.max(MIN_H))
-        .min_inner_size(MIN_W, MIN_H)
+        .title(if is_page { "待办" } else { "待办便签" })
+        .inner_size(w.width.max(min_w), w.height.max(min_h))
+        .min_inner_size(min_w, min_h)
         .resizable(true)
         // 不给最大化 / 最小化：便签就是一张小纸，最小化后又不进任务栏，等于找不回来
         .maximizable(false)
@@ -346,7 +578,11 @@ fn open_window(
         .shadow(true)
         .skip_taskbar(true)
         .focused(false)
-        .visible(false);
+        .visible(false)
+        // 透明度由前端 CSS opacity 控制，窗口需透明底才能透出桌面
+        .transparent(true)
+        // 整页便签内是完整待办页（日历拖拽等用 HTML5 DnD），不能被系统文件拖入拦截
+        .disable_drag_drop_handler();
     if let Some((x, y)) = resolve_position(app, w, ordinal) {
         builder = builder.position(x, y);
     }
@@ -359,9 +595,22 @@ fn open_window(
     #[cfg(debug_assertions)]
     let builder = builder.devtools(true);
 
-    builder
+    let win = builder
         .build()
         .map_err(|e| AppError::Custom(format!("便签窗口创建失败: {}", e)))?;
+    // 系统级毛玻璃：让桌面壁纸经模糊后透出。
+    // 先 apply_blur（传统 SWCA ACCENT_ENABLE_BLURBEHIND）：无边框窗口在 Windows 11 上
+    // 系统 backdrop（apply_acrylic 的 DWMSBT_TRANSIENTWINDOW）常常不生效，blur 兜底；
+    // 再 apply_acrylic：Windows 10 会用 SWCA 亚克力覆盖 blur，Win11 则尝试系统亚克力。
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(e) = window_vibrancy::apply_blur(&win, Some((16, 40, 80, 150))) {
+            log::warn!("[task-widget] Blur 不可用: {}", e);
+        }
+        if let Err(e) = window_vibrancy::apply_acrylic(&win, Some((16, 40, 80, 150))) {
+            log::warn!("[task-widget] Acrylic 不可用，保留 Blur 透明背景: {}", e);
+        }
+    }
     Ok(())
 }
 
@@ -372,6 +621,7 @@ pub fn create(
     view: &str,
     category_id: Option<i64>,
     color: Option<String>,
+    page: Option<TaskWidgetPage>,
 ) -> Result<TaskWidget, AppError> {
     let category_id = if view == "category" {
         category_id
@@ -379,12 +629,18 @@ pub fn create(
         None
     };
     check_view(view, category_id)?;
+    let page = if view == "page" {
+        let p = page.ok_or_else(|| AppError::InvalidInput("整页便签需要页面状态".into()))?;
+        Some(normalize_page(p)?)
+    } else {
+        None
+    };
     if let Some(c) = &color {
         check_one_of("颜色", c, COLORS)?;
     }
 
     let (widget, ordinal) = modify(data_dir, |list| {
-        if let Some(i) = find_same(list, view, category_id) {
+        if let Some(i) = find_same(list, view, category_id, page.as_ref()) {
             list[i].visible = true;
             if let Some(c) = &color {
                 list[i].color = c.clone();
@@ -398,6 +654,11 @@ pub fn create(
                 MAX_WIDGETS
             )));
         }
+        let (width, height) = if view == "page" {
+            (PAGE_DEFAULT_W, PAGE_DEFAULT_H)
+        } else {
+            (DEFAULT_W, DEFAULT_H)
+        };
         let w = TaskWidget {
             id: next_id(list),
             view: view.to_string(),
@@ -406,11 +667,22 @@ pub fn create(
             layer: "bottom".into(),
             x: None,
             y: None,
-            width: DEFAULT_W,
-            height: DEFAULT_H,
+            width,
+            height,
             visible: true,
             show_done: true,
-            edge_hide: true,
+            edge_hide: false,
+            edge_side: None,
+            style: if view == "page" {
+                "glass".into()
+            } else {
+                "classic".into()
+            },
+            theme: default_theme(),
+            opacity: OPACITY_MAX,
+            auto_size: false,
+            full_height: false,
+            page,
         };
         list.push(w.clone());
         Ok((w, list.len() - 1))
@@ -438,7 +710,7 @@ pub fn update(
     if let Some(win) = app.get_webview_window(&label_of(id)) {
         apply_layer(&win, &widget.layer);
     }
-    super::task_widget_dock::configure(app, id, edge_hide_active(&widget));
+    super::task_widget_dock::configure(app, id, edge_side_of(&widget));
     Ok(widget)
 }
 
@@ -463,6 +735,110 @@ pub fn save_bounds(
         }
         Ok(())
     })
+}
+
+/// 按内容所需逻辑尺寸自动调整窗口大小：限制在当前显示器工作区内，并尽量保持窗口可见。
+/// 返回实际应用的逻辑宽高。
+pub fn auto_size_window(
+    app: &AppHandle,
+    data_dir: &Path,
+    id: i64,
+    width: f64,
+    height: f64,
+) -> Result<(f64, f64), AppError> {
+    if !(width.is_finite() && height.is_finite()) {
+        return Err(AppError::InvalidInput("窗口尺寸参数无效".into()));
+    }
+    let win = app
+        .get_webview_window(&label_of(id))
+        .ok_or_else(|| AppError::NotFound(format!("便签窗口 {} 不存在", id)))?;
+    let monitor = win.current_monitor().ok().flatten();
+    let (work, scale) = match &monitor {
+        Some(m) => (m.work_area(), m.scale_factor().max(0.5)),
+        None => {
+            return Err(AppError::Custom("无法获取当前显示器信息".into()));
+        }
+    };
+    // 屏幕工作区上限内留 16px 边距
+    let max_w = (work.size.width as f64 / scale - 16.0).max(320.0);
+    let max_h = (work.size.height as f64 / scale - 16.0).max(200.0);
+    let w = width.clamp(320.0, max_w);
+    let h = height.clamp(220.0, max_h);
+    win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)))
+        .map_err(|e| AppError::Custom(format!("设置窗口大小失败: {}", e)))?;
+
+    // 调整后若超出工作区边界，就贴回工作区边缘
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        let right = work.position.x + work.size.width as i32;
+        let bottom = work.position.y + work.size.height as i32;
+        let mut x = pos.x;
+        let mut y = pos.y;
+        if x + size.width as i32 > right {
+            x = right - size.width as i32;
+        }
+        if y + size.height as i32 > bottom {
+            y = bottom - size.height as i32;
+        }
+        x = x.max(work.position.x);
+        y = y.max(work.position.y);
+        if x != pos.x || y != pos.y {
+            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        save_bounds(
+            data_dir,
+            id,
+            pos.x as f64 / scale,
+            pos.y as f64 / scale,
+            size.width as f64 / scale,
+            size.height as f64 / scale,
+        )?;
+    }
+    Ok((w, h))
+}
+
+/// 满高：窗口高度铺满当前显示器工作区，宽度保持当前值（限制在工作区内），顶边对齐工作区顶部。
+pub fn full_height_window(app: &AppHandle, data_dir: &Path, id: i64) -> Result<(), AppError> {
+    let win = app
+        .get_webview_window(&label_of(id))
+        .ok_or_else(|| AppError::NotFound(format!("便签窗口 {} 不存在", id)))?;
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .ok_or_else(|| AppError::Custom("无法获取当前显示器信息".into()))?;
+    let work = monitor.work_area();
+    let scale = monitor.scale_factor().max(0.5);
+    let max_w = (work.size.width as f64 / scale).max(320.0);
+    let cur_w = win
+        .outer_size()
+        .map(|s| s.width as f64 / scale)
+        .unwrap_or(PAGE_DEFAULT_W);
+    let w = cur_w.clamp(320.0, max_w);
+    let h = (work.size.height as f64 / scale).max(220.0);
+    win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)))
+        .map_err(|e| AppError::Custom(format!("设置窗口大小失败: {}", e)))?;
+
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        let right = work.position.x + work.size.width as i32;
+        let x = (pos.x).min(right - size.width as i32).max(work.position.x);
+        let y = work.position.y;
+        if x != pos.x || y != pos.y {
+            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        save_bounds(
+            data_dir,
+            id,
+            pos.x as f64 / scale,
+            pos.y as f64 / scale,
+            size.width as f64 / scale,
+            size.height as f64 / scale,
+        )?;
+    }
+    Ok(())
 }
 
 /// ✕：关窗口、记下不再显示；配置保留，下次贴同一个列表时复用位置和颜色
@@ -510,7 +886,7 @@ pub fn toggle_all(app: &AppHandle, data_dir: &Path) -> Result<bool, AppError> {
     if list(data_dir).iter().any(|w| w.visible) {
         open_all(app, data_dir, true);
     } else {
-        create(app, data_dir, "today", None, None)?;
+        create(app, data_dir, "today", None, None, None)?;
     }
     Ok(true)
 }
@@ -533,22 +909,67 @@ mod tests {
             visible: true,
             show_done: true,
             edge_hide: true,
+            edge_side: None,
+            style: "glass".into(),
+            theme: "blue".into(),
+            opacity: OPACITY_MAX,
+            auto_size: false,
+            full_height: false,
+            page: None,
         }
     }
 
     #[test]
     fn same_list_is_reused() {
         let list = vec![widget(1, "today", None), widget(2, "category", Some(5))];
-        assert_eq!(find_same(&list, "today", None), Some(0));
-        assert_eq!(find_same(&list, "category", Some(5)), Some(1));
+        assert_eq!(find_same(&list, "today", None, None), Some(0));
+        assert_eq!(find_same(&list, "category", Some(5), None), Some(1));
         assert_eq!(
-            find_same(&list, "category", Some(6)),
+            find_same(&list, "category", Some(6), None),
             None,
             "不同分类是不同的便签"
         );
-        assert_eq!(find_same(&list, "important", None), None);
+        assert_eq!(find_same(&list, "important", None, None), None);
         assert_eq!(next_id(&list), 3);
         assert_eq!(next_id(&[]), 1);
+    }
+
+    #[test]
+    fn page_state_is_normalized_and_deduplicated() {
+        let page = normalize_page(TaskWidgetPage {
+            filters: vec!["week".into(), "today".into(), "today".into()],
+            category: Some(" 3, 1,3 ".into()),
+            project: Some("none".into()),
+            archive: None,
+            keyword: "  日志  ".into(),
+            view_mode: "calendar".into(),
+        });
+        assert!(page.is_err(), "项目不接受 none");
+        let page = normalize_page(TaskWidgetPage {
+            filters: vec!["week".into(), "today".into(), "today".into()],
+            category: Some(" 3, 1,3 ".into()),
+            project: Some("2, 1".into()),
+            archive: Some("done, todo".into()),
+            keyword: "  日志  ".into(),
+            view_mode: "unknown".into(),
+        })
+        .unwrap();
+        assert_eq!(page.filters, vec!["today", "week"]);
+        assert_eq!(page.category.as_deref(), Some("1,3"));
+        assert_eq!(page.project.as_deref(), Some("1,2"));
+        assert_eq!(page.archive.as_deref(), Some("done,todo"));
+        assert_eq!(page.keyword, "日志");
+        assert_eq!(page.view_mode, "list");
+
+        let mut w = widget(1, "page", None);
+        w.page = Some(page.clone());
+        let list = vec![w];
+        assert_eq!(find_same(&list, "page", None, Some(&page)), Some(0));
+        let other = TaskWidgetPage {
+            keyword: "别的内容".into(),
+            ..page
+        };
+        assert_eq!(find_same(&list, "page", None, Some(&other)), None);
     }
 
     #[test]
@@ -611,6 +1032,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!((w.layer.as_str(), w.show_done), ("top", false));
+        apply_patch(
+            &mut w,
+            TaskWidgetPatch {
+                opacity: Some(0.1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(w.opacity, OPACITY_MIN);
+        apply_patch(
+            &mut w,
+            TaskWidgetPatch {
+                opacity: Some(f64::NAN),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(w.opacity, OPACITY_MAX);
+    }
+
+    #[test]
+    fn edge_hide_is_disabled_when_pinned_to_desktop() {
+        let mut w = widget(1, "today", None);
+        assert!(!edge_hide_active(&w), "只开 edge_hide 未选方向不生效");
+        w.edge_side = Some("right".into());
+        w.layer = "bottom".into();
+        assert!(!edge_hide_active(&w), "固定在桌面时不贴边隐藏");
+        w.layer = "normal".into();
+        assert!(edge_hide_active(&w));
+        w.layer = "top".into();
+        assert!(edge_hide_active(&w));
+        w.edge_hide = false;
+        assert!(!edge_hide_active(&w));
     }
 
     #[test]

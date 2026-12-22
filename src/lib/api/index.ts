@@ -205,7 +205,10 @@ import type {
   TaskWidget,
   TaskWidgetView,
   TaskWidgetColor,
+  TaskWidgetPage,
   TaskWidgetPatch,
+  WebReachChannelList,
+  WebReachProbeResult,
 } from "@/types";
 
 /** 系统相关 API */
@@ -386,6 +389,16 @@ export const configApi = {
   set: (key: string, value: string) =>
     invoke<void>("set_config", { key, value }),
   delete: (key: string) => invoke<void>("delete_config", { key }),
+};
+
+/** 互联网渠道（Agent-Reach 零依赖原生版） */
+export const webReachApi = {
+  listChannels: () => invoke<WebReachChannelList>("web_reach_list_channels"),
+  probe: (channel: string, action?: string) =>
+    invoke<WebReachProbeResult>("web_reach_probe", {
+      channel,
+      action: action ?? null,
+    }),
 };
 
 /**
@@ -2141,11 +2154,13 @@ export const taskWidgetApi = {
     view: TaskWidgetView,
     categoryId?: number | null,
     color?: TaskWidgetColor,
+    page?: TaskWidgetPage | null,
   ) =>
     invoke<TaskWidget>("task_widget_create", {
       view,
       categoryId: categoryId ?? null,
       color: color ?? null,
+      page: page ?? null,
     }),
   update: (id: number, patch: TaskWidgetPatch) =>
     invoke<TaskWidget>("task_widget_update", { id, patch }),
@@ -2167,6 +2182,11 @@ export const taskWidgetApi = {
   /** 正在输入 / 开着设置面板时告诉 Rust，贴边状态下先别自动收起 */
   setDockBusy: (id: number, busy: boolean) =>
     invoke<void>("task_widget_set_dock_busy", { id, busy }),
+  /** 按内容所需逻辑尺寸自动调整窗口大小（限制在当前显示器工作区内） */
+  autoSize: (id: number, width: number, height: number) =>
+    invoke<void>("task_widget_auto_size", { id, width, height }),
+  /** 满高：窗口高度铺满当前显示器工作区 */
+  fullHeight: (id: number) => invoke<void>("task_widget_full_height", { id }),
 };
 
 /**

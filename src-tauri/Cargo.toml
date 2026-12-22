@@ -138,6 +138,8 @@ latex2mathml = "0.2.3"
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 # 系统托盘 feature
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
+# 桌面窗口毛玻璃背景（Windows Acrylic / macOS vibrancy）
+window-vibrancy = "0.8"
 # 桌面专属插件
 tauri-plugin-updater = "2"
 tauri-plugin-autostart = "2"

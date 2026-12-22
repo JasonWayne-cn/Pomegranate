@@ -8,6 +8,7 @@ import type {
   TaskWidget,
   TaskWidgetColor,
   TaskWidgetLayer,
+  TaskWidgetPage,
   TaskWidgetView,
 } from "@/types";
 
@@ -50,7 +51,7 @@ export const WIDGET_LAYER_OPTIONS: { value: TaskWidgetLayer; label: string; hint
   { value: "bottom", label: "贴桌面", hint: "永远在其它窗口下面，回到桌面才看得到" },
 ];
 
-export const WIDGET_VIEW_LABELS: Record<Exclude<TaskWidgetView, "category">, string> = {
+export const WIDGET_VIEW_LABELS: Record<Exclude<TaskWidgetView, "category" | "page">, string> = {
   today: "今天",
   important: "重要",
   todo: "全部未完成",
@@ -59,7 +60,19 @@ export const WIDGET_VIEW_LABELS: Record<Exclude<TaskWidgetView, "category">, str
 /** 便签标题：分类视图用分类名，分类被删了显示「分类已删除」 */
 export function widgetTitle(view: TaskWidgetView, categoryName?: string | null): string {
   if (view === "category") return categoryName ?? "分类已删除";
+  if (view === "page") return "待办";
   return WIDGET_VIEW_LABELS[view];
+}
+
+/** 整页便签 → 主窗口里的日记页嵌入待办路径 */
+export function taskPagePath(page: TaskWidgetPage): string {
+  const p = new URLSearchParams();
+  p.set("date", dayjs().format("YYYY-MM-DD"));
+  p.set("taskFilter", page.filters.length > 0 ? page.filters.join(",") : "all");
+  if (page.category) p.set("taskCategory", page.category);
+  if (page.project) p.set("taskProject", page.project);
+  if (page.archive) p.set("taskArchive", page.archive);
+  return `/daily?${p.toString()}`;
 }
 
 export type DueTone = "overdue" | "today" | "normal";

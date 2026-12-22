@@ -7,7 +7,6 @@ import {
   Home,
   NotebookText,
   Calendar,
-  CheckSquare,
   Bot,
   Presentation,
   Trash2,
@@ -67,7 +66,6 @@ const MAIN_GROUPS: ActivityItem[][] = [
   // 创作 / 工作流
   [
     { view: "notes", route: "/notes", label: "文档", icon: <NotebookText size={18} />, core: true },
-    { view: "tasks", route: "/tasks", label: "待办", icon: <CheckSquare size={18} /> },
     { view: "daily", route: "/daily", label: "日记", icon: <Calendar size={18} /> },
   ],
   // AI 辅助

@@ -1250,7 +1250,13 @@ function DesktopHomePage() {
             </span>
           ),
           extra: (
-            <button type="button" className="kb-lnk" onClick={() => navigate("/tasks")}>
+            <button
+              type="button"
+              className="kb-lnk"
+              onClick={() =>
+                navigate(`/daily?date=${todayYmd()}&taskFilter=todo`)
+              }
+            >
               全部待办
               <ChevronRight size={12} />
             </button>

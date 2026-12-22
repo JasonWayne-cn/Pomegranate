@@ -966,7 +966,7 @@ export function CreateTaskModal({
               onChange={(e) => setDescription(e.target.value)}
             />
           </div>
-          <div className="shrink-0 flex flex-col items-end">
+          <div className="shrink-0 flex flex-col items-end w-[140px]">
             <div
               className="text-[11px] mb-1"
               style={{ color: token.colorTextSecondary }}
@@ -976,7 +976,7 @@ export function CreateTaskModal({
             {dueDate && (
               <div
                 className="text-[11px] mb-1 text-right"
-                style={{ color: token.colorTextTertiary, maxWidth: 160 }}
+                style={{ color: token.colorTextTertiary, maxWidth: 140 }}
               >
                 默认 {defaultTime}（
                 <Typography.Link
@@ -1010,6 +1010,7 @@ export function CreateTaskModal({
             <Segmented
               value={priority}
               onChange={(v) => setPriority(v as TaskPriority)}
+              style={{ width: 144 }}
               options={[
                 {
                   label: (
@@ -1045,6 +1046,7 @@ export function CreateTaskModal({
             <Segmented
               value={important ? 1 : 0}
               onChange={(v) => setImportant(v === 1)}
+              style={{ width: 144 }}
               options={[
                 {
                   label: (
@@ -1081,7 +1083,7 @@ export function CreateTaskModal({
               value={repeatMode}
               onChange={setRepeatMode}
               disabled={!dueDate}
-              style={{ width: 140 }}
+              style={{ width: 120 }}
               options={[
                 { value: "none", label: "不重复" },
                 { value: "daily", label: "每天" },
@@ -1100,7 +1102,7 @@ export function CreateTaskModal({
               value={remindBefore}
               onChange={setRemindBefore}
               disabled={!dueDate}
-              style={{ width: 130 }}
+              style={{ width: 120 }}
               options={[
                 { value: null, label: "不提醒" },
                 { value: 0, label: "准时提醒" },

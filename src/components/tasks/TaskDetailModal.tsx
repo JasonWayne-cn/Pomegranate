@@ -13,7 +13,6 @@ import type { Project, Tag as TagItem, Task } from "@/types";
 import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { taskTimeLines } from "@/lib/taskTimestamps";
 import { describeRepeat } from "@/lib/taskRepeat";
-import { CopyButton } from "@/components/ui/CopyButton";
 import { DraggableModalContent } from "@/components/ui/DraggableModalContent";
 import { ModalShell } from "@/components/ui/ModalShell";
 import { TaskLinkFileItem } from "./TaskLinkFileItem";
@@ -106,6 +105,13 @@ export function TaskDetailModal({
     task?.priority === 0 ? token.colorError : token.colorTextQuaternary;
 
   const labelStyle = { fontSize: 11, color: token.colorTextSecondary, marginBottom: 4 };
+  /** 对齐编辑弹窗中带 h-6 的 label 行（标题、开始/结束日期） */
+  const lineLabelStyle = {
+    ...labelStyle,
+    display: "flex",
+    alignItems: "center",
+    height: 24,
+  };
   const valueStyle = {
     minHeight: 32,
     display: "flex",
@@ -226,11 +232,11 @@ export function TaskDetailModal({
       }
     >
       {task && (
-        <div className="flex flex-col gap-4">
+        <div className="flex flex-col gap-4 pt-1">
           {/* 标题 + 开始日期 + 结束日期：同一行（对齐编辑弹窗） */}
           <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0">
-              <div style={labelStyle}>标题</div>
+              <div style={lineLabelStyle}>标题</div>
               <div
                 className="flex items-center gap-2"
                 style={{ minHeight: 32, flexWrap: "wrap" }}
@@ -238,7 +244,7 @@ export function TaskDetailModal({
                 <span
                   style={{
                     fontSize: 15,
-                    fontWeight: 600,
+                    fontWeight: 400,
                     color:
                       task.status === 1 ? token.colorTextTertiary : token.colorText,
                     textDecoration: task.status === 1 ? "line-through" : "none",
@@ -284,16 +290,18 @@ export function TaskDetailModal({
               </div>
             </div>
 
-            <div className="w-[124px] shrink-0 min-w-0">
-              <div style={labelStyle}>开始日期</div>
-              <div style={task.start_date ? valueStyle : mutedValueStyle}>
-                {task.start_date ?? "—"}
+            <div className="flex items-start gap-1 shrink-0">
+              <div className="w-[124px] shrink-0 min-w-0">
+                <div style={{ ...lineLabelStyle, justifyContent: "flex-end" }}>开始日期</div>
+                <div style={task.start_date ? valueStyle : mutedValueStyle}>
+                  {task.start_date ?? "—"}
+                </div>
               </div>
-            </div>
-            <div className="w-[124px] shrink-0 min-w-0">
-              <div style={labelStyle}>结束日期</div>
-              <div style={dueDatePart ? valueStyle : mutedValueStyle}>
-                {dueDatePart ?? "—"}
+              <div className="w-[124px] shrink-0 min-w-0">
+                <div style={{ ...lineLabelStyle, justifyContent: "flex-end" }}>结束日期</div>
+                <div style={dueDatePart ? valueStyle : mutedValueStyle}>
+                  {dueDatePart ?? "—"}
+                </div>
               </div>
             </div>
           </div>
@@ -302,26 +310,24 @@ export function TaskDetailModal({
           <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0">
               <div
-                className="flex items-center justify-between"
-                style={labelStyle}
+                className="flex items-center"
+                style={{ ...labelStyle, minHeight: 24 }}
               >
                 <span>描述（可选）</span>
-                {task.description?.trim() && (
-                  <CopyButton text={task.description} title="复制描述" />
-                )}
               </div>
               <Paragraph
                 style={{
                   marginTop: 0,
                   marginBottom: 0,
-                  minHeight: 44,
-                  padding: "6px 11px",
+                  minHeight: 54,
+                  padding: "4px 11px",
                   border: `1px solid ${token.colorBorder}`,
                   borderRadius: 6,
-                  fontSize: 13,
+                  fontSize: 14,
+                  lineHeight: 1.5714285714285714,
                   whiteSpace: "pre-wrap",
                   overflowWrap: "anywhere",
-                  background: token.colorFillQuaternary,
+                  background: token.colorBgContainer,
                   color: task.description?.trim()
                     ? token.colorText
                     : token.colorTextQuaternary,
@@ -330,12 +336,14 @@ export function TaskDetailModal({
                 {task.description?.trim() || "暂无备注"}
               </Paragraph>
             </div>
-            <div className="shrink-0 flex flex-col items-end">
+            <div className="shrink-0 flex flex-col items-end w-[140px]">
               <div style={{ ...labelStyle, textAlign: "right" }}>截止时间</div>
               <div
                 style={{
                   ...(dueTimePart ? valueStyle : mutedValueStyle),
-                  justifyContent: "flex-end",
+                  width: 120,
+                  paddingLeft: 11,
+                  justifyContent: "flex-start",
                 }}
               >
                 {dueTimePart ?? "—"}
@@ -345,7 +353,7 @@ export function TaskDetailModal({
 
           {/* 紧急度 + 重要性 + 重复执行 + 是否提醒：同一行（对齐编辑弹窗） */}
           <div className="flex items-start gap-3">
-            <div className="shrink-0">
+            <div className="shrink-0 w-[144px]">
               <div style={labelStyle}>紧急度</div>
               <div style={valueStyle}>
                 <span
@@ -355,7 +363,7 @@ export function TaskDetailModal({
                 {PRIORITY_LABEL[task.priority] ?? "不紧急"}
               </div>
             </div>
-            <div className="shrink-0">
+            <div className="shrink-0 w-[144px]">
               <div style={labelStyle}>重要性</div>
               <div style={valueStyle}>
                 <span
@@ -369,7 +377,7 @@ export function TaskDetailModal({
                 {task.important ? "重要" : "不重要"}
               </div>
             </div>
-            <div className="shrink-0 flex flex-col items-end">
+            <div className="shrink-0 flex flex-col items-end w-[120px]">
               <div style={{ ...labelStyle, textAlign: "right" }}>重复执行</div>
               <div
                 style={{
@@ -380,7 +388,7 @@ export function TaskDetailModal({
                 {repeatText || "不重复"}
               </div>
             </div>
-            <div className="shrink-0 ml-auto w-[130px]">
+            <div className="shrink-0 ml-auto w-[120px]">
               <div style={{ ...labelStyle, textAlign: "right" }}>是否提醒</div>
               <div style={{ ...valueStyle, justifyContent: "flex-end" }}>
                 {remindLabel(task.remind_before_minutes)}
@@ -483,7 +491,15 @@ export function TaskDetailModal({
                 )}
               </div>
             ) : (
-              <div style={{ fontSize: 13, color: token.colorTextQuaternary }}>
+              <div
+                style={{
+                  minHeight: 24,
+                  display: "flex",
+                  alignItems: "center",
+                  fontSize: 13,
+                  color: token.colorTextQuaternary,
+                }}
+              >
                 暂无关联
               </div>
             )}

@@ -77,8 +77,9 @@ export function TaskModal({ task, onClose, onToggleStatus, onChanged }: Props) {
       )}
       styles={{
         body: {
-          // 固定高度：详情/编辑切换时弹窗大小与居中位置保持不变
-          height: "min(560px, calc(100vh - 240px))",
+          // 高度随内容自适应，消除详情/编辑态底部按钮下方的大片空白；
+          // 内容过长时由 maxHeight 限制并在内部滚动
+          height: "auto",
           maxHeight: "calc(100vh - 240px)",
           overflowY: "auto",
           paddingRight: 12,

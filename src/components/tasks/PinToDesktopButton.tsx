@@ -9,16 +9,18 @@ import { Check, StickyNote } from "lucide-react";
 
 import { taskWidgetApi } from "@/lib/api";
 import { WIDGET_COLOR_OPTIONS, WIDGET_PALETTES, WIDGET_VIEW_LABELS } from "@/lib/taskWidget";
-import type { Tag, TaskWidgetColor, TaskWidgetView } from "@/types";
+import type { Tag, TaskWidgetColor, TaskWidgetPage, TaskWidgetView } from "@/types";
 
 interface Props {
   /** 待办页当前选中的分类（侧栏点了某分类时）；有就多一个「当前分类」选项并默认选它 */
   currentCategory: Pick<Tag, "id" | "name"> | null;
+  /** 当前页面的筛选/搜索/视图快照；有就多一个「当前待办页」整页贴到桌面选项 */
+  pageState?: TaskWidgetPage;
 }
 
-type Choice = Exclude<TaskWidgetView, "category"> | "category";
+type Choice = TaskWidgetView;
 
-export function PinToDesktopButton({ currentCategory }: Props) {
+export function PinToDesktopButton({ currentCategory, pageState }: Props) {
   const { message } = AntdApp.useApp();
   const [open, setOpen] = useState(false);
   const [choice, setChoice] = useState<Choice>("today");
@@ -26,15 +28,25 @@ export function PinToDesktopButton({ currentCategory }: Props) {
   const [busy, setBusy] = useState(false);
 
   function onOpenChange(next: boolean) {
-    // 每次打开按当前所在的列表给默认选项：在某分类里就选它，否则「今天」
-    if (next) setChoice(currentCategory ? "category" : "today");
+    // 每次打开按当前所在的列表给默认选项：有整页上下文优先整页，其次当前分类，否则「今天」
+    if (next) {
+      setChoice(pageState ? "page" : currentCategory ? "category" : "today");
+    }
     setOpen(next);
   }
 
   async function pin() {
     setBusy(true);
     try {
-      await taskWidgetApi.create(choice, choice === "category" ? currentCategory?.id : null, color);
+      if (choice === "page" && pageState) {
+        await taskWidgetApi.create("page", null, color, pageState);
+      } else {
+        await taskWidgetApi.create(
+          choice,
+          choice === "category" ? currentCategory?.id : null,
+          color,
+        );
+      }
       message.success("已贴到桌面，可以拖到合适的位置");
       setOpen(false);
     } catch (e) {
@@ -45,6 +57,9 @@ export function PinToDesktopButton({ currentCategory }: Props) {
   }
 
   const options: { value: Choice; label: string }[] = [
+    ...(pageState
+      ? [{ value: "page" as const, label: "当前待办页（含筛选与当前视图）" }]
+      : []),
     ...(currentCategory ? [{ value: "category" as const, label: `当前分类：${currentCategory.name}` }] : []),
     ...(Object.entries(WIDGET_VIEW_LABELS) as [Choice, string][]).map(([value, label]) => ({ value, label })),
   ];

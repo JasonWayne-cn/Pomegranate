@@ -52,7 +52,7 @@ import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { MicButton } from "@/components/MicButton";
 import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
-import type { Project, Tag, Task, TaskPriority } from "@/types";
+import type { Project, Tag, Task, TaskPriority, TaskWidgetPage } from "@/types";
 
 type ViewMode =
   | "list"
@@ -267,6 +267,18 @@ interface DesktopTasksPageProps {
   embeddedArchive?: string | null;
   /** 嵌入模式下「返回日记」按钮回调 */
   onExitEmbedded?: () => void;
+  /** 桌面整页窗口：初始视图模式（从便签配置恢复） */
+  initialViewMode?: string;
+  /** 视图模式变化回调（便签窗口持久化用） */
+  onViewModeChange?: (v: string) => void;
+  /** 桌面整页窗口：初始搜索词 */
+  initialKeyword?: string;
+  /** 搜索词变化回调 */
+  onKeywordChange?: (v: string) => void;
+  /** 隐藏「返回日记」按钮 */
+  hideExitButton?: boolean;
+  /** 运行在桌面整页窗口内：隐藏「贴到桌面」「AI 执行」与插件视图选项 */
+  inWidget?: boolean;
 }
 
 export function DesktopTasksPage({
@@ -276,6 +288,12 @@ export function DesktopTasksPage({
   embeddedProject,
   embeddedArchive,
   onExitEmbedded,
+  initialViewMode,
+  onViewModeChange,
+  initialKeyword,
+  onKeywordChange,
+  hideExitButton,
+  inWidget = false,
 }: DesktopTasksPageProps = {}) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -316,14 +334,16 @@ export function DesktopTasksPage({
     .map(Number);
   const projectFilterId =
     projectIds.length === 1 && projectParts.length === 1 ? projectIds[0] : null;
-  /** 嵌入模式下的归档状态多选（done / abandoned） */
+  /** 嵌入模式下的归档状态多选（todo / done / abandoned） */
   const archiveParts = embedded
     ? (embeddedArchive ?? "")
         .split(",")
         .map((s) => s.trim())
-        .filter((s) => s === "done" || s === "abandoned")
+        .filter((s) => s === "todo" || s === "done" || s === "abandoned")
     : [];
-  const archiveStatuses = archiveParts.map((k) => (k === "abandoned" ? 2 : 1)) as (0 | 1 | 2)[];
+  const archiveStatuses = archiveParts.map((k) =>
+    k === "todo" ? 0 : k === "abandoned" ? 2 : 1,
+  ) as (0 | 1 | 2)[];
   const archiveActive = embedded && archiveStatuses.length > 0;
 
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -332,12 +352,53 @@ export function DesktopTasksPage({
     setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
   }, []);
   const [loading, setLoading] = useState(true);
-  const [keyword, setKeyword] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   /** 行点击 → 统一弹窗（默认只读详情，可切编辑）；hover Edit / 右键菜单也先进入详情 */
   const [detailViewing, setDetailViewing] = useState<Task | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("list");
+  const [viewMode, setViewMode] = useState<ViewMode>(() => initialViewMode ?? "list");
+  const [keyword, setKeyword] = useState(() => initialKeyword ?? "");
   const pluginViews = usePluginTaskViews();
+  useEffect(() => {
+    onViewModeChange?.(viewMode);
+    // 仅在视图模式变化时通知外部（便签窗口持久化）；回调变化不重复触发
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode]);
+  useEffect(() => {
+    onKeywordChange?.(keyword);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keyword]);
+  // 外部（桌面便签标题栏）切换视图模式时同步到内部状态
+  useEffect(() => {
+    if (!initialViewMode) return;
+    setViewMode((prev) => (prev === initialViewMode ? prev : initialViewMode));
+  }, [initialViewMode]);
+  /** 当前整页状态快照：供「贴到桌面」把整页（筛选 + 搜索 + 视图）贴成桌面窗口 */
+  const pageState = useMemo<TaskWidgetPage>(() => {
+    const mode: TaskWidgetPage["viewMode"] =
+      viewMode === "kanban" ||
+      viewMode === "quadrant" ||
+      viewMode === "calendar" ||
+      viewMode === "gantt"
+        ? viewMode
+        : "list";
+    return {
+      filters: embedded ? embeddedFilterList : [filter],
+      category: categoryParam ?? null,
+      project: projectParam ?? null,
+      archive: archiveParts.length > 0 ? archiveParts.join(",") : null,
+      keyword,
+      viewMode: mode,
+    };
+  }, [
+    embedded,
+    embeddedFilterList,
+    filter,
+    categoryParam,
+    projectParam,
+    archiveParts,
+    keyword,
+    viewMode,
+  ]);
   const [presetPriority, setPresetPriority] = useState<TaskPriority | undefined>(undefined);
   const [presetImportant, setPresetImportant] = useState<boolean | undefined>(undefined);
   const [presetDueDate, setPresetDueDate] = useState<string | undefined>(undefined);
@@ -678,8 +739,9 @@ export function DesktopTasksPage({
     <div className="max-w-4xl mx-auto h-full flex flex-col min-h-0">
       {/* 标题栏：标题随 SidePanel 选择动态变化，操作栏只留视图模式 + AI + 新建
           顶部头(标题 + 搜索) flex-shrink-0 永不滚动；下面列表区单独可滚 */}
+      {!inWidget && (
       <div className="flex flex-wrap items-center gap-2 mb-2 flex-shrink-0">
-        {embedded && (
+        {embedded && !hideExitButton && !inWidget && (
           <Button
             size="small"
             icon={<ArrowLeft size={13} />}
@@ -694,7 +756,9 @@ export function DesktopTasksPage({
             {(() => {
               if (archiveActive) {
                 return archiveParts
-                  .map((k) => (k === "abandoned" ? "已放弃" : "已完成"))
+                  .map((k) =>
+                    k === "todo" ? "未完成" : k === "abandoned" ? "已放弃" : "已完成",
+                  )
                   .join(" / ");
               }
               if (embedded && embeddedFilterList.length > 1) {
@@ -760,21 +824,27 @@ export function DesktopTasksPage({
               { label: "四象限", value: "quadrant" },
               { label: "日历", value: "calendar" },
               { label: "甘特图", value: "gantt" },
-              ...pluginViews.map((pv) => ({
-                label: pv.label,
-                value: `plugin:${pv.pluginId}:${pv.id}`,
-              })),
+              ...(inWidget
+                ? []
+                : pluginViews.map((pv) => ({
+                    label: pv.label,
+                    value: `plugin:${pv.pluginId}:${pv.id}`,
+                  }))),
             ]}
           />
-          <PinToDesktopButton
-            currentCategory={
-              categoryParam && categoryParam !== "none"
-                ? (categoryMap.get(Number(categoryParam)) ?? null)
-                : null
-            }
-          />
+          {!inWidget && (
+            <PinToDesktopButton
+              currentCategory={
+                categoryParam && categoryParam !== "none"
+                  ? (categoryMap.get(Number(categoryParam)) ?? null)
+                  : null
+              }
+              pageState={pageState}
+            />
+          )}
         </div>
       </div>
+      )}
 
       {/* 搜索 + 添加待办 / AI 执行 */}
       <div className="flex items-center gap-2 mb-3 flex-shrink-0">
@@ -801,14 +871,16 @@ export function DesktopTasksPage({
             useAppStore.getState().refreshTaskStats();
           }}
         />
-        <Tooltip title="AI 渐进式执行任务计划">
-          <Button
-            icon={<Bot size={14} />}
-            onClick={() => navigate("/task-session")}
-          >
-            AI 执行
-          </Button>
-        </Tooltip>
+        {!inWidget && (
+          <Tooltip title="AI 渐进式执行任务计划">
+            <Button
+              icon={<Bot size={14} />}
+              onClick={() => navigate("/task-session")}
+            >
+              AI 执行
+            </Button>
+          </Tooltip>
+        )}
       </div>
 
       {embedded && (
@@ -817,7 +889,7 @@ export function DesktopTasksPage({
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-auto pr-1">
+      <div data-widget-scroll="1" className="flex-1 min-h-0 overflow-auto pr-1">
       {loading ? (
         <div className="flex justify-center py-12">
           <Spin />
@@ -852,6 +924,8 @@ export function DesktopTasksPage({
       ) : viewMode === "calendar" ? (
         <CalendarView
           tasks={tasks}
+          categoryMap={categoryMap}
+          compactMonth={inWidget}
           onRefresh={loadTasks}
           onEdit={setDetailViewing}
           onNewOnDate={(ymd) => {

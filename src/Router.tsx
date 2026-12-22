@@ -49,6 +49,7 @@ const PushPopupPage = lazy(() => import("@/pages/push-popup"));
 const MindMapPopoutPage = lazy(() => import("@/pages/mindmap-popout"));
 const QuickAddPage = lazy(() => import("@/pages/quick-add"));
 const TaskWidgetPage = lazy(() => import("@/pages/task-widget"));
+const TaskPageWidget = lazy(() => import("@/pages/task-page-widget"));
 const PrintPage = lazy(() => import("@/pages/print"));
 
 /**
@@ -108,6 +109,12 @@ const router = createHashRouter([
   {
     path: "/task-widget/:id",
     element: <LazyPage><TaskWidgetPage /></LazyPage>,
+    errorElement: <RouteErrorFallback />,
+  },
+  // 待办整页桌面窗口（方案 C）：独立无边框小窗，不挂 AppLayout
+  {
+    path: "/task-page-widget/:id",
+    element: <LazyPage><TaskPageWidget /></LazyPage>,
     errorElement: <RouteErrorFallback />,
   },
   // 快速记一笔：独立悬浮窗，不挂 AppLayout

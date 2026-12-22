@@ -3689,7 +3689,18 @@ export interface DingTalkConfig {
 }
 
 // ─── 桌面待办便签 ─────────────────────────────
-export type TaskWidgetView = "today" | "important" | "todo" | "category";
+export type TaskWidgetView = "today" | "important" | "todo" | "category" | "page";
+export type TaskWidgetViewMode = "list" | "kanban" | "quadrant" | "calendar" | "gantt";
+
+/** 整页待办便签的页面状态快照 */
+export interface TaskWidgetPage {
+  filters: string[];
+  category: string | null;
+  project: string | null;
+  archive: string | null;
+  keyword: string;
+  viewMode: TaskWidgetViewMode;
+}
 export type TaskWidgetColor =
   | "yellow"
   | "blue"
@@ -3699,6 +3710,12 @@ export type TaskWidgetColor =
   | "dark";
 /** 置顶 / 普通 / 贴桌面（永远在其它窗口下面） */
 export type TaskWidgetLayer = "top" | "normal" | "bottom";
+/** 贴边自动隐藏的停靠边 */
+export type TaskWidgetEdgeSide = "left" | "right" | "top" | "bottom";
+/** 窗口风格：glass = 半透明毛玻璃，classic = 经典浅色 */
+export type TaskWidgetStyle = "glass" | "classic";
+/** 玻璃主题 */
+export type TaskWidgetTheme = "blue" | "midnight" | "teal" | "violet";
 
 /** 一张便签的配置（Rust services::task_widget::TaskWidget，存本机 JSON，不同步） */
 export interface TaskWidget {
@@ -3713,8 +3730,22 @@ export interface TaskWidget {
   height: number;
   visible: boolean;
   showDone: boolean;
-  /** 置顶时拖到屏幕边缘自动缩进去（旧配置默认开） */
+  /** 是否开启贴边自动隐藏（配合 edgeSide；未选边时不生效） */
   edgeHide: boolean;
+  /** 固定停靠的边：left / right / top / bottom */
+  edgeSide?: TaskWidgetEdgeSide | null;
+  /** 窗口风格：glass（半透明毛玻璃）/ classic（经典浅色） */
+  style: TaskWidgetStyle;
+  /** 玻璃主题：blue / midnight / teal / violet */
+  theme: TaskWidgetTheme;
+  /** 窗口内容不透明度 0.4 ~ 1.0（默认 1.0，前端 CSS opacity 实现） */
+  opacity: number;
+  /** 是否按内容自动调整窗口大小（满足内容所需的宽高） */
+  autoSize: boolean;
+  /** 是否铺满屏幕工作区高度（满高） */
+  fullHeight: boolean;
+  /** view = page 时的页面状态快照 */
+  page?: TaskWidgetPage | null;
 }
 
 /** 改便签设置：不传的字段不动 */
@@ -3725,6 +3756,13 @@ export interface TaskWidgetPatch {
   layer?: TaskWidgetLayer;
   showDone?: boolean;
   edgeHide?: boolean;
+  edgeSide?: TaskWidgetEdgeSide;
+  style?: TaskWidgetStyle;
+  theme?: TaskWidgetTheme;
+  opacity?: number;
+  autoSize?: boolean;
+  fullHeight?: boolean;
+  page?: TaskWidgetPage;
 }
 
 // ─── AI 导入请求（AI 调 request_import 工具 → 前端弹窗确认） ─────
@@ -3748,4 +3786,71 @@ export interface AiImportOutcome {
   noteIds?: number[];
   errors?: string[];
   message?: string;
+}
+
+// ─── 互联网渠道（Agent-Reach 零依赖原生版） ─────
+
+export interface WebReachParamSpec {
+  name: string;
+  help: string;
+  required: boolean;
+  type: string;
+  default: unknown;
+}
+
+export interface WebReachActionSpec {
+  name: string;
+  help: string;
+  backends: string[];
+  has_live_test: boolean;
+  params: WebReachParamSpec[];
+}
+
+export interface WebReachChannelSpec {
+  name: string;
+  description: string;
+  level: string;
+  note: string;
+  prerequisites_met: boolean;
+  unavailable_reason: string | null;
+  cooldown_remaining_seconds: number | null;
+  actions: WebReachActionSpec[];
+}
+
+export interface WebReachChannelList {
+  schema_version: number;
+  enabled: boolean;
+  web_search_enabled: boolean;
+  channels: WebReachChannelSpec[];
+}
+
+export interface WebReachAttempt {
+  backend: string;
+  result: string;
+  message?: string | null;
+  skipped?: boolean;
+  retry_after_seconds?: number | null;
+}
+
+export interface WebReachErrorInfo {
+  code: string;
+  message: string;
+  hint: string;
+}
+
+export interface WebReachProbeRow {
+  action: string;
+  ok: boolean;
+  backend?: string | null;
+  elapsed_ms?: number;
+  item_count?: number;
+  attempts?: WebReachAttempt[];
+  error?: WebReachErrorInfo | null;
+}
+
+export interface WebReachProbeResult {
+  schema_version: number;
+  ok: boolean;
+  channel: string;
+  results: WebReachProbeRow[];
 }
