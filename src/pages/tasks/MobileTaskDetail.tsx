@@ -35,10 +35,14 @@ const SAVED_TOAST_MS = 2500;
 
 type SaveStatus = "idle" | "dirty" | "saving" | "saved";
 
-// 后端 TaskPriority = 0 | 1 | 2（紧急 / 普通 / 低）
-const PRIORITY_LABELS = ["紧急", "普通", "低"];
-const PRIORITY_TONE = ["bad", "accent", "neutral"] as const;
-const PRIORITY_DOT = ["var(--m-bad)", "var(--m-accent)", "var(--m-ink4)"];
+// 后端 TaskPriority = 0 | 1 | 2；已取消「普通/一般」，1 按不紧急处理
+const PRIORITY_LABELS = ["紧急", "不紧急", "不紧急"];
+const PRIORITY_TONE = ["bad", "neutral", "neutral"] as const;
+const PRIORITY_DOT = ["var(--m-bad)", "var(--m-ink4)", "var(--m-ink4)"];
+const PRIORITY_CHOICES: { value: TaskPriority; label: string }[] = [
+  { value: 0, label: "紧急" },
+  { value: 2, label: "不紧急" },
+];
 
 export function MobileTaskDetail() {
   const navigate = useNavigate();
@@ -287,7 +291,7 @@ export function MobileTaskDetail() {
   const due = describeDueDate(task?.due_date ?? null, isDone);
   const completedSubs = subtasks.filter((s) => s.status === 1).length;
   const category = task?.tag_ids?.[0] != null ? categories.find((c) => c.id === task.tag_ids[0]) : undefined;
-  const priority = task?.priority ?? 1;
+  const priority = task?.priority ?? 2;
   const iconStyle = { color: "var(--m-ink2)" };
 
   return (
@@ -421,7 +425,7 @@ export function MobileTaskDetail() {
           >
             分类
           </MRow>
-          <MRow icon={<Flag size={20} style={iconStyle} />} chevron onClick={() => setPriorityOpen(true)} right={<MTag tone={PRIORITY_TONE[priority] ?? "accent"}>{PRIORITY_LABELS[priority] ?? "普通"}</MTag>}>
+          <MRow icon={<Flag size={20} style={iconStyle} />} chevron onClick={() => setPriorityOpen(true)} right={<MTag tone={PRIORITY_TONE[priority] ?? "neutral"}>{PRIORITY_LABELS[priority] ?? "不紧急"}</MTag>}>
             优先级
           </MRow>
           <MRow
@@ -513,8 +517,8 @@ export function MobileTaskDetail() {
       {/* 优先级 */}
       <MSheet open={priorityOpen} title="优先级" onClose={() => setPriorityOpen(false)}>
         <div className="m-group">
-          {PRIORITY_LABELS.map((label, idx) => (
-            <PickRow key={label} label={label} dot={PRIORITY_DOT[idx]} active={priority === idx} onClick={() => void setPriority(idx as TaskPriority)} />
+          {PRIORITY_CHOICES.map(({ value, label }) => (
+            <PickRow key={value} label={label} dot={PRIORITY_DOT[value]} active={priority === value} onClick={() => void setPriority(value)} />
           ))}
         </div>
       </MSheet>

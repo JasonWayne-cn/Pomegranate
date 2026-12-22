@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Checkbox, Input, Modal, message, theme as antdTheme } from "antd";
-import { Plus } from "lucide-react";
+import { ChevronRight, Plus, AlarmClock } from "lucide-react";
 import { NewTodoButton } from "@/components/NewTodoButton";
-import { TaskDetailModal } from "@/components/tasks/TaskDetailModal";
+import { TaskModal } from "@/components/tasks/TaskModal";
 import { taskApi } from "@/lib/api";
 import { todayYmd } from "@/lib/utils";
 import { useAppStore } from "@/store";
@@ -16,12 +17,13 @@ import type { Task } from "@/types";
  * 组件放在 DailyPanel 左侧下方（与大纲对调位置后移到这里）。
  */
 export function DailyTasksPanel({ date }: { date: string }) {
+  const navigate = useNavigate();
   const { token } = antdTheme.useToken();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [newTitle, setNewTitle] = useState("");
   const [adding, setAdding] = useState(false);
-  /** 查看窗：点击待办标题打开只读详情，不直接切换完成状态 */
+  /** 查看窗：点击待办标题打开只读详情，可在统一弹窗内切换编辑 */
   const [detailTask, setDetailTask] = useState<Task | null>(null);
 
   const load = useCallback(async () => {
@@ -40,9 +42,14 @@ export function DailyTasksPanel({ date }: { date: string }) {
   }, [load]);
 
   // status: 0=未完成 / 1=已完成 / 2=已放弃（放弃的不再计入当日待办）
-  const dueTasks = tasks.filter(
-    (t) => t.status === 0 && t.due_date?.slice(0, 10) === date,
-  );
+  // 时间段任务（start_date ~ due_date）只要覆盖 date，也算当日待办
+  const dueTasks = tasks.filter((t) => {
+    if (t.status !== 0 || !t.due_date) return false;
+    const dueDay = t.due_date.slice(0, 10);
+    if (dueDay === date) return true;
+    const startDay = t.start_date?.slice(0, 10);
+    return !!startDay && startDay <= date && date <= dueDay;
+  });
   const doneTasks = tasks.filter(
     (t) => t.status === 1 && t.completed_at?.slice(0, 10) === date,
   );
@@ -113,8 +120,23 @@ export function DailyTasksPanel({ date }: { date: string }) {
         <span style={{ fontWeight: 600, fontSize: 13 }}>
           {isToday ? "今日待办" : "当日待办"}
         </span>
-        <span style={{ color: token.colorTextTertiary }}>
-          {loading ? "…" : `${doneTasks.length}/${total}`}
+        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ color: token.colorTextTertiary }}>
+            {loading ? "…" : `${doneTasks.length}/${total}`}
+          </span>
+          <button
+            type="button"
+            className="kb-lnk"
+            onClick={() => {
+              const next = new URLSearchParams();
+              next.set("date", date);
+              next.set("taskFilter", "todo");
+              navigate(`/daily?${next.toString()}`);
+            }}
+          >
+            全部待办
+            <ChevronRight size={12} />
+          </button>
         </span>
       </div>
 
@@ -161,11 +183,31 @@ export function DailyTasksPanel({ date }: { date: string }) {
               <span
                 className="cursor-pointer"
                 title="点击查看待办详情"
-                style={{ fontSize: 12, lineHeight: 1.6, wordBreak: "break-word" }}
+                style={{
+                  fontSize: 12,
+                  lineHeight: 1.6,
+                  wordBreak: "break-word",
+                  flex: 1,
+                  minWidth: 0,
+                }}
                 onClick={() => setDetailTask(t)}
               >
                 {t.title}
               </span>
+              {t.due_date?.slice(0, 10) === date && (
+                <span
+                  title="今日到期"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    marginTop: 2,
+                    color: token.colorWarning,
+                    flexShrink: 0,
+                  }}
+                >
+                  <AlarmClock size={12} />
+                </span>
+              )}
             </div>
           ))}
           {doneTasks.map((t) => (
@@ -197,12 +239,16 @@ export function DailyTasksPanel({ date }: { date: string }) {
         </div>
       )}
     </div>
-    <TaskDetailModal
+    <TaskModal
       task={detailTask}
       onClose={() => setDetailTask(null)}
       onToggleStatus={(id) => {
         const t = tasks.find((x) => x.id === id);
         if (t) void toggle(t);
+      }}
+      onChanged={() => {
+        useAppStore.getState().bumpTasksListRefresh();
+        void load();
       }}
     />
     </>

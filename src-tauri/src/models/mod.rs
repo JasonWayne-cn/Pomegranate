@@ -1391,14 +1391,23 @@ pub struct TaskLinkInput {
 pub struct TaskQuery {
     /// Some(0) = 只看未完成, Some(1) = 只看已完成, None = 全部
     pub status: Option<i32>,
+    /// 多状态筛选（与 `status` 二选一；非空时优先）
+    #[serde(default)]
+    pub statuses: Option<Vec<i32>>,
     /// 关键词（标题 / 描述 LIKE）
     pub keyword: Option<String>,
     /// 某个优先级
     pub priority: Option<i32>,
     /// 某个标签（v108 起标签即原分类；筛选含其所有子孙标签）
     pub tag_id: Option<i64>,
+    /// 多个标签（含各自子孙标签；与 `tag_id` 二选一，非空时优先）
+    #[serde(default)]
+    pub tag_ids: Option<Vec<i64>>,
     /// 只看归属该项目（tags.id，kind='project'）的任务
     pub project_id: Option<i64>,
+    /// 多个项目（与 `project_id` 二选一，非空时优先）
+    #[serde(default)]
+    pub project_ids: Option<Vec<i64>>,
     /// true 时只返回没有任何标签的任务（"未分类"虚拟分类）
     pub untagged: Option<bool>,
     /// 日记页「当天待办」：'YYYY-MM-DD'，只返回截止在这天或在这天完成的待办（不含已放弃）

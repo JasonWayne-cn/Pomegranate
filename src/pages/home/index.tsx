@@ -91,7 +91,7 @@ import type {
   NotesOnDay,
 } from "@/types";
 import { SubtaskList } from "@/components/tasks/SubtaskList";
-import { TaskDetailModal } from "@/components/tasks/TaskDetailModal";
+import { TaskModal } from "@/components/tasks/TaskModal";
 import { CreateTaskModal } from "@/components/tasks/CreateTaskModal";
 import {
   escapeHtml,
@@ -253,10 +253,8 @@ function DesktopHomePage() {
   /** 热力图点开的那天 */
   const [dayPick, setDayPick] = useState<{ date: string; rect: DOMRect } | null>(null);
   const [dayNotes, setDayNotes] = useState<NotesOnDay | null>(null);
-  /** 待办详情弹窗 */
+  /** 待办统一弹窗（详情/编辑同窗） */
   const [taskDetail, setTaskDetail] = useState<Task | null>(null);
-  /** 编辑弹窗（详情 Modal 点「编辑」时打开）*/
-  const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [expandedTodoIds, setExpandedTodoIds] = useState<Set<number>>(new Set());
 
   // 待办 / 笔记卡片内容区高度 → 能放几行（随高度档位 / 窗口自适应）
@@ -1494,12 +1492,15 @@ function DesktopHomePage() {
         </DndContext>
       </div>
 
-      {/* 待办详情弹窗 — 只读视图 + 标记完成 + 子任务 + 编辑入口 */}
-      <TaskDetailModal
+      {/* 待办统一弹窗：默认只读详情，点「编辑」同窗切换为待办编辑 */}
+      <TaskModal
         task={taskDetail}
         onClose={() => setTaskDetail(null)}
         onToggleStatus={(id) => void handleToggleTask(id)}
-        onEdit={(t) => setEditingTask(t)}
+        onChanged={() => {
+          refreshTaskStats();
+          void loadDashboard();
+        }}
       />
       {/* 待办快速添加里粘了截图 → 完整新建弹窗（带上已打的字） */}
       <CreateTaskModal
@@ -1515,17 +1516,6 @@ function DesktopHomePage() {
           void loadDashboard();
         }}
       />
-      {/* 详情 Modal 点「编辑」→ CreateTaskModal 编辑态；保存后重拉首页数据 */}
-      <CreateTaskModal
-        open={!!editingTask}
-        editing={editingTask}
-        onClose={() => setEditingTask(null)}
-        onSaved={() => {
-          setEditingTask(null);
-          void loadDashboard();
-        }}
-      />
-
       {/* 最近笔记右键菜单 */}
       <ContextMenuOverlay
         open={!!noteCtx.state.payload}

@@ -29,7 +29,6 @@ import { todayYmd } from "@/lib/utils";
 import { MicButton } from "@/components/MicButton";
 import { TiptapEditor } from "@/components/editor";
 import { EditorOutline } from "@/components/editor/EditorOutline";
-import { TaskQuickQueries } from "@/components/tasks/TaskQuickQueries";
 import { DesktopTasksPage, type SmartFilter } from "@/pages/tasks";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { useAppStore } from "@/store";
@@ -76,7 +75,13 @@ function DesktopDailyPage() {
   /** 待办查询（来自右侧待办查询下拉）：有参数时用待办右侧内容区替换日记编辑区 */
   const taskFilterParam = searchParams.get("taskFilter");
   const taskCategoryParam = searchParams.get("taskCategory");
-  const embeddedTaskView = taskFilterParam != null || taskCategoryParam != null;
+  const taskProjectParam = searchParams.get("taskProject");
+  const taskArchiveParam = searchParams.get("taskArchive");
+  const embeddedTaskView =
+    taskFilterParam != null ||
+    taskCategoryParam != null ||
+    taskProjectParam != null ||
+    taskArchiveParam != null;
 
   useEffect(() => {
     if (!urlDate) {
@@ -566,7 +571,10 @@ function DesktopDailyPage() {
         ref={editorBodyRef}
         data-tasks="on"
         style={{
-          gridTemplateColumns: "minmax(0, 1fr) 260px",
+          gridTemplateColumns:
+            embeddedTaskView || !outlineVisible
+              ? "minmax(0, 1fr)"
+              : "minmax(0, 1fr) 260px",
           ...(embeddedTaskView
             ? { overflow: "hidden", gridTemplateRows: "minmax(0, 1fr)" }
             : {}),
@@ -585,10 +593,14 @@ function DesktopDailyPage() {
               embedded
               embeddedFilter={(taskFilterParam ?? "todo") as SmartFilter}
               embeddedCategory={taskCategoryParam}
+              embeddedProject={taskProjectParam}
+              embeddedArchive={taskArchiveParam}
               onExitEmbedded={() => {
                 const next = new URLSearchParams(searchParams);
                 next.delete("taskFilter");
                 next.delete("taskCategory");
+                next.delete("taskProject");
+                next.delete("taskArchive");
                 navigate(
                   `/daily${next.toString() ? `?${next.toString()}` : ""}`,
                 );
@@ -689,38 +701,19 @@ function DesktopDailyPage() {
         </div>
         )}
 
-        {/* 右侧栏：大纲 + 待办查询条件 */}
+        {/* 右侧栏：仅大纲（待办查询条件已从日记页移除） */}
+        {!embeddedTaskView && outlineVisible && (
         <aside
           className="editor-outline-aside"
           style={{ display: "flex", flexDirection: "column", gap: 12 }}
         >
-          {outlineVisible && !embeddedTaskView && (
-            <EditorOutline
-              editor={editorInstance}
-              scrollRoot={editorBodyRef.current}
-              onHide={toggleOutline}
-            />
-          )}
-          <div
-            style={{
-              border: `1px solid ${token.colorBorderSecondary}`,
-              borderRadius: 8,
-              background: token.colorBgContainer,
-              padding: 12,
-            }}
-          >
-            <div
-              style={{
-                fontWeight: 600,
-                fontSize: 13,
-                marginBottom: 6,
-              }}
-            >
-              待办查询
-            </div>
-            <TaskQuickQueries />
-          </div>
+          <EditorOutline
+            editor={editorInstance}
+            scrollRoot={editorBodyRef.current}
+            onHide={toggleOutline}
+          />
         </aside>
+        )}
       </div>
 
       {/* 链接状态条：与文档编辑器同款（底部通栏状态栏），常驻页面底部不随正文滚动。

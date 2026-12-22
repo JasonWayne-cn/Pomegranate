@@ -144,7 +144,7 @@ export function SubtaskList({
     try {
       const newId = await taskApi.create({
         title,
-        priority: 1,
+        priority: 2,
         parent_task_id: parentTaskId,
       });
       if (drafts.length > 0) {

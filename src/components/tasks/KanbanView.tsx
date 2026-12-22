@@ -1,13 +1,17 @@
-import { useEffect, useState } from "react";
-import { theme as antdTheme, App as AntdApp, Segmented } from "antd";
+import { useState } from "react";
+import { theme as antdTheme, App as AntdApp } from "antd";
 import { Plus } from "lucide-react";
-import type { KanbanStage, Task, TaskPriority } from "@/types";
+import type { Project, Tag, Task, TaskPriority } from "@/types";
 import { taskApi } from "@/lib/api";
 import { useKanbanOrder } from "@/lib/useKanbanOrder";
 import { TaskCard } from "./TaskCard";
 
 interface Props {
   tasks: Task[];
+  /** 项目映射（卡片展示项目用） */
+  projectMap?: Map<number, Project>;
+  /** 标签映射（卡片展示标签用） */
+  tagMap?: Map<number, Tag>;
   onRefresh: () => void;
   onEdit: (t: Task) => void;
   onNew: (presetPriority?: TaskPriority) => void;
@@ -16,20 +20,16 @@ interface Props {
 /**
  * 看板视图。
  *
- * v1.11 起支持两种分列模式（顶部 Segmented 切换，localStorage 记住偏好）：
- * - `workflow`（默认）：按工作流阶段（待办/进行中/已完成）分列 —— 经典 Trello 风格
- *   拖到 `done` 列会同步标记 status=1，反之拖回 `todo`/`doing` 取消完成状态
- * - `priority`：按紧急度（紧急/一般/不急）分列 —— 用于一次性分流大批待办
+ * 按项目分列（每个项目一列 + 「无项目」列）；跨列拖动即修改任务归属项目
+ * （拖到「无项目」清空 project_id）。卡片上展示任务标签。
  *
  * 列内排序与置顶（useKanbanOrder，存 app_config 的 `tasks.kanbanOrder`）：
  * - 拖卡片到列内任意位置即可调整上下顺序；跨列拖动会同时改归属并落在松手的位置
  * - 卡片右上角图钉可置顶，置顶条目固定排在列首，可以多条，置顶条目之间也能拖动排序
  * - 从没手动排过的卡片保持原来的 `updated_at DESC` 自然顺序，排在置顶区之下
  */
-type KanbanMode = "workflow" | "priority";
-
-const MODE_STORAGE_KEY = "tasks.kanbanMode";
 const ORDER_CONFIG_KEY = "tasks.kanbanOrder";
+const NO_PROJECT_KEY = "__none";
 
 interface ColDef {
   key: string;
@@ -51,21 +51,20 @@ interface DropTarget {
   index: number;
 }
 
-export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
+export function KanbanView({
+  tasks,
+  projectMap,
+  tagMap,
+  onRefresh,
+  onEdit,
+  onNew,
+}: Props) {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
   const [draggingId, setDraggingId] = useState<number | null>(null);
   const [hoverCol, setHoverCol] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
-  const [mode, setMode] = useState<KanbanMode>(() => {
-    const raw = localStorage.getItem(MODE_STORAGE_KEY);
-    return raw === "priority" ? "priority" : "workflow";
-  });
   const { isPinned, togglePin, sortItems, moveItem } = useKanbanOrder(ORDER_CONFIG_KEY);
-
-  useEffect(() => {
-    localStorage.setItem(MODE_STORAGE_KEY, mode);
-  }, [mode]);
 
   function clearDrag() {
     setDraggingId(null);
@@ -86,7 +85,14 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
     }
   }
 
-  /** 通用 drop：先按 mode 改归属（跨列时），再把卡片放到落点位置 */
+  /** 任务归列用的项目 id：不在当前项目表里的按「无项目」处理 */
+  function projectIdOf(t: Task): number | null {
+    return t.project_id != null && projectMap?.has(t.project_id)
+      ? t.project_id
+      : null;
+  }
+
+  /** 通用 drop：跨列时改任务归属项目，再把卡片放到落点位置 */
   async function handleDrop(e: React.DragEvent, col: ColDef) {
     e.preventDefault();
     const index = dropTarget?.col === col.key ? dropTarget.index : col.items.length;
@@ -99,15 +105,16 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
 
     try {
       let changed = false;
-      if (mode === "workflow") {
-        if (task.kanban_stage !== col.key) {
-          await taskApi.setKanbanStage(id, col.key as KanbanStage);
+      const oldProject = projectIdOf(task);
+      if (col.key === NO_PROJECT_KEY) {
+        if (task.project_id != null) {
+          await taskApi.update(id, { clear_project_id: true });
           changed = true;
         }
       } else {
-        const priority = Number(col.key) as TaskPriority;
-        if (task.priority !== priority) {
-          await taskApi.update(id, { priority });
+        const destProject = Number(col.key);
+        if (oldProject !== destProject) {
+          await taskApi.update(id, { project_id: destProject });
           changed = true;
         }
       }
@@ -118,102 +125,40 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
     }
   }
 
-  const modeSwitcher = (
-    <div className="flex justify-end mb-2">
-      <Segmented
-        size="small"
-        value={mode}
-        onChange={(v) => setMode(v as KanbanMode)}
-        options={[
-          { label: "工作流", value: "workflow" },
-          { label: "紧急度", value: "priority" },
-        ]}
-      />
-    </div>
-  );
-
   const byId = (t: Task) => t.id;
-  let cols: ColDef[];
-  if (mode === "workflow") {
-    const stageCols: { key: KanbanStage; title: string; bg: string; border: string; color: string }[] = [
-      {
-        key: "todo",
-        title: "待办",
-        bg: token.colorFillSecondary,
-        border: token.colorBorderSecondary,
-        color: token.colorTextSecondary,
-      },
-      {
-        key: "doing",
-        title: "进行中",
-        bg: token.colorPrimaryBg,
-        border: token.colorPrimaryBorder,
-        color: token.colorPrimary,
-      },
-      {
-        key: "done",
-        title: "已完成",
-        bg: token.colorSuccessBg,
-        border: token.colorSuccessBorder,
-        color: token.colorSuccess,
-      },
-    ];
-    cols = stageCols.map((c) => ({
-      ...c,
+  const projects = projectMap ? [...projectMap.values()] : [];
+  const cols: ColDef[] = [
+    ...projects.map((p) => ({
+      key: String(p.id),
+      title: p.name,
+      bg: token.colorFillSecondary,
+      border: token.colorBorderSecondary,
+      color: p.color ?? token.colorTextSecondary,
       items: sortItems(
-        tasks.filter((t) => t.kanban_stage === c.key),
+        tasks.filter((t) => projectIdOf(t) === p.id),
         byId,
       ),
-      // 新建按钮：仅在 todo / doing 列显示——把任务直接建进 done 列没意义
-      onNewClick: c.key !== "done" ? () => onNew() : undefined,
+      onNewClick: () => onNew(),
       newTitle: "新建待办",
-      emptyText:
-        c.key === "todo"
-          ? "拖任务到此，或点 + 新建"
-          : c.key === "doing"
-            ? "拖任务到此开始处理"
-            : "完成的任务会移入此列",
-      hoverText: `松开鼠标移入「${c.title}」`,
-    }));
-  } else {
-    // priority 模式（v1.10 之前的行为，保留兼容）
-    const prioCols: { key: TaskPriority; title: string; bg: string; border: string; color: string }[] = [
-      {
-        key: 0,
-        title: "紧急",
-        bg: token.colorErrorBg,
-        border: token.colorErrorBorder,
-        color: token.colorError,
-      },
-      {
-        key: 1,
-        title: "一般",
-        bg: token.colorPrimaryBg,
-        border: token.colorPrimaryBorder,
-        color: token.colorPrimary,
-      },
-      {
-        key: 2,
-        title: "不急",
-        bg: token.colorFillSecondary,
-        border: token.colorBorderSecondary,
-        color: token.colorTextSecondary,
-      },
-    ];
-    const activeTasks = tasks.filter((t) => t.status === 0);
-    cols = prioCols.map((c) => ({
-      ...c,
-      key: String(c.key),
+      emptyText: "拖任务到此，或点 + 新建",
+      hoverText: `松开鼠标移入「${p.name}」`,
+    })),
+    {
+      key: NO_PROJECT_KEY,
+      title: "无项目",
+      bg: token.colorFillSecondary,
+      border: token.colorBorderSecondary,
+      color: token.colorTextTertiary,
       items: sortItems(
-        activeTasks.filter((t) => t.priority === c.key),
+        tasks.filter((t) => projectIdOf(t) === null),
         byId,
       ),
-      onNewClick: () => onNew(c.key),
-      newTitle: `新建${c.title}任务`,
+      onNewClick: () => onNew(),
+      newTitle: "新建待办",
       emptyText: "拖任务到此，或点 + 新建",
-      hoverText: "松开鼠标把任务改为此紧急度",
-    }));
-  }
+      hoverText: "松开鼠标移入「无项目」",
+    },
+  ];
 
   /** 落点指示线 */
   const dropLine = (col: ColDef) => (
@@ -222,8 +167,13 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
 
   return (
     <div>
-      {modeSwitcher}
-      <div className="grid grid-cols-3 gap-3">
+      <div className="overflow-x-auto pb-2">
+      <div
+        className="grid gap-3 items-stretch"
+        style={{
+          gridTemplateColumns: `repeat(${Math.max(1, Math.ceil(cols.length / 2))}, minmax(240px, 1fr))`,
+        }}
+      >
         {cols.map((col) => {
           const isHover = hoverCol === col.key;
           const lineAt = draggingId !== null && dropTarget?.col === col.key ? dropTarget.index : -1;
@@ -238,7 +188,7 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
                 ["--kb-tint" as string]: col.bg,
                 borderColor: isHover ? col.color : col.border,
                 borderWidth: isHover ? 1.5 : 1,
-                minHeight: 300,
+                minHeight: 260,
               }}
               onDragOver={(e) => {
                 // 卡片自己的 onDragOver 会 stopPropagation；冒泡到这里说明在列的空白处 → 落到列尾
@@ -264,10 +214,15 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
               >
                 <div className="flex items-center gap-1.5 text-xs font-semibold">
                   <span
-                    className="inline-block rounded-full"
-                    style={{ width: 6, height: 6, background: col.color }}
+                    className="inline-block"
+                    style={{
+                      width: 8,
+                      height: 8,
+                      borderRadius: col.key === NO_PROJECT_KEY ? 999 : 3,
+                      background: col.color,
+                    }}
                   />
-                  <span style={{ color: col.color }}>{col.title}</span>
+                  <span className="truncate" style={{ color: col.color }}>{col.title}</span>
                   <span
                     className="text-[10px] px-1.5 py-0.5 rounded"
                     style={{
@@ -324,6 +279,13 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
                         >
                           <TaskCard
                             task={t}
+                            tags={
+                              t.tag_ids && t.tag_ids.length > 0
+                                ? t.tag_ids
+                                    .map((id) => tagMap?.get(id))
+                                    .filter((x): x is Tag => !!x)
+                                : undefined
+                            }
                             onToggle={handleToggle}
                             onClick={onEdit}
                             onDragStart={(task) => setDraggingId(task.id)}
@@ -341,6 +303,7 @@ export function KanbanView({ tasks, onRefresh, onEdit, onNew }: Props) {
             </div>
           );
         })}
+      </div>
       </div>
     </div>
   );

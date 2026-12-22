@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   App as AntdApp,
-  Modal,
   Button,
   Tag,
   Typography,
@@ -11,16 +10,17 @@ import {
 import { Star, Edit3, NotebookText, Link as LinkIcon } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Project, Tag as TagItem, Task } from "@/types";
-import { projectApi, tagApi } from "@/lib/api";
+import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { taskTimeLines } from "@/lib/taskTimestamps";
 import { describeRepeat } from "@/lib/taskRepeat";
 import { CopyButton } from "@/components/ui/CopyButton";
 import { DraggableModalContent } from "@/components/ui/DraggableModalContent";
+import { ModalShell } from "@/components/ui/ModalShell";
 import { TaskLinkFileItem } from "./TaskLinkFileItem";
 
-const { Text, Paragraph } = Typography;
+const { Paragraph } = Typography;
 
-const PRIORITY_LABEL: Record<number, string> = { 0: "紧急", 1: "一般", 2: "不急" };
+const PRIORITY_LABEL: Record<number, string> = { 0: "紧急", 2: "不紧急" };
 
 const REMIND_LABELS: Record<number, string> = {
   0: "准时提醒",
@@ -38,6 +38,8 @@ function remindLabel(v: number | null): string {
 }
 
 interface Props {
+  /** 只渲染内容与底部按钮区（由统一 TaskModal 提供外壳） */
+  bare?: boolean;
   /** 当前查看的任务；为 null 时 Modal 关闭 */
   task: Task | null;
   onClose: () => void;
@@ -48,23 +50,27 @@ interface Props {
    * 未传时不渲染编辑按钮。
    */
   onEdit?: (task: Task) => void;
+  /** 放弃 / 恢复后触发，由父级负责刷新列表 */
+  onChanged?: () => void;
 }
 
 /**
  * 任务详情 Modal（只读视图）
  * - 首页今日待办、/tasks 列表点击行均使用此组件
  * - 布局与任务编辑弹窗（CreateTaskModal）保持一致：标题行含开始/结束日期，
- *   随后是描述、紧急度/重要性/标签/项目、循环执行/是否提醒/提醒时间、关联
+ *   随后是描述、紧急度/重要性/标签/项目、重复执行/是否提醒/截止时间、关联
  * - 所有信息只读，不提供输入框；编辑走「编辑」按钮进 CreateTaskModal
  */
 export function TaskDetailModal({
+  bare,
   task,
   onClose,
   onToggleStatus,
   onEdit,
+  onChanged,
 }: Props) {
   const { token } = antdTheme.useToken();
-  const { message } = AntdApp.useApp();
+  const { message, modal } = AntdApp.useApp();
   const navigate = useNavigate();
   const openTaskId = task?.id ?? null;
 
@@ -97,11 +103,7 @@ export function TaskDetailModal({
     : [];
 
   const priorityColor =
-    task?.priority === 0
-      ? token.colorError
-      : task?.priority === 1
-        ? token.colorPrimary
-        : token.colorTextQuaternary;
+    task?.priority === 0 ? token.colorError : token.colorTextQuaternary;
 
   const labelStyle = { fontSize: 11, color: token.colorTextSecondary, marginBottom: 4 };
   const valueStyle = {
@@ -123,14 +125,19 @@ export function TaskDetailModal({
   const repeatText = task ? describeRepeat(task) : "";
 
   return (
-    <Modal
+    <ModalShell
+      bare={bare}
       open={task !== null}
       onCancel={onClose}
       title="待办详情"
-      width={820}
-      // 标题栏可拖拽移动弹窗；切换查看的任务时重置回初始位置
-      modalRender={(node) => (
-        <DraggableModalContent resetKey={openTaskId}>
+      width={656}
+      centered
+      // 标题栏可拖拽移动弹窗；与待办编辑窗共享同一位置
+      modalRender={(node: React.ReactNode) => (
+        <DraggableModalContent
+          resetKey={openTaskId}
+          positionKey={openTaskId != null ? `task-modal-${openTaskId}` : undefined}
+        >
           {node}
         </DraggableModalContent>
       )}
@@ -138,34 +145,82 @@ export function TaskDetailModal({
         body: { maxHeight: "calc(100vh - 240px)", overflowY: "auto", paddingRight: 12 },
       }}
       footer={
-        <div className="flex justify-between items-center gap-2">
-          <div>
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <div />
+          {/* 中间：放弃 / 恢复 + 标记完成 */}
+          <div className="flex gap-2 justify-center">
+            {task?.status === 2 ? (
+              <Button
+                type="primary"
+                onClick={async () => {
+                  if (!task) return;
+                  try {
+                    await taskApi.restoreAbandoned(task.id);
+                    message.success("已恢复为未完成");
+                    onChanged?.();
+                    onClose();
+                  } catch (e) {
+                    message.error(`恢复失败：${e}`);
+                  }
+                }}
+              >
+                恢复为未完成
+              </Button>
+            ) : (
+              <>
+                <Button
+                  danger
+                  onClick={() => {
+                    if (!task) return;
+                    const t = task;
+                    modal.confirm({
+                      title: "放弃该任务？",
+                      content: `「${t.title}」将标记为已放弃，不再进入待办列表与提醒，可在「已放弃」中恢复。`,
+                      okText: "放弃",
+                      okButtonProps: { danger: true },
+                      cancelText: "取消",
+                      onOk: async () => {
+                        try {
+                          await taskApi.abandon(t.id);
+                          message.success("已放弃任务");
+                          onChanged?.();
+                          onClose();
+                        } catch (e) {
+                          message.error(`放弃失败：${e}`);
+                        }
+                      },
+                    });
+                  }}
+                >
+                  放弃任务
+                </Button>
+                <Button
+                  type="primary"
+                  onClick={() => {
+                    if (task) {
+                      onToggleStatus(task.id);
+                    }
+                    onClose();
+                  }}
+                >
+                  {task?.status === 1 ? "重新开启" : "标记完成"}
+                </Button>
+              </>
+            )}
+          </div>
+          {/* 右侧：编辑在关闭前面 */}
+          <div className="flex gap-2 justify-end">
             {onEdit && task && (
               <Button
                 icon={<Edit3 size={13} />}
                 onClick={() => {
-                  const t = task;
-                  onClose();
-                  onEdit(t);
+                  onEdit(task);
                 }}
               >
                 编辑
               </Button>
             )}
-          </div>
-          <div className="flex gap-2">
             <Button onClick={onClose}>关闭</Button>
-            <Button
-              type="primary"
-              onClick={() => {
-                if (task) {
-                  onToggleStatus(task.id);
-                }
-                onClose();
-              }}
-            >
-              {task?.status === 1 ? "重新开启" : "标记完成"}
-            </Button>
           </div>
         </div>
       }
@@ -200,19 +255,42 @@ export function TaskDetailModal({
                     fill={token.colorWarning}
                   />
                 )}
-                <Tag color={task.status === 0 ? "processing" : "success"} style={{ marginInlineEnd: 0 }}>
-                  {task.status === 0 ? "未完成" : "已完成"}
+                <Tag
+                  color={
+                    task.status === 2
+                      ? "default"
+                      : task.status === 1
+                        ? "success"
+                        : "processing"
+                  }
+                  style={{ marginInlineEnd: 0 }}
+                >
+                  {task.status === 2
+                    ? "已放弃"
+                    : task.status === 1
+                      ? "已完成"
+                      : "未完成"}
                 </Tag>
+                {taskTimeLines(task, true)
+                  .filter((line) => line.label !== "创建")
+                  .map((line) => (
+                    <span
+                      key={line.label}
+                      style={{ fontSize: 11, color: token.colorTextTertiary }}
+                    >
+                      {line.label}于 {line.value}
+                    </span>
+                  ))}
               </div>
             </div>
 
-            <div className="w-[150px] shrink-0 min-w-0">
+            <div className="w-[124px] shrink-0 min-w-0">
               <div style={labelStyle}>开始日期</div>
               <div style={task.start_date ? valueStyle : mutedValueStyle}>
                 {task.start_date ?? "—"}
               </div>
             </div>
-            <div className="w-[150px] shrink-0 min-w-0">
+            <div className="w-[124px] shrink-0 min-w-0">
               <div style={labelStyle}>结束日期</div>
               <div style={dueDatePart ? valueStyle : mutedValueStyle}>
                 {dueDatePart ?? "—"}
@@ -220,39 +298,52 @@ export function TaskDetailModal({
             </div>
           </div>
 
-          {/* 描述 */}
-          <div>
-            <div
-              className="flex items-center justify-between"
-              style={labelStyle}
-            >
-              <span>描述（可选）</span>
-              {task.description?.trim() && (
-                <CopyButton text={task.description} title="复制描述" />
-              )}
+          {/* 描述 + 截止时间（时间）：描述在左，截止时间在右 */}
+          <div className="flex items-start gap-3">
+            <div className="flex-1 min-w-0">
+              <div
+                className="flex items-center justify-between"
+                style={labelStyle}
+              >
+                <span>描述（可选）</span>
+                {task.description?.trim() && (
+                  <CopyButton text={task.description} title="复制描述" />
+                )}
+              </div>
+              <Paragraph
+                style={{
+                  marginTop: 0,
+                  marginBottom: 0,
+                  minHeight: 44,
+                  padding: "6px 11px",
+                  border: `1px solid ${token.colorBorder}`,
+                  borderRadius: 6,
+                  fontSize: 13,
+                  whiteSpace: "pre-wrap",
+                  overflowWrap: "anywhere",
+                  background: token.colorFillQuaternary,
+                  color: task.description?.trim()
+                    ? token.colorText
+                    : token.colorTextQuaternary,
+                }}
+              >
+                {task.description?.trim() || "暂无备注"}
+              </Paragraph>
             </div>
-            <Paragraph
-              style={{
-                marginTop: 0,
-                marginBottom: 0,
-                minHeight: 44,
-                padding: "6px 11px",
-                border: `1px solid ${token.colorBorder}`,
-                borderRadius: 6,
-                fontSize: 13,
-                whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-                background: token.colorFillQuaternary,
-                color: task.description?.trim()
-                  ? token.colorText
-                  : token.colorTextQuaternary,
-              }}
-            >
-              {task.description?.trim() || "暂无备注"}
-            </Paragraph>
+            <div className="shrink-0 flex flex-col items-end">
+              <div style={{ ...labelStyle, textAlign: "right" }}>截止时间</div>
+              <div
+                style={{
+                  ...(dueTimePart ? valueStyle : mutedValueStyle),
+                  justifyContent: "flex-end",
+                }}
+              >
+                {dueTimePart ?? "—"}
+              </div>
+            </div>
           </div>
 
-          {/* 紧急度 + 重要性 + 标签 + 项目：同一行（对齐编辑弹窗） */}
+          {/* 紧急度 + 重要性 + 重复执行 + 是否提醒：同一行（对齐编辑弹窗） */}
           <div className="flex items-start gap-3">
             <div className="shrink-0">
               <div style={labelStyle}>紧急度</div>
@@ -261,22 +352,46 @@ export function TaskDetailModal({
                   className="inline-block w-2 h-2 rounded-full"
                   style={{ background: priorityColor }}
                 />
-                {PRIORITY_LABEL[task.priority] ?? "一般"}
+                {PRIORITY_LABEL[task.priority] ?? "不紧急"}
               </div>
             </div>
             <div className="shrink-0">
               <div style={labelStyle}>重要性</div>
-              <div
-                style={{
-                  ...valueStyle,
-                  color: task.important ? token.colorWarning : token.colorTextSecondary,
-                }}
-              >
-                {task.important ? "重要" : "一般"}
+              <div style={valueStyle}>
+                <span
+                  className="inline-block w-2 h-2 rounded-full"
+                  style={{
+                    background: task.important
+                      ? token.colorWarning
+                      : token.colorTextQuaternary,
+                  }}
+                />
+                {task.important ? "重要" : "不重要"}
               </div>
             </div>
+            <div className="shrink-0 flex flex-col items-end">
+              <div style={{ ...labelStyle, textAlign: "right" }}>重复执行</div>
+              <div
+                style={{
+                  ...(repeatText ? valueStyle : mutedValueStyle),
+                  justifyContent: "flex-end",
+                }}
+              >
+                {repeatText || "不重复"}
+              </div>
+            </div>
+            <div className="shrink-0 ml-auto w-[130px]">
+              <div style={{ ...labelStyle, textAlign: "right" }}>是否提醒</div>
+              <div style={{ ...valueStyle, justifyContent: "flex-end" }}>
+                {remindLabel(task.remind_before_minutes)}
+              </div>
+            </div>
+          </div>
+
+          {/* 标签 + 项目：同一行（对齐编辑弹窗） */}
+          <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0">
-              <div style={labelStyle}>标签（可选，可多选）</div>
+              <div style={labelStyle}>标签（可选）</div>
               <div style={{ ...valueStyle, flexWrap: "wrap" }}>
                 {taskTags.length > 0 ? (
                   taskTags.map((t) => (
@@ -309,7 +424,7 @@ export function TaskDetailModal({
               </div>
             </div>
             <div className="flex-1 min-w-0">
-              <div style={labelStyle}>项目（可选，配合甘特图）</div>
+              <div style={labelStyle}>项目（可选）</div>
               <div style={project ? valueStyle : mutedValueStyle}>
                 {project ? (
                   <>
@@ -327,26 +442,6 @@ export function TaskDetailModal({
                 ) : (
                   "无项目"
                 )}
-              </div>
-            </div>
-          </div>
-
-          {/* 循环执行 + 是否提醒 + 提醒时间：同一行（对齐编辑弹窗） */}
-          <div className="flex items-start gap-3">
-            <div className="flex-1 min-w-0">
-              <div style={labelStyle}>循环执行</div>
-              <div style={repeatText ? valueStyle : mutedValueStyle}>
-                {repeatText || "不重复"}
-              </div>
-            </div>
-            <div className="shrink-0 w-[150px]">
-              <div style={labelStyle}>是否提醒</div>
-              <div style={valueStyle}>{remindLabel(task.remind_before_minutes)}</div>
-            </div>
-            <div className="flex-1 min-w-0">
-              <div style={labelStyle}>提醒时间</div>
-              <div style={dueTimePart ? valueStyle : mutedValueStyle}>
-                {dueTimePart ?? "—"}
               </div>
             </div>
           </div>
@@ -394,30 +489,8 @@ export function TaskDetailModal({
             )}
           </div>
 
-          {/* 创建 / 完成时间 */}
-          {taskTimeLines(task, true).length > 0 && (
-            <div
-              style={{
-                paddingTop: 10,
-                borderTop: `1px solid ${token.colorBorderSecondary}`,
-                display: "flex",
-                gap: 16,
-                flexWrap: "wrap",
-              }}
-            >
-              {taskTimeLines(task, true).map((line) => (
-                <Text
-                  key={line.label}
-                  type="secondary"
-                  style={{ fontSize: 12 }}
-                >
-                  {line.label}于 {line.value}
-                </Text>
-              ))}
-            </div>
-          )}
         </div>
       )}
-    </Modal>
+    </ModalShell>
   );
 }

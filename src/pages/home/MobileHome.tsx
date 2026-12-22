@@ -471,8 +471,8 @@ function TaskRow({ task, category, onChanged, onOpen }: { task: Task; category?:
       </div>
       <span
         className="m-dot"
-        style={{ background: task.priority === 0 ? "var(--m-bad)" : task.priority === 2 ? "var(--m-ink4)" : "var(--m-accent)" }}
-        aria-label={task.priority === 0 ? "紧急" : task.priority === 2 ? "低" : "普通"}
+        style={{ background: task.priority === 0 ? "var(--m-bad)" : "var(--m-ink4)" }}
+        aria-label={task.priority === 0 ? "紧急" : "不紧急"}
       />
     </div>
   );

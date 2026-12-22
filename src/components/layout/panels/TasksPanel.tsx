@@ -40,7 +40,7 @@ import {
  *
  * 维度：
  *   智能  : 进行中 / 逾期 / 今天 / 本周 / 无日期
- *   优先级: 紧急 / 普通 / 低
+ *   优先级: 紧急 / 不紧急
  *   归档  : 已完成
  *
  * 计数策略：拉一次 taskApi.list({status:0}) 拿所有未完成任务，本地派生
@@ -61,7 +61,6 @@ type FilterKey =
   | "week"
   | "no-date"
   | "urgent"
-  | "normal"
   | "low"
   | "recurring"
   | "linked"
@@ -86,14 +85,12 @@ function deriveCounts(todoTasks: Task[]): Record<FilterKey, number> {
   let week = 0;
   let noDate = 0;
   let urgent = 0;
-  let normal = 0;
   let low = 0;
   let recurring = 0;
   let linked = 0;
   for (const t of todoTasks) {
     if (t.priority === 0) urgent++;
-    else if (t.priority === 1) normal++;
-    else if (t.priority === 2) low++;
+    else low++;
     if (t.repeat_kind && t.repeat_kind !== "none") recurring++;
     if (t.links && t.links.length > 0) linked++;
     const day = dueDay(t);
@@ -114,7 +111,6 @@ function deriveCounts(todoTasks: Task[]): Record<FilterKey, number> {
     week,
     "no-date": noDate,
     urgent,
-    normal,
     low,
     recurring,
     linked,
@@ -395,7 +391,7 @@ export function TasksPanel() {
         <SmartRow
           active={currentFilter === "todo"}
           icon={<ListChecks size={14} />}
-          label="全部任务"
+          label="待办"
           count={counts.todo}
           onClick={() => goTo("todo")}
           token={token}
@@ -446,17 +442,9 @@ export function TasksPanel() {
           token={token}
         />
         <SmartRow
-          active={currentFilter === "normal"}
-          icon={<Circle size={14} fill={token.colorPrimary} stroke="none" />}
-          label="普通"
-          count={counts.normal}
-          onClick={() => goTo("normal")}
-          token={token}
-        />
-        <SmartRow
           active={currentFilter === "low"}
           icon={<Circle size={14} fill={token.colorTextQuaternary} stroke="none" />}
-          label="低"
+          label="不紧急"
           count={counts.low}
           onClick={() => goTo("low")}
           token={token}

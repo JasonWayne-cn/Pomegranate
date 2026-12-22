@@ -477,7 +477,11 @@ function TaskRow({
         aria-label={`${isDone ? "取消完成" : "完成"}：${task.title}`}
         style={{ marginTop: 1 }}
       />
-      <div className="min-w-0 flex-1">
+      <div
+        className="min-w-0 flex-1"
+        style={{ cursor: "pointer" }}
+        onClick={() => onOpen(`/tasks?taskId=${task.id}`)}
+      >
         <div
           style={{
             lineHeight: 1.45,

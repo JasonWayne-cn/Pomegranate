@@ -1,12 +1,14 @@
 import { useState } from "react";
 import { theme as antdTheme, App as AntdApp } from "antd";
 import { Plus } from "lucide-react";
-import type { Task, TaskPriority } from "@/types";
+import type { Tag, Task, TaskPriority } from "@/types";
 import { taskApi } from "@/lib/api";
 import { TaskCard } from "./TaskCard";
 
 interface Props {
   tasks: Task[];
+  /** 标签映射（卡片展示标签用） */
+  tagMap?: Map<number, Tag>;
   onRefresh: () => void;
   onEdit: (t: Task) => void;
   /** 新建任务：象限隐含 priority + important 预设 */
@@ -36,7 +38,7 @@ function getQuadrant(t: Task): Quadrant {
   return 4;
 }
 
-export function QuadrantView({ tasks, onRefresh, onEdit, onNew }: Props) {
+export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew }: Props) {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
   const [draggingId, setDraggingId] = useState<number | null>(null);
@@ -60,7 +62,7 @@ export function QuadrantView({ tasks, onRefresh, onEdit, onNew }: Props) {
       bg: token.colorWarningBg,
       border: token.colorWarningBorder,
       color: token.colorWarning,
-      presetPriority: 1,
+      presetPriority: 2,
       presetImportant: true,
     },
     {
@@ -80,7 +82,7 @@ export function QuadrantView({ tasks, onRefresh, onEdit, onNew }: Props) {
       bg: token.colorFillSecondary,
       border: token.colorBorderSecondary,
       color: token.colorTextSecondary,
-      presetPriority: 1,
+      presetPriority: 2,
       presetImportant: false,
     },
   ];
@@ -112,12 +114,11 @@ export function QuadrantView({ tasks, onRefresh, onEdit, onNew }: Props) {
     const targetUrgent = q.presetPriority === 0;
     const currentQuadrant = getQuadrant(task);
     if (currentQuadrant === q.key) return;
-    // 紧急维度从 priority 推导：拖到紧急列 → priority=0；拖到不紧急列 → 若原本是 0，
-    // 提升为 1（一般），否则保留原值（一般/不急）。
+    // 紧急维度从 priority 推导：拖到紧急列 → priority=0；拖到不紧急列 → 2（不紧急）。
     const nextPriority: TaskPriority = targetUrgent
       ? 0
       : task.priority === 0
-        ? 1
+        ? 2
         : task.priority;
     try {
       await taskApi.update(id, {
@@ -226,6 +227,13 @@ export function QuadrantView({ tasks, onRefresh, onEdit, onNew }: Props) {
                   >
                     <TaskCard
                       task={t}
+                      tags={
+                        t.tag_ids && t.tag_ids.length > 0
+                          ? t.tag_ids
+                              .map((id) => tagMap?.get(id))
+                              .filter((x): x is Tag => !!x)
+                          : undefined
+                      }
                       onToggle={handleToggle}
                       onClick={onEdit}
                       onDragStart={(task) => setDraggingId(task.id)}

@@ -27,11 +27,16 @@ import {
   Link as LinkIcon,
   Trash2,
   Edit3,
-  ListChecks,
-  X as IconX,
   Copy,
   Flame,
   Circle,
+  Flag,
+  Star,
+  Repeat,
+  Tag as TagIcon,
+  ListChecks,
+  Ban,
+  RotateCcw,
   Check as IconCheck,
   Bot,
   ArrowLeft,
@@ -49,23 +54,28 @@ import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
 import type { Project, Tag, Task, TaskPriority } from "@/types";
 
-type ViewMode = "list" | "kanban" | "quadrant" | "calendar" | "gantt" | string;
+type ViewMode =
+  | "list"
+  | "kanban"
+  | "quadrant"
+  | "calendar"
+  | "gantt"
+  | string;
 import { CreateTaskModal } from "@/components/tasks/CreateTaskModal";
 import { SubtaskList } from "@/components/tasks/SubtaskList";
-import { TaskDetailModal } from "@/components/tasks/TaskDetailModal";
+import { TaskModal } from "@/components/tasks/TaskModal";
 import { KanbanView } from "@/components/tasks/KanbanView";
 import { QuadrantView } from "@/components/tasks/QuadrantView";
 import { CalendarView } from "@/components/tasks/CalendarView";
 import { GanttView } from "@/components/tasks/GanttView";
 import { PinToDesktopButton } from "@/components/tasks/PinToDesktopButton";
+import { TaskQuickQueries } from "@/components/tasks/TaskQuickQueries";
 
 const { Text, Paragraph } = Typography;
 
 /** 紧急度颜色映射 */
 function priorityColor(p: TaskPriority, token: ReturnType<typeof antdTheme.useToken>["token"]): string {
-  if (p === 0) return token.colorError;
-  if (p === 1) return token.colorPrimary;
-  return token.colorTextQuaternary;
+  return p === 0 ? token.colorError : token.colorTextQuaternary;
 }
 
 /** 日期工具 */
@@ -211,7 +221,7 @@ function applySmartFilter(tasks: Task[], filter: SmartFilter): Task[] {
     case "normal":
       return tasks.filter((t) => t.status === 0 && t.priority === 1);
     case "low":
-      return tasks.filter((t) => t.status === 0 && t.priority === 2);
+      return tasks.filter((t) => t.status === 0 && t.priority !== 0);
     case "recurring":
       return tasks.filter(
         (t) => t.status === 0 && t.repeat_kind && t.repeat_kind !== "none",
@@ -230,17 +240,17 @@ function applySmartFilter(tasks: Task[], filter: SmartFilter): Task[] {
 function filterTitle(filter: SmartFilter): string {
   switch (filter) {
     case "done": return "已完成";
-    case "all": return "全部任务";
+    case "all": return "待办";
     case "overdue": return "逾期任务";
     case "today": return "今天的任务";
     case "week": return "本周到期";
     case "no-date": return "无日期任务";
     case "urgent": return "紧急任务";
     case "normal": return "普通任务";
-    case "low": return "低优先级";
+    case "low": return "不紧急";
     case "recurring": return "循环任务";
     case "linked": return "有关联任务";
-    default: return "全部任务";
+    default: return "待办";
   }
 }
 
@@ -251,6 +261,10 @@ interface DesktopTasksPageProps {
   embeddedFilter?: SmartFilter;
   /** 嵌入模式下的分类参数（对应 /tasks?category=） */
   embeddedCategory?: string | null;
+  /** 嵌入模式下的项目参数（对应 /tasks?project=，支持逗号分隔多选） */
+  embeddedProject?: string | null;
+  /** 嵌入模式下的归档状态参数（逗号分隔：done / abandoned） */
+  embeddedArchive?: string | null;
   /** 嵌入模式下「返回日记」按钮回调 */
   onExitEmbedded?: () => void;
 }
@@ -259,6 +273,8 @@ export function DesktopTasksPage({
   embedded = false,
   embeddedFilter,
   embeddedCategory,
+  embeddedProject,
+  embeddedArchive,
   onExitEmbedded,
 }: DesktopTasksPageProps = {}) {
   const navigate = useNavigate();
@@ -272,19 +288,43 @@ export function DesktopTasksPage({
     show_completed: false,
   });
 
-  // URL 是筛选真相源；嵌入模式下来自日记页传入的参数
+  // URL 是筛选真相源；嵌入模式下来自日记页传入的参数（支持逗号分隔多个日期筛选）
+  const embeddedFilterList = embedded
+    ? (embeddedFilter ?? "todo")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean) as SmartFilter[]
+    : [];
   const filter = (embedded
-    ? embeddedFilter ?? "todo"
+    ? embeddedFilterList[0] ?? "todo"
     : searchParams.get("filter") ??
       (tasksConfig.show_completed ? "all" : "todo")) as SmartFilter;
   /** 分类参数：纯数字 = 分类 ID，"none" = 未分类，null = 不按分类筛选 */
   const categoryParam = embedded
     ? embeddedCategory ?? null
     : searchParams.get("category");
-  /** URL `?project=` 参数：纯数字 = 只看该项目下的任务 */
-  const projectParam = embedded ? null : searchParams.get("project");
+  /** URL `?project=` 参数：数字或逗号分隔多个项目 id */
+  const projectParam = embedded
+    ? embeddedProject ?? null
+    : searchParams.get("project");
+  const projectParts = (projectParam ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const projectIds = projectParts
+    .filter((p) => /^\d+$/.test(p))
+    .map(Number);
   const projectFilterId =
-    projectParam && /^\d+$/.test(projectParam) ? Number(projectParam) : null;
+    projectIds.length === 1 && projectParts.length === 1 ? projectIds[0] : null;
+  /** 嵌入模式下的归档状态多选（done / abandoned） */
+  const archiveParts = embedded
+    ? (embeddedArchive ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s === "done" || s === "abandoned")
+    : [];
+  const archiveStatuses = archiveParts.map((k) => (k === "abandoned" ? 2 : 1)) as (0 | 1 | 2)[];
+  const archiveActive = embedded && archiveStatuses.length > 0;
 
   const [tasks, setTasks] = useState<Task[]>([]);
   /** 局部更新单条任务字段（避免 reload 整列表造成闪烁），子任务勾选/增删后用 */
@@ -294,8 +334,7 @@ export function DesktopTasksPage({
   const [loading, setLoading] = useState(true);
   const [keyword, setKeyword] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
-  const [editing, setEditing] = useState<Task | null>(null);
-  /** 行点击 → 只读详情 Modal（与首页一致）；编辑走 hover Edit / 右键菜单 → setEditing */
+  /** 行点击 → 统一弹窗（默认只读详情，可切编辑）；hover Edit / 右键菜单也先进入详情 */
   const [detailViewing, setDetailViewing] = useState<Task | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const pluginViews = usePluginTaskViews();
@@ -313,12 +352,22 @@ export function DesktopTasksPage({
     for (const c of categories) m.set(c.id, c);
     return m;
   }, [categories]);
+  /** 项目映射（看板卡片展示项目 + 标签用） */
+  const [projectMap, setProjectMap] = useState<Map<number, Project>>(() => new Map());
 
   useEffect(() => {
     tagApi
       .list("tag")
       .then(setCategories)
       .catch(() => setCategories([]));
+    projectApi
+      .list(true)
+      .then((list) => {
+        const m = new Map<number, Project>();
+        for (const p of list) m.set(p.id, p);
+        setProjectMap(m);
+      })
+      .catch(() => setProjectMap(new Map()));
   }, []);
 
   useEffect(() => {
@@ -340,8 +389,7 @@ export function DesktopTasksPage({
     };
   }, [projectFilterId]);
 
-  // 多选模式（仅 list 视图，切到 kanban/quadrant/calendar 自动退出）
-  const [multiSelect, setMultiSelect] = useState(false);
+  // 列表行复选框选中集合（仅 list 视图使用；切到其他视图自动清空）
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
 
   function toggleSelect(id: number) {
@@ -355,16 +403,11 @@ export function DesktopTasksPage({
   function clearSelection() {
     setSelectedIds(new Set());
   }
-  function exitMultiSelect() {
-    setMultiSelect(false);
-    setSelectedIds(new Set());
-  }
-  // 切视图时自动退出多选
+  // 切视图时清空选中
   useEffect(() => {
-    if (viewMode !== "list" && multiSelect) {
-      exitMultiSelect();
+    if (viewMode !== "list") {
+      setSelectedIds(new Set());
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [viewMode]);
 
   // SidePanel 传 ?new=1 唤起新建 Modal（一次性，消费后清掉参数）
@@ -388,8 +431,8 @@ export function DesktopTasksPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
-  // 顶栏 Ctrl+K 搜索点中某条待办：?taskId=N → 自动打开编辑 Modal
-  // 一次性消费：拉到任务后 setEditing 并清掉 URL 参数，避免后续刷新还触发
+  // 顶栏 Ctrl+K 搜索 / 桌面便签点中某条待办：?taskId=N → 打开只读详情 Modal
+  // 一次性消费：拉到任务后 setDetailViewing 并清掉 URL 参数，避免后续刷新还触发
   useEffect(() => {
     if (embedded) return;
     const tid = searchParams.get("taskId");
@@ -401,7 +444,7 @@ export function DesktopTasksPage({
       .get(id)
       .then((task) => {
         if (cancelled) return;
-        setEditing(task);
+        setDetailViewing(task);
       })
       .catch((e) => {
         message.error(`任务不存在或已删除: ${e}`);
@@ -430,7 +473,17 @@ export function DesktopTasksPage({
       //   · 列表视图：filter=todo（"全部任务"默认入口）拉全部，已完成进底部折叠区；
       //     其他 filter（如 done / urgent / today...）维持原 status 行为。
       let statusArg: 0 | 1 | undefined;
-      if (viewMode === "calendar") {
+      let statusesArg: (0 | 1 | 2)[] | undefined;
+      const dateFilters = embedded ? embeddedFilterList : [filter];
+      const hasAllDate =
+        embedded &&
+        (dateFilters.length === 0 ||
+          dateFilters.includes("todo") ||
+          dateFilters.includes("all"));
+      if (archiveActive) {
+        statusArg = undefined;
+        statusesArg = archiveStatuses;
+      } else if (viewMode === "calendar") {
         statusArg = undefined;
       } else if (
         viewMode === "kanban" ||
@@ -438,23 +491,55 @@ export function DesktopTasksPage({
         viewMode === "gantt"
       ) {
         statusArg = 0;
+      } else if (embedded) {
+        statusArg = hasAllDate ? undefined : 0;
       } else {
         statusArg = filter === "todo" ? undefined : filterToStatusArg(filter);
       }
-      // 标签筛选下放给后端：URL 上的 category 参数转成 tag_id / untagged
-      const categoryQuery = categoryParam
-        ? categoryParam === "none"
-          ? { untagged: true }
-          : { tag_id: Number(categoryParam) }
-        : {};
+      // 标签筛选下放给后端：嵌入模式支持逗号分隔多标签 + none（无标签）
+      const categoryParts = (categoryParam ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const categoryQuery = embedded
+        ? {
+            ...(categoryParts.some((p) => /^\d+$/.test(p))
+              ? {
+                  tag_ids: categoryParts
+                    .filter((p) => /^\d+$/.test(p))
+                    .map(Number),
+                }
+              : {}),
+            ...(categoryParts.includes("none") ? { untagged: true } : {}),
+          }
+        : categoryParam
+          ? categoryParam === "none"
+            ? { untagged: true }
+            : { tag_id: Number(categoryParam) }
+          : {};
       const list = await taskApi.list({
         status: statusArg,
+        statuses: statusesArg,
         keyword: keyword.trim() || undefined,
         ...categoryQuery,
-        project_id: projectFilterId ?? undefined,
+        project_ids: projectIds.length > 0 ? projectIds : undefined,
       });
       // overdue / today / urgent 这些维度后端暂未支持参数，前端二次过滤
-      setTasks(applySmartFilter(list, filter));
+      if (archiveActive) {
+        setTasks(list);
+      } else if (embedded) {
+        if (hasAllDate) {
+          setTasks(list);
+        } else {
+          const seen = new Map<number, Task>();
+          for (const f of dateFilters) {
+            for (const t of applySmartFilter(list, f)) seen.set(t.id, t);
+          }
+          setTasks([...seen.values()]);
+        }
+      } else {
+        setTasks(applySmartFilter(list, filter));
+      }
       // 每次重拉任务列表时，顺带刷新侧边栏紧急任务数
       useAppStore.getState().refreshTaskStats();
     } catch (e) {
@@ -462,7 +547,17 @@ export function DesktopTasksPage({
     } finally {
       setLoading(false);
     }
-  }, [viewMode, filter, keyword, categoryParam, projectFilterId, message]);
+  }, [
+    viewMode,
+    filter,
+    keyword,
+    categoryParam,
+    projectParam,
+    embedded,
+    embeddedFilter,
+    embeddedArchive,
+    message,
+  ]);
 
   // 订阅全局 tasksListRefreshTick：提醒弹窗 / 紧急窗 / 后台 reminder 推进循环
   // 任务等场景修改任务后会 bump tick，让本页自动重拉，无需关页再开
@@ -517,7 +612,7 @@ export function DesktopTasksPage({
     try {
       const removed = await taskApi.deleteBatch(ids);
       message.success(`已删除 ${removed} 条任务`);
-      exitMultiSelect();
+      clearSelection();
       await loadTasks();
     } catch (e) {
       message.error(`批量删除失败: ${e}`);
@@ -529,10 +624,34 @@ export function DesktopTasksPage({
     try {
       const updated = await taskApi.completeBatch(ids);
       message.success(`已标记完成 ${updated} 条任务`);
-      exitMultiSelect();
+      clearSelection();
       await loadTasks();
     } catch (e) {
       message.error(`批量完成失败: ${e}`);
+    }
+  }
+  async function handleBatchAbandon() {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    try {
+      await Promise.all(ids.map((id) => taskApi.abandon(id)));
+      message.success(`已放弃 ${ids.length} 条任务`);
+      clearSelection();
+      await loadTasks();
+    } catch (e) {
+      message.error(`批量放弃失败: ${e}`);
+    }
+  }
+  async function handleBatchRestore() {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    try {
+      await Promise.all(ids.map((id) => taskApi.restoreAbandoned(id)));
+      message.success(`已恢复 ${ids.length} 条任务`);
+      clearSelection();
+      await loadTasks();
+    } catch (e) {
+      message.error(`批量恢复失败: ${e}`);
     }
   }
   /** 全选当前可见的未完成任务（已完成的不参与，避免误操作） */
@@ -559,21 +678,28 @@ export function DesktopTasksPage({
     <div className="max-w-4xl mx-auto h-full flex flex-col min-h-0">
       {/* 标题栏：标题随 SidePanel 选择动态变化，操作栏只留视图模式 + AI + 新建
           顶部头(标题 + 搜索) flex-shrink-0 永不滚动；下面列表区单独可滚 */}
-      <div className="flex flex-wrap items-end justify-between gap-2 mb-2 flex-shrink-0">
-        <div className="min-w-0 shrink-0">
-          {embedded && (
-            <Button
-              size="small"
-              icon={<ArrowLeft size={13} />}
-              onClick={onExitEmbedded}
-              style={{ marginBottom: 6 }}
-            >
-              返回日记
-            </Button>
-          )}
+      <div className="flex flex-wrap items-center gap-2 mb-2 flex-shrink-0">
+        {embedded && (
+          <Button
+            size="small"
+            icon={<ArrowLeft size={13} />}
+            onClick={onExitEmbedded}
+          >
+            返回日记
+          </Button>
+        )}
+        <div className="min-w-0 shrink-0 flex items-center gap-2">
           <h1 className="text-lg font-semibold flex items-center gap-2 whitespace-nowrap">
             <CheckSquare size={20} className="shrink-0" style={{ color: token.colorPrimary }} />
             {(() => {
+              if (archiveActive) {
+                return archiveParts
+                  .map((k) => (k === "abandoned" ? "已放弃" : "已完成"))
+                  .join(" / ");
+              }
+              if (embedded && embeddedFilterList.length > 1) {
+                return embeddedFilterList.map(filterTitle).join(" / ");
+              }
               if (projectFilterId != null) {
                 if (filterProject) {
                   return (
@@ -623,7 +749,7 @@ export function DesktopTasksPage({
             </span>
           </Text>
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-2 min-w-0">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2 min-w-0">
           <Segmented
             size="small"
             value={viewMode}
@@ -647,58 +773,49 @@ export function DesktopTasksPage({
                 : null
             }
           />
-          {viewMode === "list" && (
-            <Button
-              icon={multiSelect ? <IconX size={14} /> : <ListChecks size={14} />}
-              onClick={() => {
-                if (multiSelect) {
-                  exitMultiSelect();
-                } else {
-                  setMultiSelect(true);
-                  setSelectedIds(new Set());
-                }
-              }}
-              title={multiSelect ? "退出多选" : "进入多选模式（批量删除/完成）"}
-              type={multiSelect ? "primary" : "default"}
-            >
-              {multiSelect ? "退出多选" : "多选"}
-            </Button>
-          )}
-          <NewTodoButton
-            onSaved={() => {
-              loadTasks();
-              useAppStore.getState().refreshTaskStats();
-            }}
-          />
-          <Tooltip title="AI 渐进式执行任务计划">
-            <Button
-              icon={<Bot size={14} />}
-              onClick={() => navigate("/task-session")}
-            >
-              AI 执行
-            </Button>
-          </Tooltip>
         </div>
       </div>
 
-      {/* 搜索 */}
-      <Input
-        placeholder="搜索任务标题 / 描述"
-        prefix={<Search size={14} style={{ color: token.colorTextQuaternary }} />}
-        suffix={
-          <MicButton
-            size="small"
-            stripTrailingPunctuation
-            onTranscribed={(text) =>
-              setKeyword((prev) => (prev ? `${prev} ${text}` : text))
-            }
-          />
-        }
-        value={keyword}
-        onChange={(e) => setKeyword(e.target.value)}
-        allowClear
-        className="mb-3 flex-shrink-0"
-      />
+      {/* 搜索 + 添加待办 / AI 执行 */}
+      <div className="flex items-center gap-2 mb-3 flex-shrink-0">
+        <Input
+          placeholder="搜索任务标题 / 描述"
+          prefix={<Search size={14} style={{ color: token.colorTextQuaternary }} />}
+          suffix={
+            <MicButton
+              size="small"
+              stripTrailingPunctuation
+              onTranscribed={(text) =>
+                setKeyword((prev) => (prev ? `${prev} ${text}` : text))
+              }
+            />
+          }
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          allowClear
+          className="flex-1 min-w-0"
+        />
+        <NewTodoButton
+          onSaved={() => {
+            loadTasks();
+            useAppStore.getState().refreshTaskStats();
+          }}
+        />
+        <Tooltip title="AI 渐进式执行任务计划">
+          <Button
+            icon={<Bot size={14} />}
+            onClick={() => navigate("/task-session")}
+          >
+            AI 执行
+          </Button>
+        </Tooltip>
+      </div>
+
+      {embedded && (
+        <div className="mb-3 flex-shrink-0">
+          <TaskQuickQueries layout="row" />
+        </div>
+      )}
 
       <div className="flex-1 min-h-0 overflow-auto pr-1">
       {loading ? (
@@ -708,8 +825,10 @@ export function DesktopTasksPage({
       ) : viewMode === "kanban" ? (
         <KanbanView
           tasks={tasks}
+          projectMap={projectMap}
+          tagMap={categoryMap}
           onRefresh={loadTasks}
-          onEdit={setEditing}
+          onEdit={setDetailViewing}
           onNew={(p) => {
             setPresetPriority(p);
             setPresetImportant(undefined);
@@ -719,8 +838,9 @@ export function DesktopTasksPage({
       ) : viewMode === "quadrant" ? (
         <QuadrantView
           tasks={tasks}
+          tagMap={categoryMap}
           onRefresh={loadTasks}
-          onEdit={setEditing}
+          onEdit={setDetailViewing}
           onNew={(preset) => {
             setPresetPriority(preset.priority);
             setPresetImportant(preset.important);
@@ -728,12 +848,12 @@ export function DesktopTasksPage({
           }}
         />
       ) : viewMode === "gantt" ? (
-        <GanttView tasks={tasks} onRefresh={loadTasks} onEdit={setEditing} />
+        <GanttView tasks={tasks} onRefresh={loadTasks} onEdit={setDetailViewing} />
       ) : viewMode === "calendar" ? (
         <CalendarView
           tasks={tasks}
           onRefresh={loadTasks}
-          onEdit={setEditing}
+          onEdit={setDetailViewing}
           onNewOnDate={(ymd) => {
             setPresetPriority(undefined);
             setPresetImportant(undefined);
@@ -768,7 +888,7 @@ export function DesktopTasksPage({
                         : filter === "normal"
                           ? "没有普通优先级任务"
                           : filter === "low"
-                            ? "没有低优先级任务"
+                            ? "没有不紧急任务"
                             : filter === "recurring"
                               ? "没有循环任务"
                               : filter === "linked"
@@ -787,11 +907,10 @@ export function DesktopTasksPage({
               tasks={grouped.overdue}
               onToggle={handleToggle}
               onDelete={handleDelete}
-              onEdit={setEditing}
+              onEdit={setDetailViewing}
               onRowClick={setDetailViewing}
               onOpenLink={handleOpenLink}
               token={token}
-              multiSelect={multiSelect}
               selectedIds={selectedIds}
               onToggleSelect={toggleSelect}
               categoryMap={categoryMap}
@@ -807,11 +926,10 @@ export function DesktopTasksPage({
               tasks={grouped.today}
               onToggle={handleToggle}
               onDelete={handleDelete}
-              onEdit={setEditing}
+              onEdit={setDetailViewing}
               onRowClick={setDetailViewing}
               onOpenLink={handleOpenLink}
               token={token}
-              multiSelect={multiSelect}
               selectedIds={selectedIds}
               onToggleSelect={toggleSelect}
               categoryMap={categoryMap}
@@ -827,11 +945,10 @@ export function DesktopTasksPage({
               tasks={grouped.upcoming}
               onToggle={handleToggle}
               onDelete={handleDelete}
-              onEdit={setEditing}
+              onEdit={setDetailViewing}
               onRowClick={setDetailViewing}
               onOpenLink={handleOpenLink}
               token={token}
-              multiSelect={multiSelect}
               selectedIds={selectedIds}
               onToggleSelect={toggleSelect}
               categoryMap={categoryMap}
@@ -846,11 +963,10 @@ export function DesktopTasksPage({
               tasks={grouped.noDate}
               onToggle={handleToggle}
               onDelete={handleDelete}
-              onEdit={setEditing}
+              onEdit={setDetailViewing}
               onRowClick={setDetailViewing}
               onOpenLink={handleOpenLink}
               token={token}
-              multiSelect={multiSelect}
               selectedIds={selectedIds}
               onToggleSelect={toggleSelect}
               categoryMap={categoryMap}
@@ -892,11 +1008,10 @@ export function DesktopTasksPage({
                   tasks={recentDoneTasks}
                   onToggle={handleToggle}
                   onDelete={handleDelete}
-                  onEdit={setEditing}
+                  onEdit={setDetailViewing}
                   onRowClick={setDetailViewing}
                   onOpenLink={handleOpenLink}
                   token={token}
-                  multiSelect={multiSelect}
                   selectedIds={selectedIds}
                   onToggleSelect={toggleSelect}
                   categoryMap={categoryMap}
@@ -911,11 +1026,10 @@ export function DesktopTasksPage({
                   tasks={grouped.done}
                   onToggle={handleToggle}
                   onDelete={handleDelete}
-                  onEdit={setEditing}
+                  onEdit={setDetailViewing}
                   onRowClick={setDetailViewing}
                   onOpenLink={handleOpenLink}
                   token={token}
-                  multiSelect={multiSelect}
                   selectedIds={selectedIds}
                   onToggleSelect={toggleSelect}
                   categoryMap={categoryMap}
@@ -928,8 +1042,8 @@ export function DesktopTasksPage({
 
       </div>
 
-      {/* 多选模式底部 ActionBar：浮在屏幕底部，仅 list 视图 + 选中至少 1 条时显示 */}
-      {multiSelect && viewMode === "list" && selectedIds.size > 0 && (
+      {/* 批量操作 ActionBar：浮在屏幕底部，仅 list 视图 + 选中至少 1 条时显示 */}
+      {viewMode === "list" && selectedIds.size > 0 && (
         <div
           className="fixed left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-4 py-2 rounded-full shadow-lg"
           style={{
@@ -959,13 +1073,36 @@ export function DesktopTasksPage({
             清空
           </Button>
           <span style={{ color: token.colorBorderSecondary }}>|</span>
-          <Button
-            size="small"
-            icon={<CheckSquare size={12} />}
-            onClick={handleBatchComplete}
-          >
-            标记完成
-          </Button>
+          {archiveActive && archiveParts.includes("abandoned") ? (
+            <Button
+              size="small"
+              icon={<RotateCcw size={12} />}
+              onClick={handleBatchRestore}
+            >
+              恢复为未完成
+            </Button>
+          ) : (
+            <>
+              <Button
+                size="small"
+                icon={<CheckSquare size={12} />}
+                onClick={handleBatchComplete}
+              >
+                标记完成
+              </Button>
+              <Popconfirm
+                title={`确认放弃选中的 ${selectedIds.size} 条任务？`}
+                okText="放弃"
+                okButtonProps={{ danger: true }}
+                cancelText="取消"
+                onConfirm={handleBatchAbandon}
+              >
+                <Button size="small" icon={<Ban size={12} />}>
+                  放弃
+                </Button>
+              </Popconfirm>
+            </>
+          )}
           <Popconfirm
             title={`确认删除选中的 ${selectedIds.size} 条任务？`}
             okText="删除"
@@ -977,13 +1114,6 @@ export function DesktopTasksPage({
               删除
             </Button>
           </Popconfirm>
-          <Button
-            size="small"
-            type="text"
-            icon={<IconX size={12} />}
-            onClick={exitMultiSelect}
-            title="退出多选"
-          />
         </div>
       )}
 
@@ -1007,24 +1137,18 @@ export function DesktopTasksPage({
           loadTasks();
         }}
       />
-      <CreateTaskModal
-        open={!!editing}
-        editing={editing}
-        onClose={() => setEditing(null)}
-        onSaved={() => {
-          setEditing(null);
-          loadTasks();
-        }}
-      />
-      {/* 行点击 → 只读详情 Modal（与首页一致）；编辑入口：详情 Modal 内编辑按钮 / hover Edit / 右键菜单 */}
-      <TaskDetailModal
+      {/* 统一弹窗：默认只读详情，点「编辑」同窗切换为待办编辑 */}
+      <TaskModal
         task={detailViewing}
         onClose={() => setDetailViewing(null)}
         onToggleStatus={(id) => {
           const t = tasks.find((x) => x.id === id);
           if (t) void handleToggle(t);
         }}
-        onEdit={(t) => setEditing(t)}
+        onChanged={() => {
+          void loadTasks();
+          useAppStore.getState().refreshTaskStats();
+        }}
       />
       {/* AI 规划 / 添加待办的三个 Modal 已封装进 NewTodoButton；本页面不再单独挂 */}
     </div>
@@ -1050,8 +1174,7 @@ interface SectionProps {
   /** 局部更新单条 task 字段（不 reload 整列表） —— 子任务勾选/增删后由父级
    * 用此 patch subtask_done/total，避免重拉造成列表闪烁 */
   onPatchTask?: (id: number, patch: Partial<Task>) => void;
-  /** 多选态相关；undefined 表示非多选态 */
-  multiSelect?: boolean;
+  /** 行选择复选框 */
   selectedIds?: Set<number>;
   onToggleSelect?: (id: number) => void;
   /** 显式隐藏标题的留口（备用） */
@@ -1074,7 +1197,6 @@ function TaskSection({
   onOpenLink,
   onUpdated,
   onPatchTask,
-  multiSelect,
   selectedIds,
   onToggleSelect,
   hideHeader,
@@ -1096,10 +1218,30 @@ function TaskSection({
   async function changePriority(t: Task, p: 0 | 1 | 2) {
     try {
       await taskApi.update(t.id, { priority: p });
-      message.success(p === 0 ? "已设为紧急" : p === 1 ? "已设为普通" : "已设为低");
+      message.success(p === 0 ? "已设为紧急" : "已设为不紧急");
       onUpdated?.();
     } catch (e) {
       message.error(`修改优先级失败：${e}`);
+    }
+  }
+
+  async function menuAbandon(t: Task) {
+    try {
+      await taskApi.abandon(t.id);
+      message.success("已放弃任务");
+      onUpdated?.();
+    } catch (e) {
+      message.error(`放弃失败：${e}`);
+    }
+  }
+
+  async function menuRestore(t: Task) {
+    try {
+      await taskApi.restoreAbandoned(t.id);
+      message.success("已恢复为未完成");
+      onUpdated?.();
+    } catch (e) {
+      message.error(`恢复失败：${e}`);
     }
   }
 
@@ -1107,16 +1249,40 @@ function TaskSection({
     const t = ctx.state.payload;
     if (!t) return [];
     const done = t.status === 1;
+    const abandoned = t.status === 2;
     return [
-      {
-        key: "toggle",
-        label: done ? "标记为未完成" : "标记已完成",
-        icon: <IconCheck size={13} />,
-        onClick: () => {
-          ctx.close();
-          onToggle(t);
-        },
-      },
+      ...(abandoned
+        ? [
+            {
+              key: "restore",
+              label: "恢复为未完成",
+              icon: <RotateCcw size={13} />,
+              onClick: () => {
+                ctx.close();
+                void menuRestore(t);
+              },
+            },
+          ]
+        : [
+            {
+              key: "toggle",
+              label: done ? "标记为未完成" : "标记已完成",
+              icon: <IconCheck size={13} />,
+              onClick: () => {
+                ctx.close();
+                onToggle(t);
+              },
+            },
+            {
+              key: "abandon",
+              label: "放弃任务",
+              icon: <Ban size={13} />,
+              onClick: () => {
+                ctx.close();
+                void menuAbandon(t);
+              },
+            },
+          ]),
       {
         key: "edit",
         label: "编辑待办",
@@ -1151,19 +1317,8 @@ function TaskSection({
         },
       },
       {
-        key: "p-normal",
-        label: "设为普通",
-        icon: <Circle size={13} />,
-        disabled: t.priority === 1,
-        hint: t.priority === 1 ? "✓" : undefined,
-        onClick: () => {
-          ctx.close();
-          void changePriority(t, 1);
-        },
-      },
-      {
         key: "p-low",
-        label: "设为低",
+        label: "设为不紧急",
         icon: <Circle size={13} />,
         disabled: t.priority === 2,
         hint: t.priority === 2 ? "✓" : undefined,
@@ -1211,17 +1366,17 @@ function TaskSection({
             task={t}
             isLast={idx === tasks.length - 1}
             token={token}
-            onToggle={onToggle}
             onDelete={onDelete}
             onEdit={onEdit}
             onRowClick={onRowClick}
             onOpenLink={onOpenLink}
-            multiSelect={multiSelect}
             selected={selectedIds?.has(t.id)}
             onToggleSelect={onToggleSelect}
-            category={
+            tags={
               t.tag_ids && t.tag_ids.length > 0
-                ? categoryMap?.get(t.tag_ids[0])
+                ? t.tag_ids
+                    .map((id) => categoryMap?.get(id))
+                    .filter((x): x is Tag => !!x)
                 : undefined
             }
             contextActive={ctx.state.payload?.id === t.id}
@@ -1263,16 +1418,14 @@ interface RowProps {
   task: Task;
   isLast: boolean;
   token: ReturnType<typeof antdTheme.useToken>["token"];
-  onToggle: (t: Task) => void;
   onDelete: (t: Task) => void;
   onEdit: (t: Task) => void;
   onRowClick: (t: Task) => void;
   onOpenLink: (l: Task["links"][number]) => void;
-  multiSelect?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: number) => void;
-  /** 任务对应的分类（已 join 好），用于行内渲染圆点 + 名字；缺省/未分类则不渲染 */
-  category?: Tag;
+  /** 任务对应的标签（已 join 好），行内以图标 + tooltip 展示 */
+  tags?: Tag[];
   /** 右键菜单当前指向本行 → 加蓝色描边提示操作目标 */
   contextActive?: boolean;
   /** 右键事件，由父级 TaskSection 注入 ctx.open */
@@ -1289,15 +1442,13 @@ function TaskRow({
   task,
   isLast,
   token,
-  onToggle,
   onDelete,
   onEdit,
   onRowClick,
   onOpenLink,
-  multiSelect,
   selected,
   onToggleSelect,
-  category,
+  tags,
   contextActive,
   onContextMenu,
   expanded,
@@ -1318,18 +1469,13 @@ function TaskRow({
           isLast || expanded
             ? "none"
             : `1px solid ${token.colorBorderSecondary}`,
-        background:
-          multiSelect && isSelected ? token.colorPrimaryBg : "transparent",
+        background: isSelected ? token.colorPrimaryBg : "transparent",
         cursor: "pointer",
         outline: contextActive ? `1px solid ${token.colorPrimary}` : "none",
         outlineOffset: -1,
         transition: "background .15s, outline .1s",
       }}
-      onClick={
-        multiSelect
-          ? () => onToggleSelect?.(task.id)
-          : () => onRowClick(task)
-      }
+      onClick={() => onRowClick(task)}
       onContextMenu={onContextMenu}
     >
       {/* 展开/折叠 ▶ ▼：仅有子任务时显示。多选态下也保留（按钮已 stopPropagation 不会误触发选中），避免布局跳动 */}
@@ -1354,53 +1500,26 @@ function TaskRow({
         <span className="shrink-0" style={{ width: 18 }} />
       )}
 
-      {/* 多选态：复选框；普通态：完成勾选 */}
-      {multiSelect ? (
-        <Checkbox
-          checked={isSelected}
-          onChange={() => onToggleSelect?.(task.id)}
-          onClick={(e) => e.stopPropagation()}
-          style={{ marginTop: 2 }}
-        />
-      ) : (
-        <Tooltip title={done ? "标记为未完成" : "标记为已完成"}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggle(task);
-            }}
-            className="mt-0.5 rounded-full flex items-center justify-center transition cursor-pointer shrink-0"
-            style={{
-              width: 18,
-              height: 18,
-              border: done
-                ? `1.5px solid ${token.colorSuccess}`
-                : `1.5px solid ${token.colorBorder}`,
-              background: done ? token.colorSuccess : "transparent",
-              color: "#fff",
-            }}
-          >
-            {done && (
-              <ChevronRight
-                size={12}
-                style={{ transform: "rotate(90deg) scale(0.9)" }}
-              />
-            )}
-          </button>
-        </Tooltip>
-      )}
-
-      {/* 紧急度圆点 */}
-      <span
-        className="shrink-0 rounded-full"
-        style={{
-          width: 8,
-          height: 8,
-          background: priorityColor(task.priority, token),
-          marginTop: 7,
-          opacity: done ? 0.35 : 1,
-        }}
+      {/* 选择复选框（勾选后底部出现批量操作栏） */}
+      <Checkbox
+        checked={isSelected}
+        onChange={() => onToggleSelect?.(task.id)}
+        onClick={(e) => e.stopPropagation()}
+        style={{ marginTop: 2 }}
       />
+
+      {/* 优先级图标：紧急实心火焰红 / 普通旗 / 低旗 */}
+      <span
+        className="shrink-0 inline-flex items-center"
+        style={{ marginTop: 2, opacity: done ? 0.35 : 1 }}
+        title={`优先级：${task.priority === 0 ? "紧急" : "不紧急"}`}
+      >
+        <Flag
+          size={14}
+          style={{ color: priorityColor(task.priority, token) }}
+          fill={task.priority === 0 ? "currentColor" : "none"}
+        />
+      </span>
 
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
@@ -1429,35 +1548,26 @@ function TaskRow({
           )}
           {task.important && (
             <span
-              className="text-[10px] px-1.5 py-0.5 rounded"
-              style={{
-                background: token.colorWarningBg,
-                color: token.colorWarning,
-              }}
+              className="shrink-0 inline-flex items-center"
+              style={{ color: token.colorWarning }}
+              title="重要"
             >
-              重要
+              <Star size={12} fill="currentColor" />
             </span>
           )}
           {task.repeat_kind !== "none" && (
             <span
-              className="text-[10px] px-1.5 py-0.5 rounded"
-              style={{
-                background: token.colorInfoBg,
-                color: token.colorInfoText ?? token.colorPrimary,
-              }}
-              title="循环任务"
+              className="shrink-0 inline-flex items-center"
+              style={{ color: token.colorInfoText ?? token.colorPrimary }}
+              title={`循环任务：${describeRepeat(task)}`}
             >
-              {describeRepeat(task)}
+              <Repeat size={12} />
             </span>
           )}
           {task.subtask_total > 0 && (
             <span
-              className="text-[10px] px-1.5 py-0.5 rounded inline-flex items-center gap-1"
+              className="shrink-0 inline-flex items-center gap-0.5 text-[10px]"
               style={{
-                background:
-                  task.subtask_done === task.subtask_total
-                    ? token.colorSuccessBg
-                    : token.colorFillSecondary,
                 color:
                   task.subtask_done === task.subtask_total
                     ? token.colorSuccess
@@ -1465,26 +1575,36 @@ function TaskRow({
               }}
               title={`子任务进度：${task.subtask_done}/${task.subtask_total}`}
             >
+              <ListChecks size={12} />
               {task.subtask_done}/{task.subtask_total}
             </span>
           )}
-          {category && (
+          {tags && tags.length > 0 && (
             <span
-              className="inline-flex items-center gap-1 text-[10px]"
-              style={{ color: token.colorTextTertiary }}
-              title={`分类：${category.name}`}
+              className="shrink-0 inline-flex items-center gap-1.5"
+              style={{ opacity: done ? 0.4 : 1 }}
             >
-              <span
-                style={{
-                  display: "inline-block",
-                  width: 8,
-                  height: 8,
-                  borderRadius: 999,
-                  background: category.color ?? "var(--kb-text-tertiary)",
-                  opacity: done ? 0.4 : 1,
-                }}
-              />
-              {category.name}
+              {tags.map((t) => (
+                <span
+                  key={t.id}
+                  className="inline-flex items-center gap-0.5 text-[10px]"
+                  title={`标签：${t.name}`}
+                >
+                  <TagIcon
+                    size={11}
+                    style={{
+                      color: t.color ?? "var(--kb-text-tertiary)",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span
+                    className="truncate max-w-[80px]"
+                    style={{ color: token.colorTextTertiary }}
+                  >
+                    {t.name}
+                  </span>
+                </span>
+              ))}
             </span>
           )}
         </div>
@@ -1526,31 +1646,29 @@ function TaskRow({
         )}
       </div>
 
-      {/* hover 操作（多选态下隐藏，避免误触） */}
-      {!multiSelect && (
-        <div
-          className="opacity-0 group-hover:opacity-100 transition flex items-center gap-1 shrink-0"
-          onClick={(e) => e.stopPropagation()}
+      {/* hover 操作 */}
+      <div
+        className="opacity-0 group-hover:opacity-100 transition flex items-center gap-1 shrink-0"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Tooltip title="编辑">
+          <Button
+            type="text"
+            size="small"
+            icon={<Edit3 size={12} />}
+            onClick={() => onEdit(task)}
+          />
+        </Tooltip>
+        <Popconfirm
+          title="确定删除？"
+          okText="删除"
+          okButtonProps={{ danger: true }}
+          cancelText="取消"
+          onConfirm={() => onDelete(task)}
         >
-          <Tooltip title="编辑">
-            <Button
-              type="text"
-              size="small"
-              icon={<Edit3 size={12} />}
-              onClick={() => onEdit(task)}
-            />
-          </Tooltip>
-          <Popconfirm
-            title="确定删除？"
-            okText="删除"
-            okButtonProps={{ danger: true }}
-            cancelText="取消"
-            onConfirm={() => onDelete(task)}
-          >
-            <Button type="text" size="small" icon={<Trash2 size={12} />} danger />
-          </Popconfirm>
-        </div>
-      )}
+          <Button type="text" size="small" icon={<Trash2 size={12} />} danger />
+        </Popconfirm>
+      </div>
     </div>
     {/* 行内展开子任务区：紧贴行下方，缩进与 ▶ 对齐 */}
     {expanded && hasSubtasks && (

@@ -175,7 +175,7 @@ export function applySmartFilter(
     case "normal":
       return tasks.filter((t) => t.status === 0 && t.priority === 1);
     case "low":
-      return tasks.filter((t) => t.status === 0 && t.priority === 2);
+      return tasks.filter((t) => t.status === 0 && t.priority !== 0);
     case "recurring":
       return tasks.filter(
         (t) => t.status === 0 && t.repeat_kind && t.repeat_kind !== "none",
@@ -206,16 +206,16 @@ export function filterTitle(filter: SmartFilter): string {
   switch (filter) {
     case "done": return "已完成";
     case "abandoned": return "已放弃";
-    case "all": return "全部任务";
+    case "all": return "待办";
     case "overdue": return "逾期任务";
     case "today": return "今天的任务";
     case "week": return "本周的任务";
     case "no-date": return "无日期任务";
     case "urgent": return "紧急任务";
     case "normal": return "普通任务";
-    case "low": return "低优先级";
+    case "low": return "不紧急";
     case "recurring": return "循环任务";
     case "linked": return "有关联任务";
-    default: return "全部任务";
+    default: return "待办";
   }
 }

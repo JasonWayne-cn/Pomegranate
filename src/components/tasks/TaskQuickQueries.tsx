@@ -1,24 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Select, theme as antdTheme } from "antd";
-import { tagApi, taskApi } from "@/lib/api";
+import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
 import { subtreeCounts } from "@/lib/categoryTree";
-import type { Tag, Task, TaskStats } from "@/types";
-
-type FilterKey =
-  | "todo"
-  | "overdue"
-  | "today"
-  | "week"
-  | "no-date"
-  | "urgent"
-  | "normal"
-  | "low"
-  | "recurring"
-  | "linked"
-  | "done"
-  | "abandoned";
+import type { Project, Tag, Task, TaskStats } from "@/types";
 
 interface Counts {
   todo: number;
@@ -26,11 +12,6 @@ interface Counts {
   today: number;
   week: number;
   noDate: number;
-  urgent: number;
-  normal: number;
-  low: number;
-  recurring: number;
-  linked: number;
   done: number;
 }
 
@@ -45,17 +26,7 @@ function deriveCounts(todoTasks: Task[], totalDone: number): Counts {
   let dueToday = 0;
   let week = 0;
   let noDate = 0;
-  let urgent = 0;
-  let normal = 0;
-  let low = 0;
-  let recurring = 0;
-  let linked = 0;
   for (const t of todoTasks) {
-    if (t.priority === 0) urgent++;
-    else if (t.priority === 1) normal++;
-    else if (t.priority === 2) low++;
-    if (t.repeat_kind && t.repeat_kind !== "none") recurring++;
-    if (t.links && t.links.length > 0) linked++;
     const day = t.due_date ? t.due_date.slice(0, 10) : null;
     if (!day) noDate++;
     else if (day < today) overdue++;
@@ -68,11 +39,6 @@ function deriveCounts(todoTasks: Task[], totalDone: number): Counts {
     today: dueToday,
     week,
     noDate,
-    urgent,
-    normal,
-    low,
-    recurring,
-    linked,
     done: totalDone,
   };
 }
@@ -82,21 +48,44 @@ function withCount(label: string, count?: number): string {
   return typeof count === "number" && count > 0 ? `${label} (${count})` : label;
 }
 
+function splitParam(raw: string | null): string[] {
+  return (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 /**
  * 待办查询快捷入口（下拉选择版）。
  *
- * 五个查询维度——日期 / 优先级 / 属性 / 标签 / 归档状态——各用一个下拉框，
- * 放在日记页右侧栏。选中后直接跳转到 /tasks 对应筛选视图。
+ * 四个查询维度——日期 / 标签 / 项目 / 归档状态——各用一个下拉框；
+ * 标签、项目、归档状态支持多选（复选），下拉底部带「清除选择」快捷按钮。
+ * 日记页右侧栏竖向排列；待办查询内容区（embedded）横向排成一行置于搜索栏下方。
  */
-export function TaskQuickQueries() {
+export function TaskQuickQueries({
+  layout = "column",
+}: {
+  layout?: "column" | "row";
+}) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { token } = antdTheme.useToken();
   const taskStatsTick = useAppStore((s) => s.taskStatsTick);
+  const filterParam = searchParams.get("taskFilter");
+  const categoryParts = splitParam(searchParams.get("taskCategory"));
+  const projectParts = splitParam(searchParams.get("taskProject"));
+  const archiveParts = splitParam(searchParams.get("taskArchive"));
+  const dateValue = splitParam(filterParam).filter((v) =>
+    ["todo", "overdue", "today", "week", "no-date"].includes(v),
+  );
+  const tagValue = categoryParts.map((v) => `cat:${v}`);
+  const projectValue = projectParts.map((v) => `project:${v}`);
+  const archiveValue = archiveParts;
 
   const [todoTasks, setTodoTasks] = useState<Task[]>([]);
   const [stats, setStats] = useState<TaskStats | null>(null);
   const [tags, setTags] = useState<Tag[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
 
   useEffect(() => {
     let cancelled = false;
@@ -104,11 +93,13 @@ export function TaskQuickQueries() {
       taskApi.list({ status: 0 }).catch(() => [] as Task[]),
       taskApi.stats().catch(() => null),
       tagApi.list("tag").catch(() => [] as Tag[]),
-    ]).then(([list, s, tagList]) => {
+      projectApi.list(false).catch(() => [] as Project[]),
+    ]).then(([list, s, tagList, projectList]) => {
       if (cancelled) return;
       setTodoTasks(list);
       setStats(s);
       setTags(tagList.filter((t) => t.kind !== "project"));
+      setProjects(projectList);
     });
     return () => {
       cancelled = true;
@@ -120,7 +111,7 @@ export function TaskQuickQueries() {
     [todoTasks, stats],
   );
 
-  /** 标签子树计数 + 未分类（与待办面板口径一致） */
+  /** 标签子树计数 + 无标签 */
   const { tagCounts, noneCount } = useMemo(() => {
     const map = new Map<number, number>();
     let none = 0;
@@ -136,19 +127,10 @@ export function TaskQuickQueries() {
     return { tagCounts: subtreeCounts(tags, map), noneCount: none };
   }, [todoTasks, tags]);
 
-  function goFilter(f: FilterKey) {
-    const next = new URLSearchParams();
-    const date = searchParams.get("date");
-    if (date) next.set("date", date);
-    next.set("taskFilter", f);
-    navigate(`/daily?${next.toString()}`);
-  }
-
-  function goCategory(value: string) {
-    const next = new URLSearchParams();
-    const date = searchParams.get("date");
-    if (date) next.set("date", date);
-    next.set("taskCategory", value);
+  function setMultiParam(key: string, values: string[]) {
+    const next = new URLSearchParams(searchParams);
+    if (values.length > 0) next.set(key, values.join(","));
+    else next.delete(key);
     navigate(`/daily?${next.toString()}`);
   }
 
@@ -166,20 +148,11 @@ export function TaskQuickQueries() {
   };
 
   const dateOptions = [
-    { value: "todo", label: withCount("全部任务", counts.todo) },
+    { value: "todo", label: withCount("全部", counts.todo) },
     { value: "overdue", label: withCount("逾期", counts.overdue) },
     { value: "today", label: withCount("今天", counts.today) },
     { value: "week", label: withCount("本周", counts.week) },
     { value: "no-date", label: withCount("无日期", counts.noDate) },
-  ];
-  const priorityOptions = [
-    { value: "urgent", label: withCount("紧急", counts.urgent) },
-    { value: "normal", label: withCount("普通", counts.normal) },
-    { value: "low", label: withCount("低", counts.low) },
-  ];
-  const attrOptions = [
-    { value: "recurring", label: withCount("循环任务", counts.recurring) },
-    { value: "linked", label: withCount("有关联", counts.linked) },
   ];
   const tagOptions = [
     ...tags.map((t) => ({
@@ -214,66 +187,202 @@ export function TaskQuickQueries() {
               flexShrink: 0,
             }}
           />
-          {withCount("未分类", noneCount)}
+          {withCount("无标签", noneCount)}
         </span>
       ),
     },
   ];
+  const projectOptions = projects.map((p) => ({
+    value: `project:${p.id}`,
+    label: (
+      <span className="inline-flex items-center gap-1.5">
+        <span
+          style={{
+            display: "inline-block",
+            width: 8,
+            height: 8,
+            borderRadius: 3,
+            background: p.color ?? "var(--kb-text-tertiary)",
+            flexShrink: 0,
+          }}
+        />
+        {p.name}
+      </span>
+    ),
+  }));
   const archiveOptions = [
     { value: "done", label: withCount("已完成", counts.done) },
     { value: "abandoned", label: "已放弃" },
   ];
+
+  /** 下拉底部「清除选择」快捷按钮 */
+  const withClear = (menu: React.ReactNode, onClear: () => void) => (
+    <>
+      {menu}
+      <div
+        style={{
+          borderTop: `1px solid ${token.colorBorderSecondary}`,
+          padding: 4,
+        }}
+      >
+        <button
+          type="button"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onClear();
+          }}
+          className="w-full rounded px-2 py-1 text-xs cursor-pointer transition"
+          style={{
+            background: "transparent",
+            color: token.colorTextSecondary,
+            border: "none",
+          }}
+          onMouseEnter={(e) => {
+            e.currentTarget.style.background = token.colorFillTertiary;
+          }}
+          onMouseLeave={(e) => {
+            e.currentTarget.style.background = "transparent";
+          }}
+        >
+          清除选择
+        </button>
+      </div>
+    </>
+  );
+
+  if (layout === "row") {
+    const selectStyle: React.CSSProperties = { flex: 1, minWidth: 0 };
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Select
+          mode="multiple"
+          allowClear
+          size="small"
+          style={selectStyle}
+          placeholder="全部"
+          value={dateValue}
+          options={dateOptions}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskFilter", vals.map(String))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskFilter", []))
+          }
+        />
+        <Select
+          mode="multiple"
+          allowClear
+          size="small"
+          style={selectStyle}
+          placeholder="标签"
+          value={tagValue}
+          options={tagOptions}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskCategory", vals.map((v) => String(v).replace(/^cat:/, "")))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskCategory", []))
+          }
+        />
+        <Select
+          mode="multiple"
+          allowClear
+          size="small"
+          style={selectStyle}
+          placeholder="项目"
+          value={projectValue}
+          options={projectOptions}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskProject", vals.map((v) => String(v).replace(/^project:/, "")))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskProject", []))
+          }
+        />
+        <Select
+          mode="multiple"
+          allowClear
+          size="small"
+          style={selectStyle}
+          placeholder="归档状态"
+          value={archiveValue}
+          options={archiveOptions}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskArchive", vals.map(String))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskArchive", []))
+          }
+        />
+      </div>
+    );
+  }
 
   return (
     <div>
       <div style={rowStyle}>
         <span style={labelStyle}>日期</span>
         <Select
+          mode="multiple"
+          allowClear
           size="small"
           style={{ flex: 1, minWidth: 0 }}
-          placeholder="全部任务"
+          placeholder="全部"
+          value={dateValue}
           options={dateOptions}
-          onChange={(v) => goFilter(v as FilterKey)}
-        />
-      </div>
-      <div style={rowStyle}>
-        <span style={labelStyle}>优先级</span>
-        <Select
-          size="small"
-          style={{ flex: 1, minWidth: 0 }}
-          placeholder="选择优先级"
-          options={priorityOptions}
-          onChange={(v) => goFilter(v as FilterKey)}
-        />
-      </div>
-      <div style={rowStyle}>
-        <span style={labelStyle}>属性</span>
-        <Select
-          size="small"
-          style={{ flex: 1, minWidth: 0 }}
-          placeholder="选择属性"
-          options={attrOptions}
-          onChange={(v) => goFilter(v as FilterKey)}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskFilter", vals.map(String))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskFilter", []))
+          }
         />
       </div>
       <div style={rowStyle}>
         <span style={labelStyle}>标签</span>
         <Select
+          mode="multiple"
+          allowClear
           size="small"
           style={{ flex: 1, minWidth: 0 }}
           placeholder="选择标签"
+          value={tagValue}
           options={tagOptions}
-          onChange={(v) => goCategory(String(v).replace(/^cat:/, ""))}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskCategory", vals.map((v) => String(v).replace(/^cat:/, "")))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskCategory", []))
+          }
+        />
+      </div>
+      <div style={rowStyle}>
+        <span style={labelStyle}>项目</span>
+        <Select
+          mode="multiple"
+          allowClear
+          size="small"
+          style={{ flex: 1, minWidth: 0 }}
+          placeholder="选择项目"
+          value={projectValue}
+          options={projectOptions}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskProject", vals.map((v) => String(v).replace(/^project:/, "")))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskProject", []))
+          }
         />
       </div>
       <div style={rowStyle}>
         <span style={labelStyle}>归档状态</span>
         <Select
+          mode="multiple"
+          allowClear
           size="small"
           style={{ flex: 1, minWidth: 0 }}
           placeholder="选择状态"
+          value={archiveValue}
           options={archiveOptions}
-          onChange={(v) => goFilter(v as FilterKey)}
+          maxTagCount="responsive"
+          onChange={(vals) => setMultiParam("taskArchive", vals.map(String))}
+          dropdownRender={(menu) =>
+            withClear(menu, () => setMultiParam("taskArchive", []))
+          }
         />
       </div>
     </div>

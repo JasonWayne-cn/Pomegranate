@@ -137,6 +137,7 @@ export function ActivityBar() {
   const setSidePanelVisible = useAppStore((s) => s.setSidePanelVisible);
   const toggleSidePanel = useAppStore((s) => s.toggleSidePanel);
   const urgentTodoCount = useAppStore((s) => s.urgentTodoCount);
+  const dueTodayTodoCount = useAppStore((s) => s.dueTodayTodoCount);
   const refreshTaskStats = useAppStore((s) => s.refreshTaskStats);
   const isHiddenUnlocked = useAppStore((s) => s.isHiddenUnlocked);
   const enabledViews = useAppStore((s) => s.enabledViews);
@@ -380,12 +381,30 @@ export function ActivityBar() {
         >
           {item.icon}
         </Badge>
+      ) : item.view === "daily" ? (
+        <Badge
+          count={dueTodayTodoCount}
+          size="small"
+          offset={[2, -2]}
+          overflowCount={99}
+        >
+          {item.icon}
+        </Badge>
       ) : (
         item.icon
       );
 
     return (
-      <Tooltip key={item.view} title={item.tip ?? item.label} placement="right" mouseEnterDelay={0.15}>
+      <Tooltip
+        key={item.view}
+        title={
+          item.view === "daily"
+            ? `今日到期待办 ${dueTodayTodoCount} 项`
+            : item.tip ?? item.label
+        }
+        placement="right"
+        mouseEnterDelay={0.15}
+      >
         <button
           type="button"
           onClick={() => handleClick(item)}

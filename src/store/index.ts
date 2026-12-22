@@ -384,6 +384,8 @@ interface AppStore {
   tasksListRefreshTick: number;
   /** 未完成 + 紧急的任务数（用于侧边栏红色 Badge） */
   urgentTodoCount: number;
+  /** 未完成 + 当天到期 + 未删除的任务数（用于日记入口 Badge） */
+  dueTodayTodoCount: number;
   /** 任务执行会话：当前活跃会话 ID */
   activeSessionId: string | null;
   /** 任务执行会话：当前活跃会话详情 */
@@ -998,6 +1000,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   tasksListRefreshTick: 0,
   taskStatsTick: 0,
   urgentTodoCount: 0,
+  dueTodayTodoCount: 0,
   activeSessionId: null,
   activeSession: null,
   activeSessionPhases: [],
@@ -1165,6 +1168,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // 于是「全部任务 N」会停在旧数字。tick 每次刷新都变，保证订阅者必然更新。
       set((s) => ({
         urgentTodoCount: stats.urgentTodo,
+        dueTodayTodoCount: stats.dueToday,
         taskStatsTick: s.taskStatsTick + 1,
       }));
     } catch {

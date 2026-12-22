@@ -65,7 +65,13 @@ impl super::Database {
             "t.is_deleted = 0".into(),
         ];
         let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        if let Some(s) = query.status {
+        if let Some(list) = query.statuses.as_ref().filter(|v| !v.is_empty()) {
+            let ph = vec!["?"; list.len()].join(",");
+            where_clauses.push(format!("t.status IN ({})", ph));
+            for s in list {
+                binds.push(Box::new(*s));
+            }
+        } else if let Some(s) = query.status {
             where_clauses.push("t.status = ?".into());
             binds.push(Box::new(s));
         }
@@ -82,7 +88,32 @@ impl super::Database {
             binds.push(Box::new(k));
         }
         // 标签筛选（v108：原「分类」已合并进 tags；点父标签连同所有子孙标签下的任务一起列出）
-        if let Some(tid) = query.tag_id {
+        if let Some(list) = query.tag_ids.as_ref().filter(|v| !v.is_empty()) {
+            let ph = vec!["?"; list.len()].join(",");
+            let exists = format!(
+                "EXISTS (
+                    SELECT 1 FROM task_tags tt
+                    WHERE tt.task_id = t.id AND tt.tag_id IN (
+                        WITH RECURSIVE sub(id) AS (
+                            SELECT id FROM tags WHERE id IN ({ph})
+                            UNION
+                            SELECT c.id FROM tags c JOIN sub ON c.parent_id = sub.id
+                        )
+                        SELECT id FROM sub
+                    )
+                )"
+            );
+            if query.untagged.unwrap_or(false) {
+                where_clauses.push(format!(
+                    "(NOT EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id) OR {exists})"
+                ));
+            } else {
+                where_clauses.push(exists);
+            }
+            for tid in list {
+                binds.push(Box::new(*tid));
+            }
+        } else if let Some(tid) = query.tag_id {
             where_clauses.push(
                 "EXISTS (
                     SELECT 1 FROM task_tags tt
@@ -103,7 +134,13 @@ impl super::Database {
                 .push("NOT EXISTS (SELECT 1 FROM task_tags tt WHERE tt.task_id = t.id)".into());
         }
         // 按项目筛选（项目 = kind='project' 的标签，tasks.project_id 存其 id）
-        if let Some(pid) = query.project_id {
+        if let Some(list) = query.project_ids.as_ref().filter(|v| !v.is_empty()) {
+            let ph = vec!["?"; list.len()].join(",");
+            where_clauses.push(format!("t.project_id IN ({})", ph));
+            for pid in list {
+                binds.push(Box::new(*pid));
+            }
+        } else if let Some(pid) = query.project_id {
             where_clauses.push("t.project_id = ?".into());
             binds.push(Box::new(pid));
         }

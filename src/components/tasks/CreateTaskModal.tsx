@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Modal,
   Input,
   InputNumber,
   Segmented,
@@ -46,19 +45,20 @@ import type {
   CreateTaskInput,
 } from "@/types";
 import { ProjectManageModal } from "./ProjectManageModal";
+import { TaskCategoryManageModal } from "./TaskCategoryManageModal";
 import { MicButton } from "@/components/MicButton";
 import { TaskLinkFileItem } from "./TaskLinkFileItem";
 import { DraggableModalContent } from "@/components/ui/DraggableModalContent";
+import { ModalShell } from "@/components/ui/ModalShell";
 
 type RepeatMode = "none" | "daily" | "weekdays" | "weekly" | "monthly" | "custom";
 type EndMode = "never" | "until" | "count";
 type CustomUnit = "day" | "week" | "month";
 
-/** 模块配置的低/中/高 → TaskPriority（0/1/2） */
+/** 模块配置的高/中/低 → TaskPriority（0=紧急 / 2=不紧急，已取消「一般」） */
 function priorityFromConfig(value: string): TaskPriority {
-  if (value === "low") return 0;
-  if (value === "high") return 2;
-  return 1;
+  if (value === "high") return 0;
+  return 2;
 }
 
 /** 模块配置的重复规则 → 弹窗内部的 RepeatMode */
@@ -85,6 +85,8 @@ function normalizeTaskTitle(v: string): string {
 
 interface Props {
   open: boolean;
+  /** 只渲染内容与底部按钮区（由统一 TaskModal 提供外壳） */
+  bare?: boolean;
   editing?: Task | null;
   /** 新建时预设紧急度（看板某列 + 号传进来） */
   presetPriority?: TaskPriority;
@@ -105,6 +107,7 @@ interface Props {
 
 export function CreateTaskModal({
   open,
+  bare,
   editing,
   presetPriority,
   presetImportant,
@@ -122,7 +125,7 @@ export function CreateTaskModal({
   // 模块设置中心：新建任务的默认优先级 / 默认重复规则。
   // 用 ref 避免把配置对象塞进弹窗初始化 effect 的依赖，导致打开时重复 reset。
   const { values: taskConfig } = useModuleConfig("tasks", {
-    default_priority: "medium",
+    default_priority: "low",
     repeat_default: "none",
   });
   const taskConfigRef = useRef(taskConfig);
@@ -136,7 +139,7 @@ export function CreateTaskModal({
 
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [priority, setPriority] = useState<TaskPriority>(1);
+  const [priority, setPriority] = useState<TaskPriority>(2);
   const [important, setImportant] = useState(false);
   const [dueDate, setDueDate] = useState<Dayjs | null>(null);
   /** 提前多少分钟提醒；null=不提醒；0=准时 */
@@ -156,7 +159,6 @@ export function CreateTaskModal({
     pendingAi?: RecognizedTask | null;
   } | null>(null);
   const [recognizeMode, setRecognizeMode] = useState<TaskRecognizeMode>("auto");
-  const [continuous, setContinuous] = useState(false);
   // ─── 循环提醒状态 ─────────────────────────
   const [repeatMode, setRepeatMode] = useState<RepeatMode>("none");
   const [customInterval, setCustomInterval] = useState(2);
@@ -172,24 +174,15 @@ export function CreateTaskModal({
   // ─── 标签（v108 起与文档标签共用 tags 表，原「分类」合并至此） ───
   const [categories, setCategories] = useState<TagItem[]>([]);
   const [tagIds, setTagIds] = useState<number[]>([]);
+  /** 标签管理弹窗；从标签下拉 footer 的"管理"打开 */
+  const [tagManageOpen, setTagManageOpen] = useState(false);
   // ─── 项目 + 起始日（v41） ─────────────────────
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState<number | null>(null);
-  /** 项目下拉内联新建：是否展开输入框 / 输入值 / 创建中 */
-  const [projectCreating, setProjectCreating] = useState(false);
-  const [newProjectName, setNewProjectName] = useState("");
-  const [projectSaving, setProjectSaving] = useState(false);
   /** 项目管理弹窗（改名/改色/归档/删除）；从下拉 footer 的"管理"打开 */
   const [projectManageOpen, setProjectManageOpen] = useState(false);
   /** 甘特图起始日；可单独存在（没截止也行）或与 dueDate 组成区间 */
   const [startDate, setStartDate] = useState<Dayjs | null>(null);
-  /**
-   * 时间输入模式（滴答清单同款）：
-   * - single「日期」：只有一个截止时刻，日历上落在那一天（老行为）
-   * - range「时间段」：起止区间，甘特图画成条、日历跨天显示
-   * 只是同一组字段（start_date / due_date）的两种录入形态，不新增后端字段。
-   */
-  const [dateMode, setDateMode] = useState<"single" | "range">("single");
 
   useEffect(() => {
     if (open) return;
@@ -274,8 +267,6 @@ export function CreateTaskModal({
       setTagIds(editing.tag_ids ?? []);
       setProjectId(editing.project_id);
       setStartDate(editing.start_date ? dayjs(editing.start_date) : null);
-      // 有起始日 = 这条任务本来就是个区间，打开时直接停在「时间段」页签
-      setDateMode(editing.start_date ? "range" : "single");
       setLinks(
         editing.links.map((l) => ({
           kind: l.kind,
@@ -317,7 +308,6 @@ export function CreateTaskModal({
       setTagIds(presetCategoryId != null ? [presetCategoryId] : []);
       setProjectId(presetProjectId ?? null);
       setStartDate(defaultDay.startOf("day"));
-      setDateMode("range");
       setLinks([]);
       // 循环默认：模块配置的默认规则，未配置时清零
       setRepeatMode(repeatModeFromConfig(cfg.repeat_default));
@@ -328,15 +318,12 @@ export function CreateTaskModal({
       setRepeatUntil(null);
       setRepeatCount(10);
     }
-    setContinuous(false);
     setUrlInputOpen(false);
     setUrlInput("");
     setNotePickerOpen(false);
     setNoteQuery("");
     setNoteOptions([]);
     resetRecognition();
-    setProjectCreating(false);
-    setNewProjectName("");
   }, [open, editing, presetPriority, presetImportant, presetDueDate, presetTitle, presetCategoryId]);
 
   /** 拉候选文档：keyword 空 → 最近 8 条，非空 → 模糊搜前 10 条 */
@@ -418,35 +405,6 @@ export function CreateTaskModal({
       setLinks((prev) => [...prev, { kind: "path", target: picked, label }]);
     } catch (e) {
       message.error(`选择${directory ? "目录" : "文件"}失败: ${e}`);
-    }
-  }
-
-  /**
-   * 下拉内联新建项目：只收名称，颜色按现有项目数轮转取预设色（避免清一色）。
-   * 起始/结束日期、描述等高级字段留给甘特图视图的"项目管理"补充。
-   * 创建成功后刷新项目列表并自动选中新项目。
-   */
-  async function handleCreateProject() {
-    const name = newProjectName.trim();
-    if (!name) {
-      message.warning("请输入项目名称");
-      return;
-    }
-    setProjectSaving(true);
-    try {
-      const color =
-        PROJECT_PRESET_COLORS[projects.length % PROJECT_PRESET_COLORS.length];
-      const newId = await projectApi.create({ name, color });
-      const list = await projectApi.list(false);
-      setProjects(list);
-      setProjectId(newId);
-      setNewProjectName("");
-      setProjectCreating(false);
-      message.success("项目已创建并选中");
-    } catch (e) {
-      message.error(`创建项目失败: ${e}`);
-    } finally {
-      setProjectSaving(false);
     }
   }
 
@@ -532,17 +490,7 @@ export function CreateTaskModal({
         });
         message.success("已创建");
       }
-      if (continuous && !isEdit) {
-        // 连续新建：保留紧急度和截止时间，清空标题/描述/关联
-        setTitle("");
-        setDescription("");
-        setLinks([]);
-        // 上一条的识别卡片 / 撤销快照不能带到下一条，否则撤销会把上一条的内容还原回来
-        resetRecognition();
-        onSaved();
-      } else {
-        onSaved();
-      }
+      onSaved();
     } catch (e) {
       message.error(`保存失败: ${e}`);
     } finally {
@@ -554,7 +502,6 @@ export function CreateTaskModal({
     title: string;
     dueDate: Dayjs | null;
     startDate: Dayjs | null;
-    dateMode: "single" | "range";
     remindBefore: number | null;
     important: boolean;
     priority: TaskPriority;
@@ -569,7 +516,6 @@ export function CreateTaskModal({
     title,
     dueDate,
     startDate,
-    dateMode,
     remindBefore,
     important,
     priority,
@@ -641,10 +587,8 @@ export function CreateTaskModal({
     setDueDate(dueToDayjs(due));
     if (start) {
       setStartDate(dayjs(start));
-      setDateMode("range");
     } else if (base) {
       setStartDate(base.startDate);
-      setDateMode(base.dateMode);
     }
   }
 
@@ -662,7 +606,6 @@ export function CreateTaskModal({
     setTitle(nextTitle);
     setDueDate(nextDue);
     setStartDate(nextStart);
-    setDateMode(r.due && r.start ? "range" : base.dateMode);
     setRemindBefore(r.due && r.remindBefore != null ? r.remindBefore : base.remindBefore);
     setImportant(r.important || base.important);
     setPriority(r.urgent ? 0 : base.priority);
@@ -688,7 +631,6 @@ export function CreateTaskModal({
       setTitle(base.title);
       setDueDate(base.dueDate);
       setStartDate(base.startDate);
-      setDateMode(base.dateMode);
       setRemindBefore(base.remindBefore);
       setImportant(base.important);
       setPriority(base.priority);
@@ -802,33 +744,33 @@ export function CreateTaskModal({
 
   return (
     <>
-    <Modal
-      title={isEdit ? "编辑待办" : "新建待办"}
+    <ModalShell
+      bare={bare}
+      title={isEdit ? "待办编辑" : "新建待办"}
       open={open}
       onCancel={onClose}
-      // 820：标题 + 标签 + 项目同一行放得下，附件条 / 识别卡片 / 时间区按钮也宽裕；
-      // 再宽在 1280 宽的笔记本上会显得空。高度随窗口走，少滚动
-      width={820}
+      // 与待办详情窗一致的宽度（原 820 缩减 20% → 656）
+      width={656}
+      centered
       destroyOnHidden
       // 编辑型 Modal 防误关：点遮罩不关闭（避免填到一半误点关 Modal 丢失编辑）；
       // Esc 仍可关（桌面应用预期行为，配合"取消"按钮）
       maskClosable={false}
-      // 标题栏可拖拽移动弹窗
-      modalRender={(node) => <DraggableModalContent>{node}</DraggableModalContent>}
+      // 标题栏可拖拽移动弹窗；编辑态与待办详情窗共享同一位置
+      modalRender={(node: React.ReactNode) => (
+        <DraggableModalContent
+          positionKey={editing ? `task-modal-${editing.id}` : undefined}
+        >
+          {node}
+        </DraggableModalContent>
+      )}
       styles={{
         body: { maxHeight: "calc(100vh - 240px)", overflowY: "auto", paddingRight: 12 },
       }}
       footer={
-        <div className="flex items-center justify-between">
-          <Checkbox
-            checked={continuous}
-            onChange={(e) => setContinuous(e.target.checked)}
-            disabled={isEdit}
-          >
-            <span className="text-xs">保存后继续新建下一条</span>
-          </Checkbox>
+        <div className="flex items-center justify-end">
           <Space>
-            <Button onClick={onClose}>取消</Button>
+            <Button onClick={onClose}>{isEdit ? "返回" : "取消"}</Button>
             <Button
               type="primary"
               loading={saving}
@@ -937,10 +879,11 @@ export function CreateTaskModal({
           </div>
 
           {/* 开始日期（对应 start_date，配合甘特图）；仅「时间段」模式显示 */}
-          {dateMode === "range" && (
-            <div className="w-[150px] shrink-0 min-w-0">
+          {/* 日期输入区：开始日期与结束日期等宽并紧贴，统一靠右 */}
+          <div className="flex items-start gap-1 shrink-0">
+            <div className="shrink-0 min-w-0 flex flex-col items-end">
               <div
-                className="flex items-center h-6 mb-1 text-[11px]"
+                className="flex items-center justify-end h-6 mb-1 text-[11px] whitespace-nowrap"
                 style={{ color: token.colorTextSecondary }}
               >
                 开始日期
@@ -950,95 +893,115 @@ export function CreateTaskModal({
                 onChange={(v) => setStartDate(v)}
                 format="YYYY-MM-DD"
                 placeholder="开始日期"
-                style={{ width: "100%" }}
+                style={{ width: 124 }}
                 allowClear
                 disabledDate={(d) => (dueDate ? d.isAfter(dueDate, "day") : false)}
               />
             </div>
-          )}
 
-          {/* 结束日期（对应 due_date）+ 日期/时间段切换 */}
-          <div className="w-[190px] shrink-0 min-w-0">
-            <div className="flex items-center justify-between gap-2 h-6 mb-1">
-              <span
-                className="text-[11px]"
-                style={{ color: token.colorTextSecondary }}
-              >
-                结束日期
-              </span>
-              <Segmented
-                size="small"
-                value={dateMode}
-                onChange={(v) => {
-                  const next = v as "single" | "range";
-                  setDateMode(next);
-                  // 切回「日期」时清掉开始日：否则会留下界面上看不见、
-                  // 却仍然生效（甘特图 / 日历跨天条会用到）的区间左端
-                  if (next === "single") setStartDate(null);
-                }}
-                options={[
-                  { label: "日期", value: "single" },
-                  { label: "时间段", value: "range" },
-                ]}
+            {/* 结束日期（对应 due_date） */}
+            <div className="shrink-0 min-w-0 flex flex-col items-end">
+              <div className="flex items-center justify-end h-6 mb-1 whitespace-nowrap">
+                <span
+                  className="text-[11px]"
+                  style={{ color: token.colorTextSecondary }}
+                >
+                  结束日期
+                </span>
+              </div>
+              <DatePicker
+                value={dueDate}
+                onChange={(v) => setDueDate(v ? applyDate(v) : null)}
+                format="YYYY-MM-DD"
+                placeholder="结束日期"
+                style={{ width: 124 }}
               />
             </div>
+          </div>
+        </div>
+
+        {/* 描述 + 截止时间（时间选择）：描述在左，截止时间在右 */}
+        <div className="flex items-start gap-3">
+          <div className="flex-1 min-w-0">
+            <div
+              className="text-[11px] mb-1 flex items-center justify-between"
+              style={{ color: token.colorTextSecondary }}
+            >
+              <span>描述（可选）</span>
+              <span className="flex items-center gap-1">
+                {description.trim() && (
+                  <>
+                    <Button
+                      type="link"
+                      size="small"
+                      style={{ fontSize: 11, paddingInline: 4, height: 20 }}
+                      title="从描述里识别标题、时间、子任务（按设置里的识别方式）"
+                      onClick={() => void runRecognize(description)}
+                    >
+                      识别
+                    </Button>
+                    <Button
+                      type="link"
+                      size="small"
+                      loading={aiRecognizing}
+                      style={{ fontSize: 11, paddingInline: 4, height: 20 }}
+                      title="用 AI 识别标题、时间、子任务、紧急度（需配置模型服务）"
+                      onClick={() => void runRecognize(description, true)}
+                    >
+                      AI 识别
+                    </Button>
+                  </>
+                )}
+                <MicButton
+                  onTranscribed={(text) =>
+                    setDescription((prev) => (prev ? `${prev}\n${text}` : text))
+                  }
+                />
+              </span>
+            </div>
+            <Input.TextArea
+              autoSize={{ minRows: 2, maxRows: 8 }}
+              placeholder="备注 / 上下文"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </div>
+          <div className="shrink-0 flex flex-col items-end">
+            <div
+              className="text-[11px] mb-1"
+              style={{ color: token.colorTextSecondary }}
+            >
+              截止时间
+            </div>
+            {dueDate && (
+              <div
+                className="text-[11px] mb-1 text-right"
+                style={{ color: token.colorTextTertiary, maxWidth: 160 }}
+              >
+                默认 {defaultTime}（
+                <Typography.Link
+                  onClick={handleGoSettingsTaskReminder}
+                  style={{ fontSize: 11 }}
+                >
+                  修改设置
+                </Typography.Link>
+                ）
+              </div>
+            )}
             <DatePicker
+              picker="time"
               value={dueDate}
-              onChange={(v) => setDueDate(v ? applyDate(v) : null)}
-              format="YYYY-MM-DD"
-              placeholder="结束日期"
-              style={{ width: "100%" }}
+              onChange={(v) => v && setDueDate(v)}
+              format="HH:mm"
+              minuteStep={5}
+              allowClear={false}
+              disabled={!dueDate}
+              style={{ width: 120 }}
             />
           </div>
         </div>
 
-        {/* 描述 + 附件：紧跟标题，读任务时先看到「做什么」再看「细节」 */}
-        <div>
-          <div
-            className="text-[11px] mb-1 flex items-center justify-between"
-            style={{ color: token.colorTextSecondary }}
-          >
-            <span>描述（可选）</span>
-            <span className="flex items-center gap-1">
-              {description.trim() && (
-                <>
-                  <Button
-                    type="link"
-                    size="small"
-                    style={{ fontSize: 11, paddingInline: 4, height: 20 }}
-                    title="从描述里识别标题、时间、子任务（按设置里的识别方式）"
-                    onClick={() => void runRecognize(description)}
-                  >
-                    识别
-                  </Button>
-                  <Button
-                    type="link"
-                    size="small"
-                    loading={aiRecognizing}
-                    style={{ fontSize: 11, paddingInline: 4, height: 20 }}
-                    title="用 AI 识别标题、时间、子任务、紧急度（需配置模型服务）"
-                    onClick={() => void runRecognize(description, true)}
-                  >
-                    AI 识别
-                  </Button>
-                </>
-              )}
-              <MicButton
-                onTranscribed={(text) =>
-                  setDescription((prev) => (prev ? `${prev}\n${text}` : text))
-                }
-              />
-            </span>
-          </div>
-          <Input.TextArea
-            autoSize={{ minRows: 2, maxRows: 8 }}
-            placeholder="备注 / 上下文"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </div>
-
-        {/* 紧急度 + 重要性 + 标签 + 项目：同一行 */}
+        {/* 紧急度 + 重要性 + 重复执行：同一行 */}
         <div className="flex items-start gap-3">
           <div className="shrink-0">
             <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
@@ -1065,9 +1028,32 @@ export function CreateTaskModal({
                     <span className="flex items-center gap-1">
                       <span
                         className="inline-block w-2 h-2 rounded-full"
-                        style={{ background: token.colorPrimary }}
+                        style={{ background: token.colorTextQuaternary }}
                       />
-                      一般
+                      不紧急
+                    </span>
+                  ),
+                  value: 2,
+                },
+              ]}
+            />
+          </div>
+          <div className="shrink-0">
+            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
+              重要性
+            </div>
+            <Segmented
+              value={important ? 1 : 0}
+              onChange={(v) => setImportant(v === 1)}
+              options={[
+                {
+                  label: (
+                    <span className="flex items-center gap-1">
+                      <span
+                        className="inline-block w-2 h-2 rounded-full"
+                        style={{ background: token.colorWarning }}
+                      />
+                      重要
                     </span>
                   ),
                   value: 1,
@@ -1079,27 +1065,58 @@ export function CreateTaskModal({
                         className="inline-block w-2 h-2 rounded-full"
                         style={{ background: token.colorTextQuaternary }}
                       />
-                      不急
+                      不重要
                     </span>
                   ),
-                  value: 2,
+                  value: 0,
                 },
               ]}
             />
           </div>
           <div className="shrink-0">
-            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-              重要性（可选）
+            <div className="text-[11px] mb-1 text-right" style={{ color: token.colorTextSecondary }}>
+              重复执行
             </div>
-            <div className="flex items-center h-8">
-              <Checkbox
-                checked={important}
-                onChange={(e) => setImportant(e.target.checked)}
-              >
-                <span className="text-xs">标记为重要</span>
-              </Checkbox>
-            </div>
+            <Select
+              value={repeatMode}
+              onChange={setRepeatMode}
+              disabled={!dueDate}
+              style={{ width: 140 }}
+              options={[
+                { value: "none", label: "不重复" },
+                { value: "daily", label: "每天" },
+                { value: "weekdays", label: "工作日" },
+                { value: "weekly", label: "每周" },
+                { value: "monthly", label: "每月" },
+                { value: "custom", label: "自定义" },
+              ]}
+            />
           </div>
+          <div className="shrink-0 ml-auto">
+            <div className="text-[11px] mb-1 text-right" style={{ color: token.colorTextSecondary }}>
+              是否提醒
+            </div>
+            <Select
+              value={remindBefore}
+              onChange={setRemindBefore}
+              disabled={!dueDate}
+              style={{ width: 130 }}
+              options={[
+                { value: null, label: "不提醒" },
+                { value: 0, label: "准时提醒" },
+                { value: 15, label: "提前 15 分钟" },
+                { value: 30, label: "提前 30 分钟" },
+                { value: 60, label: "提前 1 小时" },
+                { value: 180, label: "提前 3 小时" },
+                { value: 1440, label: "提前 1 天" },
+                { value: 10080, label: "提前 1 周" },
+              ]}
+            />
+          </div>
+        </div>
+
+        {/* 标签 + 项目：同一行 */}
+        <div className="flex items-start gap-3">
           <div className="flex-1 min-w-0">
             <div
               className="text-[11px] mb-1"
@@ -1135,6 +1152,34 @@ export function CreateTaskModal({
                   />
                   {String((n as { title?: unknown }).title ?? "")}
                 </span>
+              )}
+              popupRender={(menu) => (
+                <div>
+                  {menu}
+                  <div
+                    style={{
+                      borderTop: `1px solid ${token.colorBorderSecondary}`,
+                      marginTop: 4,
+                      paddingTop: 4,
+                    }}
+                  >
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<Settings size={12} />}
+                      style={{
+                        width: "100%",
+                        justifyContent: "flex-start",
+                        color: token.colorTextTertiary,
+                      }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setTagManageOpen(true)}
+                      title="标签管理（新建 / 改名 / 改色 / 删除）"
+                    >
+                      管理标签
+                    </Button>
+                  </div>
+                </div>
               )}
             />
           </div>
@@ -1184,146 +1229,25 @@ export function CreateTaskModal({
                       paddingTop: 4,
                     }}
                   >
-                    {projectCreating ? (
-                      <div
-                        className="flex items-center gap-1 px-2 py-1"
-                        // 阻止 mousedown 冒泡，避免点输入框时下拉收起
-                        onMouseDown={(e) => e.preventDefault()}
-                      >
-                        <Input
-                          autoFocus
-                          size="small"
-                          value={newProjectName}
-                          onChange={(e) => setNewProjectName(e.target.value)}
-                          onPressEnter={(e) => {
-                            e.stopPropagation();
-                            void handleCreateProject();
-                          }}
-                          placeholder="项目名称，回车创建"
-                          maxLength={64}
-                          disabled={projectSaving}
-                        />
-                        <Button
-                          size="small"
-                          type="primary"
-                          loading={projectSaving}
-                          onClick={() => void handleCreateProject()}
-                        >
-                          创建
-                        </Button>
-                        <Button
-                          size="small"
-                          type="text"
-                          onClick={() => {
-                            setProjectCreating(false);
-                            setNewProjectName("");
-                          }}
-                        >
-                          取消
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center justify-between gap-1">
-                        <Button
-                          type="text"
-                          size="small"
-                          icon={<Plus size={12} />}
-                          style={{ flex: 1, justifyContent: "flex-start" }}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => setProjectCreating(true)}
-                        >
-                          新建项目
-                        </Button>
-                        <Button
-                          type="text"
-                          size="small"
-                          icon={<Settings size={12} />}
-                          style={{ color: token.colorTextTertiary }}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => setProjectManageOpen(true)}
-                          title="项目管理（改名 / 改色 / 归档 / 删除）"
-                        >
-                          管理
-                        </Button>
-                      </div>
-                    )}
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<Settings size={12} />}
+                      style={{
+                        width: "100%",
+                        justifyContent: "flex-start",
+                        color: token.colorTextTertiary,
+                      }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setProjectManageOpen(true)}
+                      title="项目管理（改名 / 改色 / 归档 / 删除）"
+                    >
+                      管理项目
+                    </Button>
                   </div>
                 </div>
               )}
             />
-          </div>
-        </div>
-
-        {/* 循环执行 + 是否提醒 + 提醒时间：同一行 */}
-        <div className="flex items-start gap-3">
-          <div className="shrink-0">
-            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-              循环执行
-            </div>
-            <Select
-              value={repeatMode}
-              onChange={setRepeatMode}
-              disabled={!dueDate}
-              style={{ width: 140 }}
-              options={[
-                { value: "none", label: "不重复" },
-                { value: "daily", label: "每天" },
-                { value: "weekdays", label: "工作日" },
-                { value: "weekly", label: "每周" },
-                { value: "monthly", label: "每月" },
-                { value: "custom", label: "自定义" },
-              ]}
-            />
-          </div>
-          <div className="shrink-0">
-            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-              是否提醒
-            </div>
-            <Select
-              value={remindBefore}
-              onChange={setRemindBefore}
-              disabled={!dueDate}
-              style={{ width: 150 }}
-              options={[
-                { value: null, label: "不提醒" },
-                { value: 0, label: "准时提醒" },
-                { value: 15, label: "提前 15 分钟" },
-                { value: 30, label: "提前 30 分钟" },
-                { value: 60, label: "提前 1 小时" },
-                { value: 180, label: "提前 3 小时" },
-                { value: 1440, label: "提前 1 天" },
-                { value: 10080, label: "提前 1 周" },
-              ]}
-            />
-          </div>
-          <div className="flex-1 min-w-0">
-            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-              提醒时间
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <DatePicker
-                picker="time"
-                value={dueDate}
-                onChange={(v) => v && setDueDate(v)}
-                format="HH:mm"
-                minuteStep={5}
-                allowClear={false}
-                disabled={!dueDate}
-                style={{ width: 120 }}
-              />
-              {dueDate && (
-                <span className="text-[11px]" style={{ color: token.colorTextTertiary }}>
-                  默认 {defaultTime}（
-                  <Typography.Link
-                    onClick={handleGoSettingsTaskReminder}
-                    style={{ fontSize: 11 }}
-                  >
-                    去设置中修改
-                  </Typography.Link>
-                  ）
-                </span>
-              )}
-            </div>
           </div>
         </div>
 
@@ -1573,8 +1497,24 @@ export function CreateTaskModal({
           </div>
         </div>
       </div>
-    </Modal>
-    {/* 项目管理弹窗：从项目下拉 footer 的"管理"打开；关闭后刷新项目列表（改名/删除/归档需即时反映到下拉） */}
+    </ModalShell>
+    {/* 标签管理弹窗：从标签下拉 footer 的"管理标签"打开 */}
+    <TaskCategoryManageModal
+      open={tagManageOpen}
+      onClose={() => setTagManageOpen(false)}
+      onChanged={() => {
+        tagApi
+          .list("tag")
+          .then((list) => {
+            setCategories(list);
+            setTagIds((prev) =>
+              prev.filter((id) => list.some((t) => t.id === id)),
+            );
+          })
+          .catch(() => {});
+      }}
+    />
+    {/* 项目管理弹窗：从项目下拉 footer 的"管理项目"打开；关闭后刷新项目列表（改名/删除/归档需即时反映到下拉） */}
     <ProjectManageModal
       open={projectManageOpen}
       onClose={() => setProjectManageOpen(false)}
@@ -1606,19 +1546,6 @@ function formatReminderAt(t: Dayjs): string {
   if (diff === -1) return `昨天 ${hm}`;
   return `${t.format("YYYY-MM-DD")} ${hm}`;
 }
-
-/** 项目预设色（与 ProjectManageModal 一致）：内联新建项目时按项目数轮转取色 */
-const PROJECT_PRESET_COLORS = [
-  "var(--kb-primary)",
-  "#52c41a",
-  "#faad14",
-  "#ff4d4f",
-  "#722ed1",
-  "#13c2c2",
-  "#eb2f96",
-  "#fa8c16",
-  "var(--kb-text-tertiary)",
-];
 
 /** 星期选项：ISO 1=Mon..7=Sun */
 const WEEKDAY_OPTIONS = [

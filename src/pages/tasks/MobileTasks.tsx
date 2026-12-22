@@ -42,14 +42,13 @@ import { MChip, MGroup, MPageHeader, MTag, LinkBadge } from "@/components/mobile
  */
 
 const FILTER_MENU: { key: SmartFilter; label: string }[] = [
-  { key: "todo", label: "全部任务" },
+  { key: "todo", label: "待办" },
   { key: "overdue", label: "逾期任务" },
   { key: "today", label: "今天的任务" },
   { key: "week", label: "本周的任务" },
   { key: "no-date", label: "无日期任务" },
   { key: "urgent", label: "紧急任务" },
-  { key: "normal", label: "普通任务" },
-  { key: "low", label: "低优先级" },
+  { key: "low", label: "不紧急" },
   { key: "recurring", label: "循环任务" },
   { key: "linked", label: "有关联任务" },
   { key: "done", label: "已完成" },
@@ -67,7 +66,7 @@ const GROUP_LABEL: Record<Group, string> = {
 
 const PRIORITY_COLOR: Record<number, string> = {
   0: "var(--m-bad)",
-  1: "var(--m-accent)",
+  1: "var(--m-ink4)",
   2: "var(--m-ink4)",
 };
 
@@ -490,7 +489,7 @@ function TaskRow({ task, onToggle, onOpen, onMenu, categoryOf }: { task: Task } 
           </div>
         )}
       </div>
-      {!done && <span className="m-dot mt-2" style={{ background: PRIORITY_COLOR[task.priority] ?? "var(--m-accent)" }} aria-label={task.priority === 0 ? "紧急" : task.priority === 2 ? "低" : "普通"} />}
+      {!done && <span className="m-dot mt-2" style={{ background: PRIORITY_COLOR[task.priority] ?? "var(--m-accent)" }} aria-label={task.priority === 0 ? "紧急" : "不紧急"} />}
     </div>
   );
 }

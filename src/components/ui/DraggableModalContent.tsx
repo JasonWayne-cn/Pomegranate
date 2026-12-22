@@ -4,9 +4,14 @@ interface Props {
   children: ReactNode;
   /** 变化时把拖拽偏移重置回初始位置（如详情弹窗切换查看的任务） */
   resetKey?: unknown;
+  /** 共享拖拽位置的键：详情/编辑等多个弹窗传同一个键时位置保持一致 */
+  positionKey?: string;
   /** 允许作为拖拽手柄的选择器（默认弹窗标题栏） */
   dragHandleSelector?: string;
 }
+
+/** 跨弹窗实例共享的拖拽偏移（例如待办详情 → 待办编辑保持同一位置） */
+const positionStore = new Map<string, { x: number; y: number }>();
 
 /**
  * 可拖拽的 Modal 内容包装（配合 antd Modal 的 `modalRender` 使用）。
@@ -18,10 +23,13 @@ interface Props {
 export function DraggableModalContent({
   children,
   resetKey,
+  positionKey,
   dragHandleSelector = ".ant-modal-header",
 }: Props) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const posRef = useRef({ x: 0, y: 0 });
+  const positionKeyRef = useRef(positionKey);
+  positionKeyRef.current = positionKey;
   const dragRef = useRef<{
     startX: number;
     startY: number;
@@ -29,13 +37,14 @@ export function DraggableModalContent({
     originY: number;
   } | null>(null);
 
-  // 切换目标（如详情切任务）时回到居中初始位置
+  // 切换目标（如详情切任务）时恢复该目标上次的拖拽位置；没有则回到居中初始位置
   useEffect(() => {
-    posRef.current = { x: 0, y: 0 };
+    const saved = positionKey ? positionStore.get(positionKey) : undefined;
+    posRef.current = saved ? { ...saved } : { x: 0, y: 0 };
     if (wrapperRef.current) {
-      wrapperRef.current.style.transform = "translate(0px, 0px)";
+      wrapperRef.current.style.transform = `translate(${posRef.current.x}px, ${posRef.current.y}px)`;
     }
-  }, [resetKey]);
+  }, [resetKey, positionKey]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -44,6 +53,8 @@ export function DraggableModalContent({
       const nx = d.originX + (e.clientX - d.startX);
       const ny = d.originY + (e.clientY - d.startY);
       posRef.current = { x: nx, y: ny };
+      const key = positionKeyRef.current;
+      if (key) positionStore.set(key, { x: nx, y: ny });
       if (wrapperRef.current) {
         wrapperRef.current.style.transform = `translate(${nx}px, ${ny}px)`;
       }

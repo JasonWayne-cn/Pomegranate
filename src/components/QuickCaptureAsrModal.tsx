@@ -214,7 +214,7 @@ export function QuickCaptureAsrModal({ open, onClose }: Props) {
       const sug = await aiPlanApi.extractTaskFromText(text.trim());
       await taskApi.create({
         title: sug.title?.trim() || text.trim(),
-        priority: (sug.priority ?? 1) as 0 | 1 | 2,
+        priority: (sug.priority === 0 ? 0 : 2) as 0 | 2,
         important: sug.important ?? false,
         due_date: sug.dueDate ?? null,
         remind_before_minutes: sug.remindBefore ?? null,

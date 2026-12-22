@@ -286,11 +286,10 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
             key: "default_priority",
             label: "默认优先级",
             type: "select",
-            defaultValue: "medium",
+            defaultValue: "low",
             options: [
-              { label: "低", value: "low" },
-              { label: "中", value: "medium" },
-              { label: "高", value: "high" },
+              { label: "不紧急", value: "low" },
+              { label: "紧急", value: "high" },
             ],
           },
           {

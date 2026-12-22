@@ -45,13 +45,30 @@ function buildGrid(anchor: Dayjs): Dayjs[] {
   return Array.from({ length: 42 }, (_, i) => gridStart.add(i, "day"));
 }
 
-function priorityColor(
-  p: Task["priority"],
+/** 由 priority + important 推导四象限（与 QuadrantView 口径一致） */
+function quadrantOf(t: Task): 1 | 2 | 3 | 4 {
+  const urgent = t.priority === 0;
+  if (urgent && t.important) return 1;
+  if (!urgent && t.important) return 2;
+  if (urgent && !t.important) return 3;
+  return 4;
+}
+
+const QUADRANT_META: Record<
+  1 | 2 | 3 | 4,
+  { label: string; hint: string; colorKey: "colorError" | "colorWarning" | "colorPrimary" | "colorTextTertiary" }
+> = {
+  1: { label: "立即做", hint: "重要 · 紧急", colorKey: "colorError" },
+  2: { label: "计划做", hint: "重要 · 不紧急", colorKey: "colorWarning" },
+  3: { label: "委派 / 赶做", hint: "不重要 · 紧急", colorKey: "colorPrimary" },
+  4: { label: "可删 / 延后", hint: "不重要 · 不紧急", colorKey: "colorTextTertiary" },
+};
+
+function quadrantColor(
+  t: Task,
   token: ReturnType<typeof antdTheme.useToken>["token"],
 ) {
-  if (p === 0) return token.colorError;
-  if (p === 1) return token.colorPrimary;
-  return token.colorTextQuaternary;
+  return token[QUADRANT_META[quadrantOf(t)].colorKey];
 }
 
 /**
@@ -65,8 +82,8 @@ function withAlpha(color: string, alphaHex: string) {
 
 /**
  * 按当前配色依据解析任务的展示色。
- * - priority：紧急度三色（老行为）
- * - category：任务分类的自定义色；未分类 / 分类表缺失时退回灰色
+ * - priority：四象限划分（立即做 / 计划做 / 委派·赶做 / 可删·延后）
+ * - category：标签自定义色；无标签 / 标签表缺失时退回灰色
  */
 function resolveTaskColor(
   t: Task,
@@ -84,7 +101,7 @@ function resolveTaskColor(
       : undefined;
     return c?.color || token.colorTextQuaternary;
   }
-  return priorityColor(t.priority, token);
+  return quadrantColor(t, token);
 }
 
 export function CalendarView({
@@ -130,36 +147,33 @@ export function CalendarView({
 
   const stats = useMemo(() => {
     const active = tasks.filter((t) => t.status === 0);
+    const quadCounts: Record<1 | 2 | 3 | 4, number> = { 1: 0, 2: 0, 3: 0, 4: 0 };
+    for (const t of active) quadCounts[quadrantOf(t)]++;
     return {
-      urgent: active.filter((t) => t.priority === 0).length,
-      normal: active.filter((t) => t.priority === 1).length,
-      low: active.filter((t) => t.priority === 2).length,
+      quads: quadCounts,
       done: tasks.filter((t) => t.status === 1).length,
     };
   }, [tasks]);
 
-  // 分类图例：只列"当前数据里真出现过"的分类，按条数降序取前 6 个，
-  // 避免用户建了几十个分类时图例把整行撑爆。
+  // 标签图例：列出全部标签的名称与颜色（按未完成任务数降序），没有用过任务的标签也保留
   const categoryLegend = useMemo(() => {
     if (colorBy !== "category") return [];
-    const counter = new Map<number | null, number>();
+    const counter = new Map<number, number>();
     for (const t of tasks) {
-      if (t.status !== 0) continue; // 与紧急度图例口径一致：只数未完成
-      const key = t.tag_ids && t.tag_ids.length > 0 ? t.tag_ids[0] : null;
-      counter.set(key, (counter.get(key) ?? 0) + 1);
+      if (t.status !== 0) continue; // 与四象限图例口径一致：只数未完成
+      for (const id of new Set(t.tag_ids ?? [])) {
+        counter.set(id, (counter.get(id) ?? 0) + 1);
+      }
     }
-    return [...counter.entries()]
-      .map(([id, count]) => {
-        const c = id != null ? categoryMap?.get(id) : undefined;
-        return {
-          key: id ?? "none",
-          count,
-          name: c?.name ?? "未分类",
-          color: c?.color || token.colorTextQuaternary,
-        };
-      })
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 6);
+    const tags = categoryMap ? [...categoryMap.values()] : [];
+    return tags
+      .map((c) => ({
+        key: c.id,
+        count: counter.get(c.id) ?? 0,
+        name: c.name,
+        color: c.color || token.colorTextQuaternary,
+      }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
   }, [colorBy, tasks, categoryMap, token]);
 
   async function handleDropOnDate(e: React.DragEvent, ymd: string) {
@@ -250,29 +264,29 @@ export function CalendarView({
             value={colorBy}
             onChange={(v) => setColorBy(v as "priority" | "category")}
             options={[
-              { label: "紧急度", value: "priority" },
-              { label: "分类", value: "category" },
+              { label: "四象限", value: "priority" },
+              { label: "标签", value: "category" },
             ]}
             title="任务条的配色依据"
           />
           {colorBy === "priority" ? (
-            <>
-              <span className="flex items-center gap-1">
-                <Dot color={token.colorError} /> 紧急 {stats.urgent}
+            ([1, 2, 3, 4] as const).map((q) => (
+              <span
+                key={q}
+                className="flex items-center gap-1"
+                title={QUADRANT_META[q].hint}
+              >
+                <Dot color={token[QUADRANT_META[q].colorKey]} /> {QUADRANT_META[q].label}{" "}
+                {stats.quads[q]}
               </span>
-              <span className="flex items-center gap-1">
-                <Dot color={token.colorPrimary} /> 一般 {stats.normal}
-              </span>
-              <span className="flex items-center gap-1">
-                <Dot color={token.colorTextQuaternary} /> 不急 {stats.low}
-              </span>
-            </>
+            ))
           ) : categoryLegend.length === 0 ? (
-            <span style={{ color: token.colorTextTertiary }}>暂无进行中的任务</span>
+            <span style={{ color: token.colorTextTertiary }}>暂无标签</span>
           ) : (
             categoryLegend.map((c) => (
               <span key={c.key} className="flex items-center gap-1">
-                <Dot color={c.color} /> {c.name} {c.count}
+                <Dot color={c.color} /> {c.name}
+                {c.count > 0 ? ` ${c.count}` : ""}
               </span>
             ))
           )}

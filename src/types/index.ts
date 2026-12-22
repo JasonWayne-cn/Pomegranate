@@ -1574,7 +1574,7 @@ export interface AiRecognizedTask {
   /** 时间段起始日 'YYYY-MM-DD' */
   startDate?: string | null;
   remindBefore?: number | null;
-  /** 0=紧急 / 1=一般 / 2=不急 */
+  /** 0=紧急 / 1=历史遗留(按不紧急处理) / 2=不紧急 */
   priority?: number | null;
   important?: boolean | null;
   location?: string | null;
@@ -2479,12 +2479,18 @@ export interface UpdateTaskInput {
 
 export interface TaskQuery {
   status?: TaskStatus;
+  /** 多状态筛选（非空时优先于 status） */
+  statuses?: TaskStatus[];
   keyword?: string;
   priority?: TaskPriority;
   /** 某个标签（含其所有子孙标签）过滤 */
   tag_id?: number | null;
+  /** 多个标签（含各自子孙标签；非空时优先于 tag_id） */
+  tag_ids?: number[];
   /** 只看归属该项目（tags.id，kind='project'）的任务 */
   project_id?: number | null;
+  /** 多个项目（非空时优先于 project_id） */
+  project_ids?: number[];
   /** true 时只看没有任何标签的任务（"未分类"） */
   untagged?: boolean;
   /** 日记页「当天待办」：'YYYY-MM-DD'，截止在这天或这天完成的待办（不含已放弃） */

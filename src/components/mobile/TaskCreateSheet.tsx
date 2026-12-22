@@ -109,7 +109,7 @@ export function TaskCreateSheet({ open, onClose, onCreated }: TaskCreateSheetPro
       const input: CreateTaskInput = {
         title: t,
         description: note.trim() || null,
-        priority: urgent ? 0 : 1,
+        priority: urgent ? 0 : 2,
         important,
         due_date: due,
         remind_before_minutes: remind,

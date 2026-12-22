@@ -48,8 +48,7 @@ interface DraftTask extends TaskSuggestion {
 
 const PRIORITY_OPTIONS = [
   { value: 0, label: "紧急" },
-  { value: 1, label: "普通" },
-  { value: 2, label: "低" },
+  { value: 2, label: "不紧急" },
 ];
 
 const REMIND_OPTIONS = [
@@ -79,7 +78,7 @@ function quadrantOf(
 function toDraft(s: TaskSuggestion, idx: number): DraftTask {
   return {
     ...s,
-    priority: s.priority ?? 1,
+    priority: s.priority === 0 ? 0 : 2,
     important: s.important ?? false,
     uid: `goal-${Date.now()}-${idx}`,
     selected: true,
@@ -229,7 +228,7 @@ export function PlanFromGoalModal({ open, onClose, onSaved }: Props) {
       try {
         await taskApi.create({
           title: d.title.trim(),
-          priority: (d.priority ?? 1) as 0 | 1 | 2,
+          priority: (d.priority === 0 ? 0 : 2) as 0 | 2,
           important: !!d.important,
           due_date: d.dueDate ?? null,
           remind_before_minutes:
@@ -743,7 +742,7 @@ function DraftRow({
             </span>
             <Select
               size="small"
-              value={draft.priority ?? 1}
+              value={draft.priority === 0 ? 0 : 2}
               onChange={(v) => onChange({ priority: v })}
               options={PRIORITY_OPTIONS}
               style={{ width: 72 }}

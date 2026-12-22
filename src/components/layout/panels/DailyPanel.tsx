@@ -71,6 +71,7 @@ export function DailyPanel() {
   const { token } = antdTheme.useToken();
   const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
   const taskStatsTick = useAppStore((s) => s.taskStatsTick);
+  const dueTodayTodoCount = useAppStore((s) => s.dueTodayTodoCount);
 
   const selectedDate = searchParams.get("date") ?? todayStr();
   const today = todayStr();
@@ -118,10 +119,29 @@ export function DailyPanel() {
       .then((list) => {
         if (cancelled) return;
         const map = new Map<string, number>();
+        const addDay = (d: string) =>
+          map.set(d, (map.get(d) ?? 0) + 1);
+        const toUtc = (ymd: string) => {
+          const [y, m, d] = ymd.split("-").map(Number);
+          return Date.UTC(y, m - 1, d);
+        };
         for (const t of list) {
           if (!t.due_date) continue;
-          const d = t.due_date.slice(0, 10);
-          map.set(d, (map.get(d) ?? 0) + 1);
+          const dueDay = t.due_date.slice(0, 10);
+          const startDay = t.start_date?.slice(0, 10);
+          // 时间段任务：覆盖区间内每一天都计入
+          if (startDay && startDay < dueDay) {
+            const startMs = toUtc(startDay);
+            const endMs = toUtc(dueDay);
+            // 防御异常区间（如超过 366 天）只算结束日
+            if (endMs - startMs <= 366 * 86400000) {
+              for (let ms = startMs; ms <= endMs; ms += 86400000) {
+                addDay(new Date(ms).toISOString().slice(0, 10));
+              }
+              continue;
+            }
+          }
+          addDay(dueDay);
         }
         setTaskCountsByDate(map);
       })
@@ -356,6 +376,7 @@ export function DailyPanel() {
             >
               <span>本月 {sortedDates.length} 篇日记</span>
               <span>{monthTaskCount} 项待办</span>
+              <span>今日到期待办 {dueTodayTodoCount} 项</span>
             </div>
           </>
         ) : (
