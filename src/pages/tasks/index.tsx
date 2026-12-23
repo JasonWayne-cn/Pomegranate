@@ -52,7 +52,7 @@ import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { MicButton } from "@/components/MicButton";
 import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
-import type { Project, Tag, Task, TaskPriority, TaskWidgetPage } from "@/types";
+import type { Project, Tag, Task, TaskPriority, TaskWidget, TaskWidgetPage } from "@/types";
 
 type ViewMode =
   | "list"
@@ -68,7 +68,7 @@ import { KanbanView } from "@/components/tasks/KanbanView";
 import { QuadrantView } from "@/components/tasks/QuadrantView";
 import { CalendarView } from "@/components/tasks/CalendarView";
 import { GanttView } from "@/components/tasks/GanttView";
-import { PinToDesktopButton } from "@/components/tasks/PinToDesktopButton";
+import { PinToDesktopSwitch } from "@/components/tasks/PinToDesktopSwitch";
 import { TaskQuickQueries } from "@/components/tasks/TaskQuickQueries";
 
 const { Text, Paragraph } = Typography;
@@ -355,7 +355,7 @@ export function DesktopTasksPage({
   const [createOpen, setCreateOpen] = useState(false);
   /** 行点击 → 统一弹窗（默认只读详情，可切编辑）；hover Edit / 右键菜单也先进入详情 */
   const [detailViewing, setDetailViewing] = useState<Task | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>(() => initialViewMode ?? "list");
+  const [viewMode, setViewMode] = useState<ViewMode>(() => initialViewMode ?? "quadrant");
   const [keyword, setKeyword] = useState(() => initialKeyword ?? "");
   const pluginViews = usePluginTaskViews();
   useEffect(() => {
@@ -399,6 +399,20 @@ export function DesktopTasksPage({
     keyword,
     viewMode,
   ]);
+  /** 「贴桌面」开关：判断某张便签是否属于当前待办页（忽略视图/搜索词，便于复用最近设置） */
+  const pinBelongs = useCallback(
+    (w: TaskWidget) => {
+      if (w.view !== "page" || !w.page) return false;
+      const p = w.page;
+      return (
+        p.filters.join(",") === pageState.filters.join(",") &&
+        p.category === pageState.category &&
+        p.project === pageState.project &&
+        p.archive === pageState.archive
+      );
+    },
+    [pageState],
+  );
   const [presetPriority, setPresetPriority] = useState<TaskPriority | undefined>(undefined);
   const [presetImportant, setPresetImportant] = useState<boolean | undefined>(undefined);
   const [presetDueDate, setPresetDueDate] = useState<string | undefined>(undefined);
@@ -833,45 +847,38 @@ export function DesktopTasksPage({
             ]}
           />
           {!inWidget && (
-            <PinToDesktopButton
-              currentCategory={
-                categoryParam && categoryParam !== "none"
-                  ? (categoryMap.get(Number(categoryParam)) ?? null)
-                  : null
-              }
-              pageState={pageState}
-            />
+            <PinToDesktopSwitch pageState={pageState} belongs={pinBelongs} />
           )}
         </div>
       </div>
       )}
 
-      {/* 搜索 + 添加待办 / AI 执行 */}
-      <div className="flex items-center gap-2 mb-3 flex-shrink-0">
-        <Input
-          placeholder="搜索任务标题 / 描述"
-          prefix={<Search size={14} style={{ color: token.colorTextQuaternary }} />}
-          suffix={
-            <MicButton
-              size="small"
-              stripTrailingPunctuation
-              onTranscribed={(text) =>
-                setKeyword((prev) => (prev ? `${prev} ${text}` : text))
-              }
-            />
-          }
-          value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
-          allowClear
-          className="flex-1 min-w-0"
-        />
-        <NewTodoButton
-          onSaved={() => {
-            loadTasks();
-            useAppStore.getState().refreshTaskStats();
-          }}
-        />
-        {!inWidget && (
+      {/* 搜索 + 添加待办 / AI 执行（桌面待办窗里搜索已提到标题栏、并去掉添加按钮，整行隐藏） */}
+      {!inWidget && (
+        <div className="flex items-center gap-2 mb-3 flex-shrink-0">
+          <Input
+            placeholder="搜索任务标题 / 描述"
+            prefix={<Search size={14} style={{ color: token.colorTextQuaternary }} />}
+            suffix={
+              <MicButton
+                size="small"
+                stripTrailingPunctuation
+                onTranscribed={(text) =>
+                  setKeyword((prev) => (prev ? `${prev} ${text}` : text))
+                }
+              />
+            }
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            allowClear
+            className="flex-1 min-w-0"
+          />
+          <NewTodoButton
+            onSaved={() => {
+              loadTasks();
+              useAppStore.getState().refreshTaskStats();
+            }}
+          />
           <Tooltip title="AI 渐进式执行任务计划">
             <Button
               icon={<Bot size={14} />}
@@ -880,10 +887,11 @@ export function DesktopTasksPage({
               AI 执行
             </Button>
           </Tooltip>
-        )}
-      </div>
+        </div>
+      )}
 
-      {embedded && (
+      {/* 筛选栏（时间/标签/项目/归档）：桌面待办窗里去掉 */}
+      {embedded && !inWidget && (
         <div className="mb-3 flex-shrink-0">
           <TaskQuickQueries layout="row" />
         </div>

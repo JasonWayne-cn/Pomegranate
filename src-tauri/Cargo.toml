@@ -9,7 +9,7 @@ members = ["kb-core", "mcp"]
 
 [package]
 name = "pomegranate"
-version = "2.3.3"
+version = "2.3.4"
 description = "智能笔记本桌面应用"
 authors = ["wenjq"]
 edition = "2021"
@@ -138,8 +138,6 @@ latex2mathml = "0.2.3"
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 # 系统托盘 feature
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
-# 桌面窗口毛玻璃背景（Windows Acrylic / macOS vibrancy）
-window-vibrancy = "0.8"
 # 桌面专属插件
 tauri-plugin-updater = "2"
 tauri-plugin-autostart = "2"
@@ -183,8 +181,8 @@ bzip2 = "0.4"
 # 用来把 WebView 的渲染比例同步成窗口实际缩放（见 src/window_memory/glue.rs）。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
-    "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",
 ] }

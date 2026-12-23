@@ -2,12 +2,17 @@ import { useEffect, useRef } from "react";
 import { ConfigProvider, theme, App as AntdApp, message } from "antd";
 import GlobalNativeTooltip from "@/components/GlobalNativeTooltip";
 import zhCN from "antd/locale/zh_CN";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { useAppStore } from "@/store";
 import { AppRouter } from "@/Router";
-import { getAntdComponents, getAntdTokens } from "@/theme/tokens";
+import {
+  getAntdComponents,
+  getAntdTokens,
+  type ThemeCategory,
+  type ThemeMode,
+} from "@/theme/tokens";
 import { TaskReminderListener } from "@/components/tasks/TaskReminderListener";
 import { AiImportRequestHost } from "@/components/ai/AiImportRequestHost";
 import { MigrationCrashNotice } from "@/components/datadir/MigrationCrashNotice";
@@ -74,13 +79,47 @@ function App() {
     paddingLG: Math.round(24 * uiScale),
   };
 
-  // 同步主题到 DOM，供 CSS 选择器使用
+  // 同步主题到 DOM，供 CSS 选择器使用；同时广播给其它窗口，
+  // 让待办便签等子窗口（经典风格）跟随主程序当前主题。
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", activeTheme);
     document.documentElement.setAttribute("data-theme-category", themeCategory);
     // v4 公共组件规则作用域：旧主题块保留但不再命中（见 themes.css）
     document.documentElement.setAttribute("data-theme-engine", "v4");
-  }, [activeTheme, themeCategory]);
+    void emit("theme:changed", { themeCategory, lightTheme, darkTheme });
+  }, [activeTheme, themeCategory, lightTheme, darkTheme]);
+
+  // 监听其它窗口的主题变更：子窗口（独立 WebView，store 各是各的）据此同步主题。
+  // 幂等：收到的值若与当前一致则跳过，避免自己广播自己再触发时产生循环。
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ themeCategory: string; lightTheme: string; darkTheme: string }>(
+      "theme:changed",
+      (e) => {
+        const p = e.payload;
+        const s = useAppStore.getState();
+        if (
+          s.themeCategory !== p.themeCategory ||
+          s.lightTheme !== p.lightTheme ||
+          s.darkTheme !== p.darkTheme
+        ) {
+          useAppStore.setState({
+            themeCategory: p.themeCategory as ThemeCategory,
+            lightTheme: p.lightTheme as ThemeMode,
+            darkTheme: p.darkTheme as ThemeMode,
+          });
+        }
+      },
+    ).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // 监听 db:reloaded：从 zip 导入快照后 Rust 侧会热重载 Connection 并 emit 此事件，
   // 前端收到后批量 bump 各 refresh tick，让所有视图（文档列表 / 文件夹 / 标签 / 任务）

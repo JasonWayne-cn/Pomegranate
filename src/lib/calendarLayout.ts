@@ -14,6 +14,19 @@ import type { Task } from "@/types";
 /** 每周最多并排显示几条；超出的折叠成 "+N" 提示 */
 export const MAX_LANES = 3;
 
+/**
+ * 桌面待办窗紧凑日历的行高参数。
+ * 常规行高 104px 时 6 周 ≈ 624px，超出窗口会在日历网格里出现垂直滚动条；
+ * 紧凑模式把跑道压矮（18px/条，3 条 + 日期头 = 80px），让 6 周在窗口内放下。
+ */
+export const COMPACT_LANE_H = 18;
+export const COMPACT_BAR_H = 16;
+export const COMPACT_WEEK_MIN_H = 80;
+/** 常规（主程序日历）的对应值 */
+export const NORMAL_LANE_H = 21;
+export const NORMAL_BAR_H = 19;
+export const NORMAL_WEEK_MIN_H = 104;
+
 /** 一条任务在某一周里占据的横条 */
 export interface Bar {
   task: Task;

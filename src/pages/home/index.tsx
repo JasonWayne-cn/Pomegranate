@@ -89,10 +89,13 @@ import type {
   Task,
   AiConversation,
   NotesOnDay,
+  TaskWidget,
+  TaskWidgetPage,
 } from "@/types";
 import { SubtaskList } from "@/components/tasks/SubtaskList";
 import { TaskModal } from "@/components/tasks/TaskModal";
 import { CreateTaskModal } from "@/components/tasks/CreateTaskModal";
+import { PinToDesktopSwitch } from "@/components/tasks/PinToDesktopSwitch";
 import {
   escapeHtml,
   fileToBase64,
@@ -105,6 +108,31 @@ const { Text } = Typography;
 
 /** 待办速览的四个分组 */
 type TodoTab = "overdue" | "today" | "upcoming" | "noDue";
+
+/** 首页「待办」卡片贴到桌面的整页状态：全部未完成 + 日历视图 */
+const HOME_TODO_PAGE: TaskWidgetPage = {
+  filters: ["todo"],
+  category: null,
+  project: null,
+  archive: null,
+  keyword: "",
+  viewMode: "calendar",
+};
+
+/** 判断某张便签是否是首页的「默认待办页」（用于贴桌面开关复用最近设置） */
+function isHomeTodoPageShape(w: TaskWidget): boolean {
+  if (w.view !== "page" || !w.page) return false;
+  const p = w.page;
+  return (
+    p.filters.length === 1 &&
+    p.filters[0] === "todo" &&
+    !p.category &&
+    !p.project &&
+    !p.archive &&
+    !p.keyword
+    // 不要求 viewMode：用户在桌面窗里切换视图后，仍是同一张窗
+  );
+}
 
 /** 首页「问 AI」推荐问题：通用、不依赖具体笔记内容 */
 const ASK_AI_SUGGESTIONS = ["总结我这周写的内容", "最近有哪些没写完的笔记", "找出没有链接的孤立笔记"];
@@ -1250,16 +1278,22 @@ function DesktopHomePage() {
             </span>
           ),
           extra: (
-            <button
-              type="button"
-              className="kb-lnk"
-              onClick={() =>
-                navigate(`/daily?date=${todayYmd()}&taskFilter=todo`)
-              }
-            >
-              全部待办
-              <ChevronRight size={12} />
-            </button>
+            <span className="flex items-center gap-3">
+              <PinToDesktopSwitch
+                pageState={HOME_TODO_PAGE}
+                belongs={isHomeTodoPageShape}
+              />
+              <button
+                type="button"
+                className="kb-lnk"
+                onClick={() =>
+                  navigate(`/daily?date=${todayYmd()}&taskFilter=todo`)
+                }
+              >
+                全部待办
+                <ChevronRight size={12} />
+              </button>
+            </span>
           ),
         };
       case "recent":

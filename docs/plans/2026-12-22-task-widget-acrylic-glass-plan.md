@@ -18,21 +18,21 @@
   - Windows 10 v1809+ 走 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`；
   - Windows 11 build ≥ 22523 走 `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW`；
   - 不支持时返回错误，仅记录 warn 并降级为普通透明窗口。
-- 在 `services/task_widget.rs::open_window` 建窗成功后调用：
-  ```rust
-  #[cfg(target_os = "windows")]
-  if let Err(e) = window_vibrancy::apply_acrylic(&win, Some((16, 40, 80, 150))) {
-      log::warn!("[task-widget] Acrylic 不可用，降级透明背景: {}", e);
-  }
-  ```
+- 建窗完成后**不叠加任何系统模糊/亚克力**：`transparent(true)` 透明窗口 + 前端 CSS
+  `--kb-widget-alpha` 控制玻璃底色透明度（100% 完全透出清晰桌面，低档位平滑过渡）。
+  > 后续修正：Windows 11 的 DWM 系统亚克力（`apply_acrylic` → `DWMSBT_TRANSIENTWINDOW`）
+  > 会按系统深浅色铺近乎不透明的深色底且不接受自定义色调；SWCA 模糊（`AccentFlags=0/2`）
+  > 在不同环境下同样会留下深色磨砂或造成 100%→95% 档位突变。因此全部移除，
+  > 并移除 `window-vibrancy` 依赖，透明度完全由前端 CSS alpha 线性控制。
 - 窗口继续使用 `transparent(true)`；`drag_drop_enabled(false)` 不变。
 - 轻量便签同样获得 Acrylic 底层，但自身纸质色背景保持不透明（视觉不变）。
 
 ### 2. 前端：玻璃层样式
 - `useTaskWidgetWindowOpacity(opacity, glass?)` 增加 `glass` 模式：
   - `fade`（默认，轻量便签）：保持 body opacity；
-  - `glass`（整页待办窗）：html/body 透明、body opacity 固定 1，
-    把 `0.22 + opacity * 0.48` 写入 `--kb-widget-alpha`；卸载时还原。
+  - `glass`（整页待办窗，经典风格也走此模式）：html/body 透明、body opacity 固定 1，
+    透明度范围 0~100%（0 = 完全不透明，100 = 完全透出桌面），
+    把 `alpha = 1 - opacity` 写入 `--kb-widget-alpha`；卸载时还原。
 - `TaskPageWidget`：
   - 外层包嵌套 `ConfigProvider`，使用 `darkAlgorithm` + 半透明容器 token：
     `colorBgContainer: rgba(18,38,68,0.42)`、`colorBgElevated: rgba(18,38,68,0.78)`、

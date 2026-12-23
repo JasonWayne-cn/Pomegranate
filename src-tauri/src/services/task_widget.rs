@@ -44,8 +44,8 @@ const LAYERS: &[&str] = &["top", "normal", "bottom"];
 const EDGE_SIDES: &[&str] = &["left", "right", "top", "bottom"];
 const STYLES: &[&str] = &["glass", "classic"];
 const THEMES: &[&str] = &["blue", "midnight", "teal", "violet"];
-/// 窗口内容不透明度范围（1.0 = 完全不透明）
-const OPACITY_MIN: f64 = 0.4;
+/// 窗口透明度范围 0.0 ~ 1.0（glass 模式：0 = 完全不透明 / 1 = 完全透出桌面）
+const OPACITY_MIN: f64 = 0.0;
 const OPACITY_MAX: f64 = 1.0;
 
 #[cfg(debug_assertions)]
@@ -469,6 +469,17 @@ pub fn edge_hide_active(w: &TaskWidget) -> bool {
     edge_side_of(w).is_some()
 }
 
+/// 窗口实际生效的层级：开启贴边自动隐藏时强制置顶。
+/// 否则便签缩在屏幕边缘时会被前台应用窗口盖住，鼠标靠到边缘也呼不出来；
+/// 固定在桌面（layer=bottom）时贴边隐藏不生效，仍保持贴底。
+pub fn effective_layer(w: &TaskWidget) -> &str {
+    if edge_hide_active(w) {
+        "top"
+    } else {
+        w.layer.as_str()
+    }
+}
+
 pub fn label_of(id: i64) -> String {
     format!("{}{}", LABEL_PREFIX, id)
 }
@@ -586,7 +597,7 @@ fn open_window(
     if let Some((x, y)) = resolve_position(app, w, ordinal) {
         builder = builder.position(x, y);
     }
-    builder = match w.layer.as_str() {
+    builder = match effective_layer(w) {
         "top" => builder.always_on_top(true),
         "bottom" => builder.always_on_bottom(true),
         _ => builder,
@@ -595,22 +606,9 @@ fn open_window(
     #[cfg(debug_assertions)]
     let builder = builder.devtools(true);
 
-    let win = builder
+    builder
         .build()
         .map_err(|e| AppError::Custom(format!("便签窗口创建失败: {}", e)))?;
-    // 系统级毛玻璃：让桌面壁纸经模糊后透出。
-    // 先 apply_blur（传统 SWCA ACCENT_ENABLE_BLURBEHIND）：无边框窗口在 Windows 11 上
-    // 系统 backdrop（apply_acrylic 的 DWMSBT_TRANSIENTWINDOW）常常不生效，blur 兜底；
-    // 再 apply_acrylic：Windows 10 会用 SWCA 亚克力覆盖 blur，Win11 则尝试系统亚克力。
-    #[cfg(target_os = "windows")]
-    {
-        if let Err(e) = window_vibrancy::apply_blur(&win, Some((16, 40, 80, 150))) {
-            log::warn!("[task-widget] Blur 不可用: {}", e);
-        }
-        if let Err(e) = window_vibrancy::apply_acrylic(&win, Some((16, 40, 80, 150))) {
-            log::warn!("[task-widget] Acrylic 不可用，保留 Blur 透明背景: {}", e);
-        }
-    }
     Ok(())
 }
 
@@ -654,7 +652,8 @@ pub fn create(
                 MAX_WIDGETS
             )));
         }
-        let (width, height) = if view == "page" {
+        let is_page = view == "page";
+        let (width, height) = if is_page {
             (PAGE_DEFAULT_W, PAGE_DEFAULT_H)
         } else {
             (DEFAULT_W, DEFAULT_H)
@@ -671,16 +670,15 @@ pub fn create(
             height,
             visible: true,
             show_done: true,
-            edge_hide: false,
-            edge_side: None,
-            style: if view == "page" {
-                "glass".into()
-            } else {
-                "classic".into()
-            },
+            // 整页待办窗默认靠右贴边（自动隐藏）；轻量便签不贴边
+            edge_hide: is_page,
+            edge_side: if is_page { Some("right".into()) } else { None },
+            style: if is_page { "glass".into() } else { "classic".into() },
             theme: default_theme(),
-            opacity: OPACITY_MAX,
-            auto_size: false,
+            // 整页待办窗默认 50% 透明；轻量便签保持不透明
+            opacity: if is_page { 0.5 } else { OPACITY_MAX },
+            // 整页待办窗默认按内容自动调整大小
+            auto_size: is_page,
             full_height: false,
             page,
         };
@@ -708,7 +706,7 @@ pub fn update(
         Ok(w.clone())
     })?;
     if let Some(win) = app.get_webview_window(&label_of(id)) {
-        apply_layer(&win, &widget.layer);
+        apply_layer(&win, effective_layer(&widget));
     }
     super::task_widget_dock::configure(app, id, edge_side_of(&widget));
     Ok(widget)
@@ -1035,7 +1033,7 @@ mod tests {
         apply_patch(
             &mut w,
             TaskWidgetPatch {
-                opacity: Some(0.1),
+                opacity: Some(-1.0),
                 ..Default::default()
             },
         )
@@ -1065,6 +1063,21 @@ mod tests {
         assert!(edge_hide_active(&w));
         w.edge_hide = false;
         assert!(!edge_hide_active(&w));
+    }
+
+    #[test]
+    fn edge_hide_forces_top_layer() {
+        let mut w = widget(1, "today", None);
+        w.layer = "normal".into();
+        assert_eq!(effective_layer(&w), "normal", "未开启贴边时遵循用户层级");
+        w.edge_side = Some("right".into());
+        assert_eq!(effective_layer(&w), "top", "开启贴边隐藏后应强制置顶");
+        w.layer = "bottom".into();
+        assert_eq!(
+            effective_layer(&w),
+            "bottom",
+            "固定在桌面时贴边隐藏不生效，仍贴底"
+        );
     }
 
     #[test]

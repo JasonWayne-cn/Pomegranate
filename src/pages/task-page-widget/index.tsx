@@ -14,6 +14,7 @@ import {
   App as AntdApp,
   Button,
   ConfigProvider,
+  Input,
   Popover,
   Segmented,
   Slider,
@@ -22,10 +23,11 @@ import {
 } from "antd";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { ExternalLink, Settings, X } from "lucide-react";
+import { ExternalLink, Search, Settings, X } from "lucide-react";
 
 import { taskWidgetApi } from "@/lib/api";
 import { taskPagePath } from "@/lib/taskWidget";
+import { COMPACT_WEEK_MIN_H } from "@/lib/calendarLayout";
 import { useTaskWidgetWindowOpacity } from "@/hooks/useTaskWidgetWindowOpacity";
 import { EdgeDockPicker } from "@/components/tasks/EdgeDockPicker";
 import { DesktopTasksPage, type SmartFilter } from "@/pages/tasks";
@@ -154,7 +156,7 @@ export default function TaskPageWidget() {
   const glassToken = useMemo(() => antdTheme.getDesignToken(glassTheme), [glassTheme]);
   const token = isGlass ? glassToken : appToken;
 
-  useTaskWidgetWindowOpacity(widget?.opacity ?? 1, isGlass ? "glass" : "fade");
+  useTaskWidgetWindowOpacity(widget?.opacity ?? 1, "glass");
 
   // 首次：读便签配置，并用配置里的 page 快照初始化 URL（无 query 时）
   useEffect(() => {
@@ -344,7 +346,7 @@ export default function TaskPageWidget() {
           if (kid.classList.contains("kb-tcal-grid")) {
             const head = kid.querySelector<HTMLElement>(".kb-tcal-weekday-head");
             const weeks = kid.querySelectorAll(".kb-tcal-week").length;
-            total += (head?.offsetHeight ?? 28) + weeks * 104;
+            total += (head?.offsetHeight ?? 28) + weeks * COMPACT_WEEK_MIN_H;
           } else {
             total += kid.offsetHeight;
           }
@@ -507,8 +509,8 @@ export default function TaskPageWidget() {
           value={styleKey}
           onChange={(v) => void patchWidget({ style: v as TaskWidgetStyle })}
           options={[
-            { label: "玻璃", value: "glass" },
-            { label: "经典", value: "classic" },
+            { label: "透明玻璃", value: "glass" },
+            { label: "跟随系统", value: "classic" },
           ]}
         />
       </div>
@@ -566,11 +568,12 @@ export default function TaskPageWidget() {
           <span>{opacityPct}%</span>
         </div>
         <Slider
-          min={40}
+          min={0}
           max={100}
           step={5}
           value={opacityPct}
-          tooltip={{ formatter: (v) => `${v}%` }}
+          // 玻璃窗口里 antd 默认 tooltip 是白底白字看不清，且旁边已有实时百分比，直接关掉
+          tooltip={{ open: false }}
           onChange={(v) =>
             setWidget((w) => (w ? { ...w, opacity: (v as number) / 100 } : w))
           }
@@ -604,7 +607,7 @@ export default function TaskPageWidget() {
           }
         />
         <div style={{ fontSize: 11, color: token.colorTextTertiary, lineHeight: 1.5, marginTop: 4 }}>
-          点击四边：窗口立即贴到该边，鼠标移开自动缩进去；点击中心钉子高亮：固定在桌面（始终位于普通窗口下方，此时不再贴边隐藏）。再次点击可取消。
+          点击四边：窗口立即贴到该边并自动置顶，鼠标移开自动缩进去；点击中心钉子高亮：固定在桌面（始终位于普通窗口下方，此时不再贴边隐藏）。再次点击可取消。
         </div>
       </div>
     </div>
@@ -616,6 +619,9 @@ export default function TaskPageWidget() {
       style={{
         color: token.colorText,
         background: isGlass ? undefined : token.colorBgContainer,
+        // 经典风格背景 alpha 由 CSS 用 --kb-widget-alpha 合成（见 global.css），
+        // 这里把主程序主题底色传给 CSS 变量
+        ["--kb-classic-bg" as string]: token.colorBgContainer,
       }}
     >
       <div
@@ -635,7 +641,18 @@ export default function TaskPageWidget() {
           userSelect: "none",
         }}
       >
-        <div style={{ flex: 1, minWidth: 4 }} />
+        <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center" }}>
+          <Input
+            size="small"
+            variant="borderless"
+            placeholder="搜索待办"
+            prefix={<Search size={13} style={{ color: token.colorTextQuaternary }} />}
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            allowClear
+            style={{ maxWidth: 260 }}
+          />
+        </div>
         <Segmented
           size="small"
           value={viewMode}

@@ -11,7 +11,18 @@ import type { Tag, Task } from "@/types";
 import { isAbandoned } from "@/types";
 import { taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
-import { MAX_LANES, layoutWeek, shiftRangeTo, taskRange } from "@/lib/calendarLayout";
+import {
+  COMPACT_BAR_H,
+  COMPACT_LANE_H,
+  COMPACT_WEEK_MIN_H,
+  MAX_LANES,
+  NORMAL_BAR_H,
+  NORMAL_LANE_H,
+  NORMAL_WEEK_MIN_H,
+  layoutWeek,
+  shiftRangeTo,
+  taskRange,
+} from "@/lib/calendarLayout";
 import { taskTimeLines } from "@/lib/taskTimestamps";
 
 interface Props {
@@ -129,6 +140,10 @@ export function CalendarView({
   const [anchor, setAnchor] = useState<Dayjs>(dayjs());
   const [hoverCell, setHoverCell] = useState<string | null>(null);
   const colorBy = useAppStore((s) => s.tasksCalendarColorBy);
+  // 桌面待办窗紧凑日历用更矮的行高/跑道，让整月（4-6 周）在窗口内放下，避免垂直滚动条
+  const laneH = compactMonth ? COMPACT_LANE_H : NORMAL_LANE_H;
+  const barH = compactMonth ? COMPACT_BAR_H : NORMAL_BAR_H;
+  const weekMinH = compactMonth ? COMPACT_WEEK_MIN_H : NORMAL_WEEK_MIN_H;
   const setColorBy = useAppStore((s) => s.setTasksCalendarColorBy);
 
   const grid = useMemo(() => buildGrid(anchor, compactMonth), [anchor, compactMonth]);
@@ -311,10 +326,10 @@ export function CalendarView({
       </div>
 
       {/* 日历网格
-          🔴 必须 overflow-y:auto 而不是 hidden。每周行有 min-h-[104px]，6 周 = 624px；
-          窗口不够高（或下方"未安排日期"抽屉变高）时 hidden 会**静默裁掉**底部整周 ——
-          用户反馈的"日历无法显示当月全部日期"（8 月只显示到 23 号）就是这么来的。
-          宁可出现滚动条，也不能让日期凭空消失。 */}
+          🔴 必须 overflow-y:auto 而不是 hidden。周行有最小高度（桌面紧凑模式已压矮行高
+          以尽量放下一整月），窗口不够高（或下方"未安排日期"抽屉变高）时 hidden 会
+          **静默裁掉**底部整周 —— 用户反馈的"日历无法显示当月全部日期"（8 月只显示到 23 号）
+          就是这么来的。宁可出现滚动条，也不能让日期凭空消失。 */}
       <div
         className="kb-tcal-grid rounded-b-lg border border-t-0 overflow-x-hidden overflow-y-auto flex-1 flex flex-col min-h-0 kb-surface"
         style={{
@@ -369,7 +384,8 @@ export function CalendarView({
             return (
               <div
                 key={week[0].format("YYYY-MM-DD")}
-                className="kb-tcal-week relative flex-1 min-h-[104px] flex"
+                className="kb-tcal-week relative flex-1 flex"
+                style={{ minHeight: weekMinH }}
               >
                 {/* 背景层：日期格 + 拖放目标；flex-1 铺满整行高度，
                     行高随可用空间缩放时单元格边框也能延伸到底 */}
@@ -441,10 +457,13 @@ export function CalendarView({
 
                 {/* 条带层：绝对定位盖在格子上方。
                     整层 pointer-events:none，只有条本身可点；拖拽期间条也让位，
-                    否则横条会挡住它压住那几天的 dragover/drop。 */}
+                    否则横条会挡住它压住那几天的 dragover/drop。
+                    z-index 必须高于「今天」格（玻璃主题下 .kb-tcal-today 为 z-index:2
+                    以让发光边框盖过相邻格），否则今天格会反过来盖住任务条，
+                    导致悬停不显示任务信息、点击也点不中任务。 */}
                 <div
                   className="absolute left-0 right-0"
-                  style={{ top: 26, pointerEvents: "none" }}
+                  style={{ top: 26, pointerEvents: "none", zIndex: 3 }}
                 >
                   {visible.map((b) => {
                     const t = b.task;
@@ -504,9 +523,9 @@ export function CalendarView({
                           style={{
                             left: `calc(${(b.startCol / 7) * 100}% + 3px)`,
                             width: `calc(${(span / 7) * 100}% - 6px)`,
-                            top: b.lane * 21,
-                            height: 19,
-                            lineHeight: "19px",
+                            top: b.lane * laneH,
+                            height: barH,
+                            lineHeight: `${barH}px`,
                             pointerEvents: dragging ? "none" : "auto",
                             background: isDone
                               ? token.colorFillTertiary

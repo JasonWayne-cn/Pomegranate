@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Modal, theme as antdTheme } from "antd";
+import { Modal, Tag, theme as antdTheme } from "antd";
 import type { Task } from "@/types";
 import { taskApi } from "@/lib/api";
 import { formatTaskTime } from "@/lib/taskTimestamps";
@@ -59,6 +59,24 @@ export function TaskModal({ task, onClose, onToggleStatus, onChanged }: Props) {
                 创建于 {createdText}
               </span>
             )}
+            {current && (
+              <Tag
+                color={
+                  current.status === 2
+                    ? "default"
+                    : current.status === 1
+                      ? "success"
+                      : "processing"
+                }
+                style={{ marginInlineEnd: 0 }}
+              >
+                {current.status === 2
+                  ? "已放弃"
+                  : current.status === 1
+                    ? "已完成"
+                    : "未完成"}
+              </Tag>
+            )}
           </span>
         )
       }
@@ -71,17 +89,17 @@ export function TaskModal({ task, onClose, onToggleStatus, onChanged }: Props) {
       }}
       footer={null}
       modalRender={(node) => (
-        <DraggableModalContent resetKey={task?.id}>
+        <DraggableModalContent resetKey={task?.id} resizable initialWidth={656}>
           {node}
         </DraggableModalContent>
       )}
       styles={{
         body: {
-          // 高度随内容自适应，消除详情/编辑态底部按钮下方的大片空白；
-          // 内容过长时由 maxHeight 限制并在内部滚动
-          height: "auto",
+          // 内容区独立滚动、底部按钮固定为 bottom 行（见 ModalShell bare）
+          display: "flex",
+          flexDirection: "column",
           maxHeight: "calc(100vh - 240px)",
-          overflowY: "auto",
+          overflow: "hidden",
           paddingRight: 12,
         },
       }}

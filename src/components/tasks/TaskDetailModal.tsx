@@ -261,22 +261,6 @@ export function TaskDetailModal({
                     fill={token.colorWarning}
                   />
                 )}
-                <Tag
-                  color={
-                    task.status === 2
-                      ? "default"
-                      : task.status === 1
-                        ? "success"
-                        : "processing"
-                  }
-                  style={{ marginInlineEnd: 0 }}
-                >
-                  {task.status === 2
-                    ? "已放弃"
-                    : task.status === 1
-                      ? "已完成"
-                      : "未完成"}
-                </Tag>
                 {taskTimeLines(task, true)
                   .filter((line) => line.label !== "创建")
                   .map((line) => (
@@ -293,13 +277,13 @@ export function TaskDetailModal({
             <div className="flex items-start gap-1 shrink-0">
               <div className="w-[124px] shrink-0 min-w-0">
                 <div style={{ ...lineLabelStyle, justifyContent: "flex-end" }}>开始日期</div>
-                <div style={task.start_date ? valueStyle : mutedValueStyle}>
+                <div style={{ ...(task.start_date ? valueStyle : mutedValueStyle), justifyContent: "flex-end" }}>
                   {task.start_date ?? "—"}
                 </div>
               </div>
               <div className="w-[124px] shrink-0 min-w-0">
                 <div style={{ ...lineLabelStyle, justifyContent: "flex-end" }}>结束日期</div>
-                <div style={dueDatePart ? valueStyle : mutedValueStyle}>
+                <div style={{ ...(dueDatePart ? valueStyle : mutedValueStyle), justifyContent: "flex-end" }}>
                   {dueDatePart ?? "—"}
                 </div>
               </div>
@@ -342,8 +326,7 @@ export function TaskDetailModal({
                 style={{
                   ...(dueTimePart ? valueStyle : mutedValueStyle),
                   width: 120,
-                  paddingLeft: 11,
-                  justifyContent: "flex-start",
+                  justifyContent: "flex-end",
                 }}
               >
                 {dueTimePart ?? "—"}
@@ -352,8 +335,8 @@ export function TaskDetailModal({
           </div>
 
           {/* 紧急度 + 重要性 + 重复执行 + 是否提醒：同一行（对齐编辑弹窗） */}
-          <div className="flex items-start gap-3">
-            <div className="shrink-0 w-[144px]">
+          <div className="flex items-start gap-2">
+            <div className="shrink-0 w-[104px]">
               <div style={labelStyle}>紧急度</div>
               <div style={valueStyle}>
                 <span
@@ -363,7 +346,7 @@ export function TaskDetailModal({
                 {PRIORITY_LABEL[task.priority] ?? "不紧急"}
               </div>
             </div>
-            <div className="shrink-0 w-[144px]">
+            <div className="shrink-0 w-[104px]">
               <div style={labelStyle}>重要性</div>
               <div style={valueStyle}>
                 <span
@@ -377,7 +360,7 @@ export function TaskDetailModal({
                 {task.important ? "重要" : "不重要"}
               </div>
             </div>
-            <div className="shrink-0 flex flex-col items-end w-[120px]">
+            <div className="shrink-0 flex flex-col items-end w-[104px]">
               <div style={{ ...labelStyle, textAlign: "right" }}>重复执行</div>
               <div
                 style={{
@@ -388,7 +371,7 @@ export function TaskDetailModal({
                 {repeatText || "不重复"}
               </div>
             </div>
-            <div className="shrink-0 ml-auto w-[120px]">
+            <div className="shrink-0 ml-auto w-[104px]">
               <div style={{ ...labelStyle, textAlign: "right" }}>是否提醒</div>
               <div style={{ ...valueStyle, justifyContent: "flex-end" }}>
                 {remindLabel(task.remind_before_minutes)}
@@ -396,7 +379,7 @@ export function TaskDetailModal({
             </div>
           </div>
 
-          {/* 标签 + 项目：同一行（对齐编辑弹窗） */}
+          {/* 标签 + 项目 + 关联：同一行（对齐编辑弹窗） */}
           <div className="flex items-start gap-3">
             <div className="flex-1 min-w-0">
               <div style={labelStyle}>标签（可选）</div>
@@ -452,58 +435,54 @@ export function TaskDetailModal({
                 )}
               </div>
             </div>
-          </div>
-
-          {/* 关联 */}
-          <div>
-            <div style={labelStyle}>关联</div>
-            {task.links.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-2">
-                {task.links.map((l, idx) =>
-                  l.kind === "path" ? (
-                    <TaskLinkFileItem
-                      key={`${l.kind}-${l.target}-${idx}`}
-                      link={l}
-                    />
-                  ) : (
-                    <Tag
-                      key={idx}
-                      color={l.kind === "note" ? "blue" : "green"}
-                      onClick={() => handleOpenLink(l)}
-                      title={l.kind === "note" ? "打开文档" : "打开链接"}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {l.kind === "note" ? (
-                        <NotebookText size={10} />
-                      ) : (
-                        <LinkIcon size={10} />
-                      )}
-                      <span className="truncate max-w-[240px]">
-                        {l.label || l.target}
-                      </span>
-                    </Tag>
-                  ),
-                )}
-              </div>
-            ) : (
+            <div className="shrink-0 flex flex-col items-end">
+              <div style={labelStyle}>关联</div>
               <div
                 style={{
-                  minHeight: 24,
-                  display: "flex",
-                  alignItems: "center",
-                  fontSize: 13,
-                  color: token.colorTextQuaternary,
+                  ...(task.links.length > 0 ? valueStyle : mutedValueStyle),
+                  justifyContent: "flex-end",
                 }}
               >
-                暂无关联
+                {task.links.length > 0 ? `${task.links.length} 项` : "暂无关联"}
               </div>
-            )}
+            </div>
           </div>
+
+          {/* 关联项：位于标签/项目/关联行下方，仅在有数据时渲染 */}
+          {task.links.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {task.links.map((l, idx) =>
+                l.kind === "path" ? (
+                  <TaskLinkFileItem
+                    key={`${l.kind}-${l.target}-${idx}`}
+                    link={l}
+                  />
+                ) : (
+                  <Tag
+                    key={idx}
+                    color={l.kind === "note" ? "blue" : "green"}
+                    onClick={() => handleOpenLink(l)}
+                    title={l.kind === "note" ? "打开文档" : "打开链接"}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 4,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {l.kind === "note" ? (
+                      <NotebookText size={10} />
+                    ) : (
+                      <LinkIcon size={10} />
+                    )}
+                    <span className="truncate max-w-[240px]">
+                      {l.label || l.target}
+                    </span>
+                  </Tag>
+                ),
+              )}
+            </div>
+          )}
 
         </div>
       )}

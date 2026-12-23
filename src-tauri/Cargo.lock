@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "pomegranate"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "aes-gcm",
  "ai-profile",
@@ -5258,7 +5258,6 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
- "window-vibrancy",
  "windows-sys 0.59.0",
  "zeroize",
  "zip 2.4.2",

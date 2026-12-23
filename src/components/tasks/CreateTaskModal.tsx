@@ -760,6 +760,8 @@ export function CreateTaskModal({
       modalRender={(node: React.ReactNode) => (
         <DraggableModalContent
           positionKey={editing ? `task-modal-${editing.id}` : undefined}
+          resizable
+          initialWidth={656}
         >
           {node}
         </DraggableModalContent>
@@ -1002,19 +1004,20 @@ export function CreateTaskModal({
         </div>
 
         {/* 紧急度 + 重要性 + 重复执行：同一行 */}
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-2">
           <div className="shrink-0">
             <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
               紧急度
             </div>
-            <Segmented
+            <Select
               value={priority}
               onChange={(v) => setPriority(v as TaskPriority)}
-              style={{ width: 144 }}
+              style={{ width: 104 }}
               options={[
                 {
+                  value: 0,
                   label: (
-                    <span className="flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <span
                         className="inline-block w-2 h-2 rounded-full"
                         style={{ background: token.colorError }}
@@ -1022,11 +1025,11 @@ export function CreateTaskModal({
                       紧急
                     </span>
                   ),
-                  value: 0,
                 },
                 {
+                  value: 2,
                   label: (
-                    <span className="flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <span
                         className="inline-block w-2 h-2 rounded-full"
                         style={{ background: token.colorTextQuaternary }}
@@ -1034,7 +1037,6 @@ export function CreateTaskModal({
                       不紧急
                     </span>
                   ),
-                  value: 2,
                 },
               ]}
             />
@@ -1043,14 +1045,15 @@ export function CreateTaskModal({
             <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
               重要性
             </div>
-            <Segmented
+            <Select
               value={important ? 1 : 0}
               onChange={(v) => setImportant(v === 1)}
-              style={{ width: 144 }}
+              style={{ width: 104 }}
               options={[
                 {
+                  value: 1,
                   label: (
-                    <span className="flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <span
                         className="inline-block w-2 h-2 rounded-full"
                         style={{ background: token.colorWarning }}
@@ -1058,11 +1061,11 @@ export function CreateTaskModal({
                       重要
                     </span>
                   ),
-                  value: 1,
                 },
                 {
+                  value: 0,
                   label: (
-                    <span className="flex items-center gap-1">
+                    <span className="inline-flex items-center gap-1.5">
                       <span
                         className="inline-block w-2 h-2 rounded-full"
                         style={{ background: token.colorTextQuaternary }}
@@ -1070,7 +1073,6 @@ export function CreateTaskModal({
                       不重要
                     </span>
                   ),
-                  value: 0,
                 },
               ]}
             />
@@ -1083,7 +1085,7 @@ export function CreateTaskModal({
               value={repeatMode}
               onChange={setRepeatMode}
               disabled={!dueDate}
-              style={{ width: 120 }}
+              style={{ width: 104 }}
               options={[
                 { value: "none", label: "不重复" },
                 { value: "daily", label: "每天" },
@@ -1102,7 +1104,7 @@ export function CreateTaskModal({
               value={remindBefore}
               onChange={setRemindBefore}
               disabled={!dueDate}
-              style={{ width: 120 }}
+              style={{ width: 104 }}
               options={[
                 { value: null, label: "不提醒" },
                 { value: 0, label: "准时提醒" },
@@ -1251,6 +1253,17 @@ export function CreateTaskModal({
               )}
             />
           </div>
+          {/* 「添加关联」入口：与标签、项目同一行，靠右 */}
+          <div className="shrink-0 flex flex-col items-end">
+            <div className="text-[11px] mb-1" aria-hidden style={{ visibility: "hidden" }}>
+              &nbsp;
+            </div>
+            <Dropdown menu={addMenu} trigger={["click"]}>
+              <Button size="small" type="dashed" icon={<Plus size={12} />}>
+                添加关联
+              </Button>
+            </Dropdown>
+          </div>
         </div>
 
         {reminderAt && (
@@ -1352,13 +1365,14 @@ export function CreateTaskModal({
           </div>
         )}
 
-        {/* 关联 */}
-        <div>
-          <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
-            关联
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {links.map((l, idx) =>
+        {/* 关联（已添加的文件 / 文件夹 / 链接；「添加关联」入口在标签、项目那一行） */}
+        {(links.length > 0 || notePickerOpen || urlInputOpen) && (
+          <div>
+            <div className="text-[11px] mb-1" style={{ color: token.colorTextSecondary }}>
+              关联
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {links.map((l, idx) =>
               l.kind === "path" ? (
                 <TaskLinkFileItem
                   key={`${l.kind}-${l.target}-${idx}`}
@@ -1489,15 +1503,10 @@ export function CreateTaskModal({
                 placeholder="粘贴 URL 回车确认"
                 style={{ width: 240 }}
               />
-            ) : (
-              <Dropdown menu={addMenu} trigger={["click"]}>
-                <Button size="small" type="dashed" icon={<Plus size={12} />}>
-                  添加关联
-                </Button>
-              </Dropdown>
-            )}
+            ) : null}
           </div>
-        </div>
+          </div>
+        )}
       </div>
     </ModalShell>
     {/* 标签管理弹窗：从标签下拉 footer 的"管理标签"打开 */}
