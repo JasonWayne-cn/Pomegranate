@@ -51,7 +51,7 @@ interface Props {
 }
 
 /**
- * 可选组件管理：OCR 引擎 / PPT 扩展 / 助研插件。
+ * 可选组件管理：OCR 引擎 / PPT 扩展 / 3D 查看器 / 白板中文字体 / 助研插件。
  *
  * 组件通过发布仓库的 components.json 获取（Gitee 主、GitHub 备），
  * 下载后校验 sha256 再安装；卸载后不会随下次启动自动装回。
@@ -142,7 +142,7 @@ export function ComponentsSection({ compact, hiddenIds }: Props) {
       }
     >
       <Text type="secondary" style={{ fontSize: 12 }}>
-        按需安装 OCR 引擎、PPT 扩展与助研插件；下载后校验完整性，卸载后不会自动装回。
+        按需安装 OCR 引擎、PPT 扩展、3D 查看器、白板中文字体与助研插件；下载后校验完整性，卸载后不会自动装回。
       </Text>
 
       <List

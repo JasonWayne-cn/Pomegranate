@@ -2,11 +2,44 @@ import { describe, expect, it } from "vitest";
 import {
   namespaceSvg,
   parseArchifySource,
-  renderArchitectureSvg,
   renderArchitectureSvgAsync,
   setSvgTheme,
   type ArchifyArchitectureIR,
 } from "./index";
+import { renderArchitectureSvg } from "./renderCore";
+
+/** 测试用假 Worker：在“worker”里用 renderCore 同步渲染（不依赖浏览器环境） */
+class FakeArchifyWorker {
+  private listeners = new Map<string, Array<(event: { data: unknown }) => void>>();
+
+  addEventListener(type: string, cb: (event: { data: unknown }) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(cb);
+    this.listeners.set(type, list);
+  }
+
+  removeEventListener(): void {}
+
+  terminate(): void {}
+
+  postMessage(message: {
+    id: number;
+    ir: ArchifyArchitectureIR;
+    theme?: "light" | "dark";
+  }): void {
+    const emit = (data: unknown) => {
+      for (const cb of this.listeners.get("message") ?? []) cb({ data });
+    };
+    void renderArchitectureSvg(
+      message.ir,
+      message.theme ? { theme: message.theme } : {},
+    )
+      .then((svg) => emit({ id: message.id, ok: true, svg }))
+      .catch((error: unknown) =>
+        emit({ id: message.id, ok: false, error: String(error) }),
+      );
+  }
+}
 
 function sampleIr(): ArchifyArchitectureIR {
   return {
@@ -46,17 +79,23 @@ describe("archify 浏览器渲染", () => {
   );
 
   it(
-    "renderArchitectureSvgAsync 缓存结果并按 namespace 隔离（无 Worker 时回退主线程）",
+    "renderArchitectureSvgAsync 通过 Worker 渲染并缓存结果（namespace 隔离）",
     async () => {
-      const ir = sampleIr();
-      const a = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "na" });
-      const t0 = performance.now();
-      const b = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "nb" });
-      const elapsed = performance.now() - t0;
-      expect(a).toContain('id="na-arrowhead"');
-      expect(b).toContain('id="nb-arrowhead"');
-      // 命中缓存不应再次触发秒级编译
-      expect(elapsed).toBeLessThan(500);
+      const originalWorker = globalThis.Worker;
+      globalThis.Worker = FakeArchifyWorker as unknown as typeof Worker;
+      try {
+        const ir = sampleIr();
+        const a = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "na" });
+        const t0 = performance.now();
+        const b = await renderArchitectureSvgAsync(ir, { theme: "light", namespace: "nb" });
+        const elapsed = performance.now() - t0;
+        expect(a).toContain('id="na-arrowhead"');
+        expect(b).toContain('id="nb-arrowhead"');
+        // 命中缓存不应再次触发秒级编译
+        expect(elapsed).toBeLessThan(500);
+      } finally {
+        globalThis.Worker = originalWorker;
+      }
     },
     30000,
   );

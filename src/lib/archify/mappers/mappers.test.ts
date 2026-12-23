@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { GraphData, LlmGraphData } from "@/types";
-import { renderArchitectureSvg } from "../index";
+import { renderArchitectureSvg } from "../renderCore";
 import { llmGraphToArchify } from "./llmGraphToArchify";
 import { noteGraphToArchify } from "./noteGraphToArchify";
 

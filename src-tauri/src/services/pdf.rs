@@ -406,7 +406,7 @@ impl PdfService {
     ) -> Result<PdfImportOutcome, AppError> {
         if !crate::services::ocr::is_available() {
             return Err(AppError::Custom(format!(
-                "PDF 抽出文字过少（仅 {text_chars} 字），判定为扫描件 / 图片型 PDF，但本地 OCR 引擎不可用（安装包可能未内置 OCR 组件）。请安装完整版，或先用 Adobe Acrobat、ABBYY、mineru 等工具转成可搜索文本后再导入。"
+                "PDF 抽出文字过少（仅 {text_chars} 字），判定为扫描件 / 图片型 PDF，但本地 OCR 引擎未安装。请到「设置 → 扩展 → 可选组件」安装 OCR 引擎后重试，或先用 Adobe Acrobat、ABBYY、mineru 等工具转成可搜索文本后再导入。"
             )));
         }
 

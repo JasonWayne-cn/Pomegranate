@@ -702,37 +702,14 @@ pub fn run() {
             }
 
             // #9 本地 OCR 引擎路径解析（RapidOCR-json sidecar，桌面端，跨平台）。
-            // 优先级：组件目录（应用内安装/更新）→ 安装包内 resources/ocr 兜底。
-            // 用户卸载 OCR 组件后会写入禁用标记，此时不再回落内置资源。
+            // OCR 引擎作为可选组件按需下载安装，不再随安装包内置；启动时只从组件目录解析。
             #[cfg(desktop)]
             {
-                #[cfg(target_os = "windows")]
-                const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json.exe";
-                #[cfg(not(target_os = "windows"))]
-                const OCR_ENGINE: &str = "resources/ocr/RapidOCR-json";
-
-                let disabled = db
-                    .get_config("component_disabled:ocr")
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("1");
-                let component_exe =
+                let ocr_exe =
                     services::component::ComponentService::active_ocr_exe(&instance_dir);
-                let ocr_exe = match component_exe {
-                    Some(path) => Some(path),
-                    None if !disabled => app
-                        .path()
-                        .resolve(OCR_ENGINE, tauri::path::BaseDirectory::Resource)
-                        .ok()
-                        .filter(|p| p.exists()),
-                    None => None,
-                };
                 match &ocr_exe {
                     Some(p) => log::info!("[ocr] 本地 OCR 引擎就绪: {}", p.display()),
-                    None => {
-                        log::info!("[ocr] 本地 OCR 引擎不可用（未安装组件，安装包也未内置）")
-                    }
+                    None => log::info!("[ocr] 本地 OCR 引擎未安装（可选组件，可在设置中按需安装）"),
                 }
                 services::ocr::set_engine_path(ocr_exe);
             }
@@ -869,44 +846,6 @@ pub fn run() {
             #[cfg(desktop)]
             if instance_id.is_none() {
                 start_md_deliver_watcher(app.handle().clone(), framework_app_data_dir.clone());
-
-                // 随安装包分发的 PPT 扩展：仅默认实例自动安装。
-                // 放后台线程执行，避免首次启动解压 30MB+ 资源阻塞主线程。
-                // 失败只记日志，不阻断启动；用户主动卸载后会被 dismissed 标记拦住。
-                match app.path().resource_dir() {
-                    Ok(resource_dir) => {
-                        let zip_path =
-                            services::extension::ExtensionService::bundled_zip_path(&resource_dir);
-                        let db = app.state::<AppState>().db.clone();
-                        let data_dir = instance_dir.clone();
-                        let handle = app.handle().clone();
-                        std::thread::Builder::new()
-                            .name("ppt-extension-install".into())
-                            .spawn(move || {
-                                match services::extension::ExtensionService::install_bundled(
-                                    &db, &data_dir, &zip_path,
-                                ) {
-                                    Ok(Some(info)) => {
-                                        log::info!(
-                                            "[extension] 已自动安装内置扩展 {} v{}",
-                                            info.id,
-                                            info.version
-                                        );
-                                        let _ = handle.emit("extension:auto-installed", &info);
-                                    }
-                                    Ok(None) => {}
-                                    Err(e) => {
-                                        log::warn!("[extension] 内置扩展自动安装失败: {e}")
-                                    }
-                                }
-                            })
-                            .map(|_| ())
-                            .unwrap_or_else(|e| {
-                                log::warn!("[extension] 无法启动自动安装线程: {e}")
-                            });
-                    }
-                    Err(e) => log::warn!("[extension] 无法解析资源目录，跳过内置扩展安装: {e}"),
-                }
 
                 // 随安装包分发的内置插件（如 AI 助研）：仅默认实例自动安装。
                 // 放后台线程执行；失败只记日志，不阻断启动。
@@ -1666,7 +1605,7 @@ pub fn run() {
             commands::mount::mount_note_status,
             commands::mount::mount_reextract,
             commands::mount::mount_refresh_path,
-            // 可选组件（OCR / PPT 扩展 / 助研插件）
+            // 可选组件（OCR / PPT 扩展 / 3D 查看器 / 白板字体 / 助研插件）
             #[cfg(desktop)]
             commands::component::component_list,
             #[cfg(desktop)]
@@ -1675,6 +1614,10 @@ pub fn run() {
             commands::component::component_install,
             #[cfg(desktop)]
             commands::component::component_uninstall,
+            #[cfg(desktop)]
+            commands::component::component_viewer3d_dir,
+            #[cfg(desktop)]
+            commands::component::component_whiteboard_fonts_dir,
             // 导出模块
             commands::export::export_notes,
             commands::export::export_notes_zip,

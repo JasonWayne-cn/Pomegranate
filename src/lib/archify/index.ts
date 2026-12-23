@@ -1,9 +1,9 @@
 /**
  * Archify 框图渲染入口（浏览器侧）。
  *
- * - `renderCore.ts`：纯渲染核心，可在 Web Worker 中运行
+ * - `renderCore.ts`：纯渲染核心，只由 Web Worker 引入（避免主 bundle 重复打包编译器）
  * - 本文件：UI 使用的 `renderArchitectureSvgAsync` —— Web Worker 渲染 + 内存缓存
- *   + 并发请求去重；Worker 不可用时回退主线程同步渲染
+ *   + 并发请求去重
  *
  * 为什么要 Worker + 缓存：`compileArchitecture` 对自动布局的复杂图是数秒级的
  * 同步计算（12 组件/15 连线的图实测 8~20s），跑在主线程会冻结整个 WebView，
@@ -11,21 +11,14 @@
  * 缓存同一 IR+主题的结果避免反复编译。
  */
 import type { ArchifyArchitectureIR } from "./ir";
-import {
-  normalizeArchitectureIr,
-  renderArchitectureSvg,
-  type ArchifyRenderOptions,
-} from "./renderCore";
+import { normalizeArchitectureIr } from "./ir";
 import { namespaceSvg } from "./namespaceSvg";
+import type { ArchifyRenderOptions } from "./renderCore";
 
 export type { ArchifyArchitectureIR } from "./ir";
 export type { ArchifyRenderOptions } from "./renderCore";
-export {
-  namespaceSvg,
-  parseArchifySource,
-  renderArchitectureSvg,
-  setSvgTheme,
-} from "./renderCore";
+export { namespaceSvg, setSvgTheme } from "./namespaceSvg";
+export { parseArchifySource } from "./ir";
 
 interface ArchifyWorkerRequest {
   id: number;
@@ -161,16 +154,8 @@ export async function renderArchitectureSvgAsync(
     let inflight = IN_FLIGHT.get(key);
     if (!inflight) {
       inflight = (async () => {
-        let svg: string;
-        try {
-          svg = await renderInWorker(architecture, theme);
-        } catch (error) {
-          if (error instanceof Error && error.name === "ArchifyRenderError") {
-            throw error;
-          }
-          // Worker 不可用（老 WebView / 加载失败）：回退主线程渲染，功能不丢
-          svg = await renderArchitectureSvg(architecture, theme ? { theme } : {});
-        }
+        // 仅在 Worker 中编译，主 bundle 不再打包 architecture-compiler
+        const svg = await renderInWorker(architecture, theme);
         cacheSet(key, svg);
         return svg;
       })().finally(() => {

@@ -10,6 +10,7 @@ import { loadThemeFromStore, useAppStore } from "@/store";
 import { loadHomeWidgetPrefs } from "@/store/homeWidgets";
 import "./styles/global.css";
 import { installNoAutocorrect } from "./lib/no-autocorrect";
+import { syncExcalidrawAssetPath } from "@/lib/excalidrawAssets";
 
 // macOS 的 WKWebView 会把输入框里的 root 自动纠正成 Root：全站输入框统一关掉（原因与实测见 lib/no-autocorrect.ts）
 installNoAutocorrect();
@@ -36,11 +37,13 @@ document.documentElement.dataset.os = /Mac OS X|Macintosh/.test(navigator.userAg
 // 白板（Excalidraw）字体自托管根路径。
 // 不设的话它会去 CDN（esm.sh）拉字体 —— 桌面应用离线场景直接失效，而且 CSP 的
 // `font-src 'self' data:` 也会拦掉。字体由 vite.config.ts 的 kb-excalidraw-assets
-// 插件同步到 public/excalidraw/fonts，这里指向它的父目录（内部会拼 `fonts/...`）。
+// 插件同步到 public/excalidraw/fonts；Xiaolai 中文字体已剥离为可选组件，
+// 由 syncExcalidrawAssetPath() 解析组件目录并把 asset 协议基址排在前面。
 // ⚠ 必须在 Excalidraw 模块被加载前赋值；白板组件是 React.lazy 动态引入的，
 //   一定晚于本文件执行，所以放这里是安全的。
-(window as Window & { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH =
+(window as Window & { EXCALIDRAW_ASSET_PATH?: string | string[] }).EXCALIDRAW_ASSET_PATH =
   "/excalidraw/";
+void syncExcalidrawAssetPath();
 
 // ── 全局错误兜底：捕获 React ErrorBoundary 抓不到的「同步全局错误」与「未处理的 Promise
 //    rejection」，统一落后端日志（tauri-plugin-log）。让线上白屏 / 异常可远程取证，

@@ -54,3 +54,17 @@ pub fn component_uninstall(
     ComponentService::uninstall(&state.db, &state.data_dir, &state.plugin_tokens, &id)
         .map_err(|e| e.to_string())
 }
+
+/// 已安装 3D 查看器组件的目录（未安装返回 null）。
+#[tauri::command(async)]
+pub fn component_viewer3d_dir(state: State<'_, AppState>) -> Option<String> {
+    ComponentService::active_viewer3d_dir(&state.data_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// 已安装白板中文字体组件的目录（未安装返回 null）。
+#[tauri::command(async)]
+pub fn component_whiteboard_fonts_dir(state: State<'_, AppState>) -> Option<String> {
+    ComponentService::active_whiteboard_fonts_dir(&state.data_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+}

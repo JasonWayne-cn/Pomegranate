@@ -1,8 +1,8 @@
-//! 可选组件管理（B 方案）：OCR 引擎 / PPT 扩展 / 助研插件。
+//! 可选组件管理（B 方案）：OCR 引擎 / PPT 扩展 / 3D 查看器 / 助研插件。
 //!
 //! 组件清单来自发布仓库的 `components.json`（Gitee 主、GitHub 备）：
 //! - 安装包只带核心功能时分发完整清单；
-//! - 组件安装到应用数据目录（OCR）或复用扩展/插件安装服务（PPT/助研）；
+//! - 组件安装到应用数据目录（OCR / 3D 查看器）或复用扩展/插件安装服务（PPT/助研）；
 //! - 下载后必须校验 sha256，失败保留旧版本。
 
 use std::collections::HashMap;
@@ -26,6 +26,8 @@ use crate::services::safe_archive;
 const COMPONENTS_DIR: &str = "components";
 const OCR_ID: &str = "ocr";
 const PPT_ID: &str = "ppt-master";
+const VIEWER3D_ID: &str = "viewer3d";
+const WHITEBOARD_FONTS_ID: &str = "whiteboard-fonts";
 const RESEARCH_ID: &str = "research-assistant";
 const DISABLED_KEY_PREFIX: &str = "component_disabled:";
 
@@ -71,17 +73,27 @@ fn platform_key() -> &'static str {
     }
 }
 
-fn defs() -> [(&'static str, &'static str, &'static str); 3] {
+fn defs() -> [(&'static str, &'static str, &'static str); 5] {
     [
         (
             OCR_ID,
             "OCR 引擎",
-            "本地扫描件 / 图片文字识别（RapidOCR）。Windows 需要安装；macOS 使用系统 Vision。",
+            "本地扫描件 / 图片文字识别（RapidOCR，约 32 MB）。Windows/Linux 按需下载安装；macOS 使用系统 Vision。",
         ),
         (
             PPT_ID,
             "PPT 扩展",
-            "PPT-Master 模板、版式与生成工具链。",
+            "PPT-Master 模板、版式与生成工具链（约 34 MB），按需下载安装。",
+        ),
+        (
+            VIEWER3D_ID,
+            "3D 查看器",
+            "三维模型预览引擎（Online 3D Viewer + OCCT WASM，约 8.5 MB），按需下载安装。",
+        ),
+        (
+            WHITEBOARD_FONTS_ID,
+            "白板中文字体",
+            "Excalidraw 白板手写中文字体（Xiaolai，约 12 MB），按需下载安装。",
         ),
         (
             RESEARCH_ID,
@@ -184,12 +196,7 @@ fn rel_posix(path: &Path, base: &Path) -> Option<String> {
     })
 }
 
-fn find_engine_exe(root: &Path) -> Option<PathBuf> {
-    let target = if cfg!(windows) {
-        "rapidocr-json.exe"
-    } else {
-        "rapidocr-json"
-    };
+fn find_named_file(root: &Path, target: &str) -> Option<PathBuf> {
     fn walk(dir: &Path, target: &str, depth: usize) -> Option<PathBuf> {
         if depth > 4 {
             return None;
@@ -220,19 +227,41 @@ fn find_engine_exe(root: &Path) -> Option<PathBuf> {
     walk(root, target, 0)
 }
 
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), AppError> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir(&from, &to)?;
-        } else {
-            fs::copy(&from, &to)?;
+fn find_engine_exe(root: &Path) -> Option<PathBuf> {
+    let target = if cfg!(windows) {
+        "rapidocr-json.exe"
+    } else {
+        "rapidocr-json"
+    };
+    find_named_file(root, target)
+}
+
+/// 查找包含 `Xiaolai` 子目录的 `fonts` 目录，返回其父目录（组件内容根）。
+fn find_xiaolai_fonts_root(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, depth: usize) -> Option<PathBuf> {
+        if depth > 4 {
+            return None;
         }
+        let is_fonts_dir = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("fonts"))
+            .unwrap_or(false);
+        if is_fonts_dir && dir.join("Xiaolai").is_dir() {
+            return dir.parent().map(|p| p.to_path_buf());
+        }
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
-    Ok(())
+    walk(root, 0)
 }
 
 pub struct ComponentService;
@@ -276,28 +305,110 @@ impl ComponentService {
             .map(|s| s.to_string())
     }
 
+    /// 当前已安装 3D 查看器的目录（来自组件目录的 active.json）。
+    pub fn active_viewer3d_dir(data_dir: &Path) -> Option<PathBuf> {
+        let raw = fs::read_to_string(
+            Self::components_dir(data_dir)
+                .join(VIEWER3D_ID)
+                .join("active.json"),
+        )
+        .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let rel = value.get("dir")?.as_str()?;
+        let mut path = data_dir.to_path_buf();
+        for part in rel.split('/') {
+            if !part.is_empty() {
+                path.push(part);
+            }
+        }
+        path.join("o3dv.min.js").is_file().then_some(path)
+    }
+
+    fn active_viewer3d_version(data_dir: &Path) -> Option<String> {
+        let raw = fs::read_to_string(
+            Self::components_dir(data_dir)
+                .join(VIEWER3D_ID)
+                .join("active.json"),
+        )
+        .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    fn viewer3d_info(data_dir: &Path) -> (bool, Option<String>) {
+        let version = Self::active_viewer3d_version(data_dir);
+        let installed = version.is_some() && Self::active_viewer3d_dir(data_dir).is_some();
+        (installed, version)
+    }
+
+    /// 当前已安装白板中文字体的目录（来自组件目录的 active.json）。
+    pub fn active_whiteboard_fonts_dir(data_dir: &Path) -> Option<PathBuf> {
+        let raw = fs::read_to_string(
+            Self::components_dir(data_dir)
+                .join(WHITEBOARD_FONTS_ID)
+                .join("active.json"),
+        )
+        .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let rel = value.get("dir")?.as_str()?;
+        let mut path = data_dir.to_path_buf();
+        for part in rel.split('/') {
+            if !part.is_empty() {
+                path.push(part);
+            }
+        }
+        let xiaolai = path.join("fonts").join("Xiaolai");
+        let has_fonts = fs::read_dir(&xiaolai)
+            .ok()
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
+        has_fonts.then_some(path)
+    }
+
+    fn active_whiteboard_fonts_version(data_dir: &Path) -> Option<String> {
+        let raw = fs::read_to_string(
+            Self::components_dir(data_dir)
+                .join(WHITEBOARD_FONTS_ID)
+                .join("active.json"),
+        )
+        .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    }
+
+    fn whiteboard_fonts_info(data_dir: &Path) -> (bool, Option<String>) {
+        let version = Self::active_whiteboard_fonts_version(data_dir);
+        let installed = version.is_some() && Self::active_whiteboard_fonts_dir(data_dir).is_some();
+        (installed, version)
+    }
+
     fn ocr_info(data_dir: &Path) -> (bool, Option<String>) {
         let version = Self::active_ocr_version(data_dir);
-        let installed = if version.is_some() {
-            true
-        } else if cfg!(target_os = "macos") {
-            // macOS 走系统 Vision，零二进制可用
-            ocr::is_available()
-        } else {
-            // 安装包内置兜底（未组件化前的旧安装）
-            ocr::is_available()
-        };
-        if installed && version.is_none() {
-            (true, Some("bundled".to_string()))
-        } else {
-            (installed, version)
+        if version.is_some() {
+            return (true, version);
         }
+        // macOS 走系统 Vision，零二进制、无需下载组件
+        #[cfg(target_os = "macos")]
+        {
+            if crate::services::mac_ocr::available() {
+                return (true, Some("bundled".to_string()));
+            }
+        }
+        (false, None)
     }
 
     /// 本地状态列表（不联网）。
     pub fn list(db: &Database, data_dir: &Path) -> Result<Vec<ComponentInfo>, AppError> {
         let (ocr_installed, ocr_version) = Self::ocr_info(data_dir);
         let ppt_version = db.get_extension(PPT_ID)?.map(|e| e.version);
+        let (viewer3d_installed, viewer3d_version) = Self::viewer3d_info(data_dir);
+        let (fonts_installed, fonts_version) = Self::whiteboard_fonts_info(data_dir);
         let research_version = PluginService::list(db)?
             .into_iter()
             .find(|p| p.id == RESEARCH_ID)
@@ -308,6 +419,8 @@ impl ComponentService {
             let (installed, version) = match id {
                 OCR_ID => (ocr_installed, ocr_version.clone()),
                 PPT_ID => (ppt_version.is_some(), ppt_version.clone()),
+                VIEWER3D_ID => (viewer3d_installed, viewer3d_version.clone()),
+                WHITEBOARD_FONTS_ID => (fonts_installed, fonts_version.clone()),
                 _ => (research_version.is_some(), research_version.clone()),
             };
             let platform_supported = true;
@@ -423,6 +536,10 @@ impl ComponentService {
 
         let result = match id {
             OCR_ID => Self::install_ocr_zip(data_dir, &zip_path, &release.version),
+            VIEWER3D_ID => Self::install_viewer3d_zip(data_dir, &zip_path, &release.version),
+            WHITEBOARD_FONTS_ID => {
+                Self::install_whiteboard_fonts_zip(data_dir, &zip_path, &release.version)
+            }
             PPT_ID => ExtensionService::install_zip(
                 db,
                 data_dir,
@@ -445,7 +562,7 @@ impl ComponentService {
         Self::list(db, data_dir)
     }
 
-    /// 卸载组件（OCR 删除组件并禁用内置兜底；PPT/助研复用现有卸载逻辑）。
+    /// 卸载组件（OCR / 3D 查看器删除组件目录；PPT/助研复用现有卸载逻辑）。
     pub fn uninstall(
         db: &Database,
         data_dir: &Path,
@@ -461,6 +578,18 @@ impl ComponentService {
                     fs::remove_dir_all(&dir)?;
                 }
                 db.set_config(&disabled_key(OCR_ID), "1")?;
+            }
+            VIEWER3D_ID => {
+                let dir = Self::components_dir(data_dir).join(VIEWER3D_ID);
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                }
+            }
+            WHITEBOARD_FONTS_ID => {
+                let dir = Self::components_dir(data_dir).join(WHITEBOARD_FONTS_ID);
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                }
             }
             PPT_ID => {
                 ExtensionService::uninstall(db, data_dir, PPT_ID)?;
@@ -484,54 +613,18 @@ impl ComponentService {
             .ok_or_else(|| AppError::Custom("没有可用的在线清单，也没有内置组件包".into()))?;
 
         match id {
-            OCR_ID => {
-                let src = resource_root.join("resources").join("ocr");
-                let exe_name = if cfg!(windows) {
-                    "RapidOCR-json.exe"
-                } else {
-                    "RapidOCR-json"
-                };
-                let src_exe = src.join(exe_name);
-                if !src_exe.is_file() {
-                    return Err(AppError::NotFound(
-                        "安装包未内置 OCR 引擎，请联网安装".into(),
-                    ));
-                }
-                let ocr_root = Self::components_dir(data_dir).join(OCR_ID);
-                let dest = ocr_root.join("versions").join("bundled");
-                if dest.exists() {
-                    fs::remove_dir_all(&dest)?;
-                }
-                copy_dir(&src, &dest)?;
-                let final_exe = dest.join(exe_name);
-                if !final_exe.exists() {
-                    return Err(AppError::Custom("内置 OCR 引擎复制失败".into()));
-                }
-                let exe_rel = rel_posix(&final_exe, data_dir)
-                    .ok_or_else(|| AppError::Custom("OCR 引擎路径无法归一化".into()))?;
-                let active = serde_json::json!({ "version": "bundled", "exe": exe_rel });
-                fs::create_dir_all(&ocr_root)?;
-                fs::write(
-                    ocr_root.join("active.json"),
-                    serde_json::to_vec_pretty(&active)?,
-                )?;
-                ocr::stop_engine();
-                ocr::set_engine_path(Some(final_exe));
-                Ok(())
-            }
-            PPT_ID => {
-                let zip = resource_root
-                    .join("resources")
-                    .join("ppt-extension")
-                    .join("ppt-master-extension.zip");
-                if !zip.is_file() {
-                    return Err(AppError::NotFound(
-                        "安装包未内置 PPT 扩展，请联网安装".into(),
-                    ));
-                }
-                ExtensionService::install_zip(db, data_dir, zip.to_string_lossy().as_ref())
-                    .map(|_| ())
-            }
+            OCR_ID => Err(AppError::NotFound(
+                "无法获取 OCR 组件清单（OCR 引擎不再随安装包内置），请联网后重试".into(),
+            )),
+            VIEWER3D_ID => Err(AppError::NotFound(
+                "无法获取 3D 查看器组件清单（不再随安装包内置），请联网后重试".into(),
+            )),
+            WHITEBOARD_FONTS_ID => Err(AppError::NotFound(
+                "无法获取白板字体组件清单（不再随安装包内置），请联网后重试".into(),
+            )),
+            PPT_ID => Err(AppError::NotFound(
+                "无法获取 PPT 扩展组件清单（不再随安装包内置），请联网后重试，或在「扩展」页手动导入 zip".into(),
+            )),
             RESEARCH_ID => {
                 let dir = resource_root
                     .join("resources")
@@ -601,6 +694,125 @@ impl ComponentService {
             // 切换前停掉旧常驻进程，再注入新路径
             ocr::stop_engine();
             ocr::set_engine_path(Some(final_exe));
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&tmp);
+        result
+    }
+
+    fn install_viewer3d_zip(
+        data_dir: &Path,
+        zip_path: &Path,
+        version: &str,
+    ) -> Result<(), AppError> {
+        let root = Self::components_dir(data_dir).join(VIEWER3D_ID);
+        let versions_dir = root.join("versions");
+        fs::create_dir_all(&versions_dir)?;
+
+        let tmp = root.join(format!(".tmp-{}", Uuid::new_v4()));
+        let dest = versions_dir.join(version);
+
+        let result = (|| -> Result<(), AppError> {
+            fs::create_dir_all(&tmp)?;
+            safe_archive::extract_zip_safely(
+                zip_path,
+                &tmp,
+                MAX_COMPONENT_FILES,
+                MAX_COMPONENT_BYTES,
+            )?;
+            let entry = find_named_file(&tmp, "o3dv.min.js").ok_or_else(|| {
+                AppError::InvalidInput("组件包中未找到 o3dv.min.js".to_string())
+            })?;
+            let content_root = entry
+                .parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| AppError::Custom("3D 查看器解压路径异常".to_string()))?;
+            let wasm = content_root
+                .join("vendor")
+                .join("occt")
+                .join("occt-import-js.wasm");
+            if !wasm.is_file() {
+                return Err(AppError::InvalidInput(
+                    "组件包缺少 vendor/occt/occt-import-js.wasm".to_string(),
+                ));
+            }
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
+            }
+            fs::rename(&content_root, &dest)?;
+            if !dest.join("o3dv.min.js").is_file() {
+                return Err(AppError::Custom("3D 查看器解压路径异常".to_string()));
+            }
+            let dir_rel = rel_posix(&dest, data_dir)
+                .ok_or_else(|| AppError::Custom("3D 查看器路径无法归一化".to_string()))?;
+            let active = serde_json::json!({
+                "version": version,
+                "dir": dir_rel,
+            });
+            fs::write(
+                root.join("active.json"),
+                serde_json::to_vec_pretty(&active)?,
+            )?;
+            Ok(())
+        })();
+
+        let _ = fs::remove_dir_all(&tmp);
+        result
+    }
+
+    fn install_whiteboard_fonts_zip(
+        data_dir: &Path,
+        zip_path: &Path,
+        version: &str,
+    ) -> Result<(), AppError> {
+        let root = Self::components_dir(data_dir).join(WHITEBOARD_FONTS_ID);
+        let versions_dir = root.join("versions");
+        fs::create_dir_all(&versions_dir)?;
+
+        let tmp = root.join(format!(".tmp-{}", Uuid::new_v4()));
+        let dest = versions_dir.join(version);
+
+        let result = (|| -> Result<(), AppError> {
+            fs::create_dir_all(&tmp)?;
+            safe_archive::extract_zip_safely(
+                zip_path,
+                &tmp,
+                MAX_COMPONENT_FILES,
+                MAX_COMPONENT_BYTES,
+            )?;
+            let content_root = find_xiaolai_fonts_root(&tmp).ok_or_else(|| {
+                AppError::InvalidInput("组件包中未找到 fonts/Xiaolai 字体目录".to_string())
+            })?;
+            let has_woff2 = fs::read_dir(content_root.join("fonts").join("Xiaolai"))
+                .ok()
+                .map(|it| {
+                    it.flatten()
+                        .any(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".woff2"))
+                })
+                .unwrap_or(false);
+            if !has_woff2 {
+                return Err(AppError::InvalidInput(
+                    "组件包 fonts/Xiaolai 中没有 .woff2 字体文件".to_string(),
+                ));
+            }
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
+            }
+            fs::rename(&content_root, &dest)?;
+            if !dest.join("fonts").join("Xiaolai").is_dir() {
+                return Err(AppError::Custom("白板字体解压路径异常".to_string()));
+            }
+            let dir_rel = rel_posix(&dest, data_dir)
+                .ok_or_else(|| AppError::Custom("白板字体路径无法归一化".to_string()))?;
+            let active = serde_json::json!({
+                "version": version,
+                "dir": dir_rel,
+            });
+            fs::write(
+                root.join("active.json"),
+                serde_json::to_vec_pretty(&active)?,
+            )?;
             Ok(())
         })();
 

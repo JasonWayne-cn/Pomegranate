@@ -2,9 +2,12 @@
  * 三维查看器引擎加载与模型读取。
  *
  * 引擎产物：`public/viewer3d/o3dv.min.js`（Online 3D Viewer 0.18，全局 `OV`）。
- * 使用 File 对象喂给引擎，避免 WebView 对 asset 协议的 CORS / 扩展名限制。
+ * 生产包不再内嵌 viewer3d 资源，改为可选组件安装到应用数据目录后通过 asset 协议加载；
+ * 开发模式（组件未安装时）回退 Vite public 目录。使用 File 对象喂给引擎，
+ * 避免 WebView 对 asset 协议的 CORS / 扩展名限制。
  */
-import { sourceFileApi, systemApi } from "@/lib/api";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { componentApi, sourceFileApi, systemApi } from "@/lib/api";
 import { isEncryptedAsset } from "@/lib/assetUrl";
 import {
   formatBytes,
@@ -44,9 +47,63 @@ export type {
 /** 单文件上限：base64 走 IPC，过大会明显卡顿 */
 export const MAX_VIEWER3D_BYTES = 64 * 1024 * 1024;
 
-type WindowWithOV = Window & { OV?: Viewer3dEngine };
+type WindowWithOV = Window & {
+  OV?: Viewer3dEngine;
+  /** 组件版 o3dv.min.js 读取的 OCCT 资源目录前缀（由本模块注入） */
+  __KB_VIEWER3D_OCCT_BASE__?: string;
+};
 
+export const VIEWER3D_NOT_INSTALLED = "3D 查看器组件未安装";
+
+interface Viewer3dAssetUrls {
+  scriptUrl: string;
+  occtBase?: string;
+}
+
+let assetUrlsPromise: Promise<Viewer3dAssetUrls> | null = null;
 let enginePromise: Promise<Viewer3dEngine> | null = null;
+
+function joinFsPath(dir: string, rel: string): string {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return `${dir.replace(/[\\/]+$/, "")}${sep}${rel.split("/").join(sep)}`;
+}
+
+/** 从 convertFileSrc 结果剥掉末尾 ASCII 文件名，得到目录前缀 */
+function stripFileName(url: string, fileName: string): string | null {
+  return url.endsWith(fileName) ? url.slice(0, url.length - fileName.length) : null;
+}
+
+function resolveAssetUrls(): Promise<Viewer3dAssetUrls> {
+  if (assetUrlsPromise) return assetUrlsPromise;
+  assetUrlsPromise = (async (): Promise<Viewer3dAssetUrls> => {
+    try {
+      const dir = await componentApi.viewer3dDir();
+      if (dir) {
+        const scriptUrl = convertFileSrc(joinFsPath(dir, "o3dv.min.js"));
+        const workerUrl = convertFileSrc(
+          joinFsPath(dir, "vendor/occt/occt-import-js-worker.js"),
+        );
+        const occtBase = stripFileName(workerUrl, "occt-import-js-worker.js");
+        if (!occtBase) throw new Error("无法解析 3D 组件资源地址");
+        return { scriptUrl, occtBase };
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes("无法解析 3D")) throw e;
+      console.warn("[viewer3d] 读取组件目录失败:", e);
+    }
+    // 开发模式：viewer3d 资源仍由 Vite public 目录提供（生产包已从 dist 剔除）
+    if (import.meta.env.DEV) {
+      return { scriptUrl: `${import.meta.env.BASE_URL}viewer3d/o3dv.min.js` };
+    }
+    throw new Error(
+      `${VIEWER3D_NOT_INSTALLED}，请到「设置 → 扩展与组件 → 组件」中安装`,
+    );
+  })().catch((e) => {
+    assetUrlsPromise = null;
+    throw e;
+  });
+  return assetUrlsPromise;
+}
 
 /** 动态加载离线引擎（只加载一次，失败后允许重试） */
 export function loadViewer3dEngine(): Promise<Viewer3dEngine> {
@@ -54,24 +111,25 @@ export function loadViewer3dEngine(): Promise<Viewer3dEngine> {
   if (win.OV) return Promise.resolve(win.OV);
   if (enginePromise) return enginePromise;
 
-  enginePromise = new Promise<Viewer3dEngine>((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = `${import.meta.env.BASE_URL}viewer3d/o3dv.min.js`;
-    script.async = true;
-    script.onload = () => {
-      if (win.OV) {
-        resolve(win.OV);
-      } else {
-        enginePromise = null;
-        reject(new Error("三维引擎未正确导出 OV"));
-      }
-    };
-    script.onerror = () => {
-      enginePromise = null;
-      script.remove();
-      reject(new Error("三维引擎加载失败"));
-    };
-    document.head.appendChild(script);
+  enginePromise = (async () => {
+    const { scriptUrl, occtBase } = await resolveAssetUrls();
+    if (occtBase) win.__KB_VIEWER3D_OCCT_BASE__ = occtBase;
+    await new Promise<void>((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = scriptUrl;
+      script.async = true;
+      script.onload = () => resolve();
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("三维引擎加载失败"));
+      };
+      document.head.appendChild(script);
+    });
+    if (!win.OV) throw new Error("三维引擎未正确导出 OV");
+    return win.OV;
+  })().catch((e) => {
+    enginePromise = null;
+    throw e;
   });
 
   return enginePromise;

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { Card, Typography, Button, Space, Alert, message, Input, Tag } from "antd";
-import { FileImage, FileText } from "lucide-react";
+import { Download, FileImage, FileText } from "lucide-react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-import { ocrApi, noteApi } from "@/lib/api";
+import { componentApi, ocrApi, noteApi } from "@/lib/api";
 
 const { Text, Paragraph } = Typography;
 
@@ -13,12 +13,39 @@ const { Text, Paragraph } = Typography;
 export function OcrSection() {
   const [available, setAvailable] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [result, setResult] = useState<string>("");
   const [sourceLabel, setSourceLabel] = useState<string>("");
 
+  async function refreshAvailability() {
+    try {
+      setAvailable(await ocrApi.available());
+    } catch {
+      setAvailable(false);
+    }
+  }
+
   useEffect(() => {
-    ocrApi.available().then(setAvailable).catch(() => setAvailable(false));
+    void refreshAvailability();
   }, []);
+
+  async function installEngine() {
+    setInstalling(true);
+    const hide = message.loading("正在下载并安装 OCR 引擎（约 32 MB）…", 0);
+    try {
+      await componentApi.install("ocr");
+      hide();
+      const ok = await ocrApi.available();
+      setAvailable(ok);
+      if (ok) message.success("OCR 引擎安装完成");
+      else message.warning("组件已安装，但 OCR 引擎仍未就绪，请重试或查看日志");
+    } catch (e) {
+      hide();
+      message.error(`安装失败: ${e}`);
+    } finally {
+      setInstalling(false);
+    }
+  }
 
   async function ocrImage() {
     const file = await openFileDialog({
@@ -105,7 +132,18 @@ export function OcrSection() {
           type="warning"
           showIcon
           message="本地 OCR 引擎未安装，OCR 功能不可用。"
-          description="可在「设置 → 扩展 → 可选组件」中安装 OCR 引擎；联网安装会从发布源下载，离线时回退使用安装包内置资源。"
+          description="点击右侧按钮从发布源下载安装（约 32 MB），完成后自动启用；也可在「设置 → 扩展 → 可选组件」中管理。"
+          action={
+            <Button
+              type="primary"
+              size="small"
+              icon={<Download size={14} />}
+              loading={installing}
+              onClick={() => void installEngine()}
+            >
+              安装 OCR 引擎
+            </Button>
+          }
         />
       ) : (
         <>

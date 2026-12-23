@@ -45,9 +45,40 @@ function excalidrawAssetsPlugin() {
   };
 }
 
+/** 生产构建把大体积可选资源从 dist 剔除：改为可选组件按需安装（开发态仍由 public 提供）。 */
+function excludeOptionalAssetsFromDistPlugin() {
+  return {
+    name: "kb-exclude-optional-assets-from-dist",
+    apply: "build" as const,
+    closeBundle() {
+      const targets = [
+        path.resolve(__dirname, "dist/viewer3d"),
+        path.resolve(__dirname, "dist/excalidraw/fonts/Xiaolai"),
+      ];
+      let removed = false;
+      for (const dir of targets) {
+        if (fs.existsSync(dir)) {
+          fs.rmSync(dir, { recursive: true, force: true });
+          removed = true;
+        }
+      }
+      if (removed) {
+        console.log(
+          "[optional-assets] 已从 dist 剔除 viewer3d / excalidraw Xiaolai 字体（改为可选组件按需安装）",
+        );
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss(), excalidrawAssetsPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    excalidrawAssetsPlugin(),
+    excludeOptionalAssetsFromDistPlugin(),
+  ],
 
   // Office 引擎 Worker 内部使用 dynamic import（docx-engine 按需加载），
   // IIFE 不支持 code-splitting，必须用 ES module worker。

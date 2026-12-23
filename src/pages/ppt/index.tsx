@@ -1149,18 +1149,6 @@ export default function PptPage() {
   }, [loadStatus]);
 
   useEffect(() => {
-    let unlisten: UnlistenFn | undefined;
-    void listen("extension:auto-installed", () => {
-      void loadStatus();
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [loadStatus]);
-
-  useEffect(() => {
     let disposed = false;
     void loadLastExportDir().then((dir) => {
       if (!disposed && dir) setExportDir(dir);

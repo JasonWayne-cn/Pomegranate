@@ -9,8 +9,9 @@
  *   避免后续窗口缩放访问已销毁的 renderer
  */
 import { useEffect, useRef, useState } from "react";
-import { Button, Spin, theme as antdTheme } from "antd";
-import { AlertTriangle, RotateCw } from "lucide-react";
+import { Button, Spin, message, theme as antdTheme } from "antd";
+import { AlertTriangle, Download, RotateCw } from "lucide-react";
+import { componentApi } from "@/lib/api";
 import {
   applyViewer3dEdges,
   applyViewer3dFit,
@@ -23,6 +24,7 @@ import {
   loadViewer3dEngine,
   readViewer3dFile,
   themeColorToRgb,
+  VIEWER3D_NOT_INSTALLED,
   type Viewer3dEmbeddedViewer,
   type Viewer3dEngine,
 } from "@/services/viewer3d";
@@ -70,10 +72,28 @@ export function Viewer3DPreview({ rel, fileName }: Props) {
     useState<Viewer3dProjection>("orthographic");
   const [hiddenNodes, setHiddenNodes] = useState<Set<string>>(new Set());
   const [hiddenMeshes, setHiddenMeshes] = useState<Set<string>>(new Set());
+  const [installing, setInstalling] = useState(false);
 
   const bgHex = token.colorBgContainer ?? "#202020";
   const ready = status === "ready";
   const isCad = isViewer3dCadExt(rel);
+  const needsComponent = error?.includes(VIEWER3D_NOT_INSTALLED) ?? false;
+
+  async function installViewer3d() {
+    setInstalling(true);
+    const hide = message.loading("正在下载并安装 3D 查看器（约 8.5 MB）…", 0);
+    try {
+      await componentApi.install("viewer3d");
+      hide();
+      message.success("3D 查看器安装完成");
+      setAttempt((n) => n + 1);
+    } catch (e) {
+      hide();
+      message.error(`安装失败：${e}`);
+    } finally {
+      setInstalling(false);
+    }
+  }
 
   useEffect(() => {
     const container = containerRef.current;
@@ -370,13 +390,25 @@ export function Viewer3DPreview({ rel, fileName }: Props) {
               >
                 {error || "三维模型加载失败"}
               </div>
-              <Button
-                size="small"
-                icon={<RotateCw size={14} />}
-                onClick={() => setAttempt((n) => n + 1)}
-              >
-                重新加载
-              </Button>
+              {needsComponent ? (
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<Download size={14} />}
+                  loading={installing}
+                  onClick={() => void installViewer3d()}
+                >
+                  安装 3D 查看器组件
+                </Button>
+              ) : (
+                <Button
+                  size="small"
+                  icon={<RotateCw size={14} />}
+                  onClick={() => setAttempt((n) => n + 1)}
+                >
+                  重新加载
+                </Button>
+              )}
             </div>
           )}
         </div>

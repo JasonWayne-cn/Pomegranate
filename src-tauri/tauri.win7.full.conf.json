@@ -58,8 +58,6 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/ppt-extension/ppt-master-extension.zip",
-      "resources/ppt-extension/ppt-master-extension.version",
       "binaries/win7synch.dll",
       "binaries/win7rt.dll",
       "binaries/api-ms-win-core-winrt-l1-1-0.dll"

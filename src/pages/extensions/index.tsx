@@ -17,6 +17,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import {
   ArchiveRestore,
+  Download,
   FolderOpen,
   PackagePlus,
   RefreshCw,
@@ -24,7 +25,7 @@ import {
   Settings2,
   Trash2,
 } from "lucide-react";
-import { pluginApi } from "@/lib/api";
+import { componentApi, pluginApi } from "@/lib/api";
 import { extensionApi } from "@/lib/api/extension";
 import { PackageInstallButton } from "@/components/package/PackageInstallButton";
 import { PluginDetailModal } from "@/components/plugins/PluginDetailModal";
@@ -94,6 +95,7 @@ export function ExtensionsView() {
     useState<ExtensionInfo | null>(null);
   const [lifecyclePlugin, setLifecyclePlugin] = useState<PluginInfo | null>(null);
   const [quarantineOpen, setQuarantineOpen] = useState(false);
+  const [installingPpt, setInstallingPpt] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -230,6 +232,23 @@ export function ExtensionsView() {
         }
       },
     });
+  }
+
+  async function handleInstallPptOnline() {
+    setInstallingPpt(true);
+    const hide = message.loading("正在下载并安装 PPT 扩展（约 34 MB）…", 0);
+    try {
+      await componentApi.install("ppt-master");
+      hide();
+      message.success("PPT 扩展安装完成");
+      await load();
+      notifyExtensionsChanged();
+    } catch (e) {
+      hide();
+      message.error(`安装失败：${e}`);
+    } finally {
+      setInstallingPpt(false);
+    }
   }
 
   async function handleVerify(item: ExtensionInfo) {
@@ -397,7 +416,7 @@ export function ExtensionsView() {
     <>
       <div className="mb-4 flex items-start justify-between gap-4">
         <Text type="secondary">
-          未安装时主程序不加载任何扩展；目前支持本地 zip 导入。
+          未安装时主程序不加载任何扩展；支持本地 zip 导入，或在线安装 PPT 扩展。
         </Text>
         <Space>
           <Button
@@ -412,6 +431,16 @@ export function ExtensionsView() {
           >
             卸载恢复
           </Button>
+          {!loading && !extensions.some((item) => item.id === "ppt-master") && (
+            <Button
+              type="primary"
+              icon={<Download size={16} />}
+              loading={installingPpt}
+              onClick={() => void handleInstallPptOnline()}
+            >
+              在线安装 PPT 扩展
+            </Button>
+          )}
           <Tooltip
             title="部分扩展会运行本地引擎或向界面注入功能。请只安装可信来源的 zip；安装前会展示权限声明与兼容性。"
             overlayStyle={{ maxWidth: 320 }}

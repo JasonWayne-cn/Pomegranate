@@ -16,8 +16,9 @@ import type {
   ExcalidrawImperativeAPI,
   LibraryItems,
 } from "@excalidraw/excalidraw/types";
-import { InputNumber, Slider, theme as antdTheme } from "antd";
-import { whiteboardApi } from "@/lib/api";
+import { Button, InputNumber, Slider, message, theme as antdTheme } from "antd";
+import { componentApi, whiteboardApi } from "@/lib/api";
+import { syncExcalidrawAssetPath } from "@/lib/excalidrawAssets";
 import {
   buildNoteCard,
   collectCardNoteIds,
@@ -288,6 +289,44 @@ export default function WhiteboardCanvas({
   const customRadiusRef = useRef<number | null>(null);
   /** 已登记过的元素 id，用来认出「刚画出来的」图形。初始场景的元素会在首次 onChange 一次性登记 */
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const { token } = antdTheme.useToken();
+  /** 等待白板字体资源路径解析完成后再挂载 Excalidraw，避免首屏字体请求错过组件基址 */
+  const [fontAssetState, setFontAssetState] = useState<{
+    ready: boolean;
+    hasZhFonts: boolean;
+  }>({ ready: false, hasZhFonts: true });
+  const [installingFonts, setInstallingFonts] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void syncExcalidrawAssetPath()
+      .then((state) => {
+        if (!cancelled) setFontAssetState({ ready: true, hasZhFonts: state.hasZhFonts });
+      })
+      .catch(() => {
+        if (!cancelled) setFontAssetState({ ready: true, hasZhFonts: true });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function installZhFonts() {
+    setInstallingFonts(true);
+    const hide = message.loading("正在下载并安装白板中文字体（约 12 MB）…", 0);
+    try {
+      await componentApi.install("whiteboard-fonts");
+      hide();
+      const state = await syncExcalidrawAssetPath(true);
+      setFontAssetState({ ready: true, hasZhFonts: state.hasZhFonts });
+      message.success("白板中文字体安装完成，重新打开白板后生效");
+    } catch (e) {
+      hide();
+      message.error(`安装失败：${e}`);
+    } finally {
+      setInstallingFonts(false);
+    }
+  }
 
   /**
    * 把圆角半径写进匹配到的元素。
@@ -693,8 +732,36 @@ export default function WhiteboardCanvas({
     };
   }, [libraryPromise]);
 
+  if (!fontAssetState.ready) {
+    return (
+      <div className="flex h-full w-full items-center justify-center text-sm opacity-60">
+        正在准备白板字体…
+      </div>
+    );
+  }
+
   return (
     <div className="h-full w-full relative">
+      {!fontAssetState.hasZhFonts && (
+        <div
+          className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 rounded-lg px-3 py-1.5 text-xs shadow-md"
+          style={{
+            background: token.colorBgElevated,
+            border: `1px solid ${token.colorBorderSecondary}`,
+            color: token.colorText,
+          }}
+        >
+          <span>白板中文字体未安装，中文可能显示异常</span>
+          <Button
+            size="small"
+            type="primary"
+            loading={installingFonts}
+            onClick={() => void installZhFonts()}
+          >
+            安装字体（约 12 MB）
+          </Button>
+        </div>
+      )}
       <Excalidraw
         excalidrawAPI={handleApi}
         initialData={initialData}

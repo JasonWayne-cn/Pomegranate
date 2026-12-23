@@ -24,15 +24,16 @@ resources/ocr/
 
 ## 当前状态
 
-- **Windows**：`RapidOCR-json.exe` 已随仓库提交，开箱可用。
+- **Windows**：`RapidOCR-json.exe` 已随仓库提交，作为 OCR 组件包的构建输入。
+  **不再随安装包内置**，用户需在设置中按需下载安装（见下方「构建 OCR 组件包」）。
 - **macOS**：**不需要本目录任何二进制**——已改用系统原生 **Apple Vision**（零二进制、in-process）。
   代码见 `src-tauri/mac/ocr_vision.m`（ObjC，build.rs 用 cc 编译并链接 Vision 框架）+
   `src-tauri/src/services/mac_ocr.rs`（Rust FFI）。图片 OCR 直接走 Vision，无需放 RapidOCR mac 二进制。
   （扫描件 PDF 的 OCR 仍需 `resources/pdfium/libpdfium.dylib` 来把 PDF 渲染成图——那是 pdfium 的
   跨平台缺口，与 OCR 引擎无关。）
 - **Linux**：**尚未提交二进制**（与 `resources/pdfium/` 同样，本仓库当前 Windows 为主）。
-  运行时 OCR 会**优雅禁用**（设置页显示「引擎未安装」），不影响其它功能。放入 Linux 版
-  `RapidOCR-json`（见下）后重新 build 即可用。
+  未安装 OCR 组件时运行时 OCR 会**优雅禁用**（设置页显示「引擎未安装」），不影响其它功能。
+  放入 Linux 版 `RapidOCR-json`（见下）后即可构建 Linux 组件包。
 
 ## 给 Linux 补引擎（macOS 已用 Vision，无需此步）
 
@@ -42,8 +43,19 @@ resources/ocr/
    （主程序按平台解析：Windows 找 `.exe`，Linux 找无扩展名的 `RapidOCR-json`。）
 3. Linux 上可执行位若丢失，主程序启动时会自动 `chmod +x`（见 `services/ocr.rs`），
    一般无需手动处理。
-4. 在 Linux 上重新 `pnpm tauri build`，引擎会被 `tauri.conf.json` 的 `resources/ocr/RapidOCR-json*`
-   glob 打进安装包。
+4. 在 Linux 上运行 `node scripts/build-ocr-component.mjs --platform linux-x86_64` 生成组件 zip，
+   上传到发布仓库并更新 `components.json`。
+
+## 构建 OCR 组件包
+
+```bash
+# Windows 组件包（默认输出到 build/components/）
+pnpm build:ocr-component -- --version 1.0.0
+```
+
+脚本会把引擎 exe 与 `models/` 下的模型打包为 `ocr-<platform>-<version>.zip`，同时生成
+`ocr-<platform>.components.json`（含 version / url / sha256 / size），将其合并进发布仓库的
+`components.json` 即可在应用「设置 → 扩展 → 可选组件」或 OCR 页面按需安装。
 
 > macOS 也可以改回 RapidOCR sidecar（放入 mac 版 `RapidOCR-json` 无扩展名二进制即可）——
 > `services/ocr.rs` 里 `recognize_image` 会在 Vision 不可用时自动回退 sidecar。但默认走 Vision，

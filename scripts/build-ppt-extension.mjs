@@ -7,11 +7,13 @@
  *   node scripts/build-ppt-extension.mjs --ppt-master-root "D:/path/to/ppt-master"
  *   node scripts/build-ppt-extension.mjs --python-runtime "D:/path/to/python-embed"
  *   node scripts/build-ppt-extension.mjs --signing-key "D:/keys/extension-private.pem"
+ *   node scripts/build-ppt-extension.mjs --url-base "https://<cdn>/components"
  *
- * 输出：
- *   src-tauri/resources/ppt-extension/ppt-master-extension.zip
+ * 输出（默认 build/components/）：
+ *   ppt-master-extension.zip          上传到发布仓库（R2 / GitHub Release）
+ *   ppt-master.components.json        可直接并入 components.json 的片段
  *
- * 该 zip 会随应用安装包分发，主程序首次启动时自动安装。
+ * 安装包不再内置 PPT 扩展；用户通过「组件/扩展」按需下载安装，或手动导入本地 zip。
  * 签名可选。签名后需把构建日志中的 base64 公钥配置到主程序环境变量
  * PPT_EXTENSION_PUBLIC_KEY，否则主程序会拒绝安装带签名的包。
  */
@@ -40,8 +42,10 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const sourceDir = path.join(projectRoot, "extensions", "ppt-master");
 const outDir = path.resolve(
-  args.out ?? path.join(projectRoot, "src-tauri", "resources", "ppt-extension"),
+  args.out ?? path.join(projectRoot, "build", "components"),
 );
+const platform = args.platform ?? "windows-x86_64";
+const urlBase = (args["url-base"] ?? process.env.PPT_EXTENSION_URL_BASE ?? "").replace(/\/+$/, "");
 const buildDir = path.resolve(projectRoot, "build", "ppt-extension");
 const pptMasterRoot = args["ppt-master-root"] ?? process.env.PPT_MASTER_ROOT ?? "";
 const layoutsDirArg = args["layouts-dir"] ?? process.env.PPT_LAYOUTS_DIR ?? "";
@@ -210,7 +214,7 @@ fs.writeFileSync(
 );
 
 fs.mkdirSync(outDir, { recursive: true });
-// 固定文件名，主程序按固定资源路径自动安装；版本号仍记录在 extension.json 内。
+// 扩展安装按 zip 内的 extension.json 识别版本；文件名固定便于组件清单引用。
 const zipPath = path.join(outDir, "ppt-master-extension.zip");
 fs.rmSync(zipPath, { force: true });
 // Windows 自带 tar 对 -a/zip 的支持不稳定，统一用 Compress-Archive。
@@ -222,15 +226,29 @@ execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", psC
   stdio: "inherit",
 });
 
-// 小版本文件供主程序启动时快速判断，避免每次都解压 zip 读取 manifest。
-fs.writeFileSync(
-  path.join(outDir, "ppt-master-extension.version"),
-  `${manifest.version}\n`,
-  "utf8",
-);
-
+const zipName = path.basename(zipPath);
 const size = fs.statSync(zipPath).size;
+const sha256 = sha256File(zipPath);
+const snippetPath = path.join(outDir, "ppt-master.components.json");
+const snippet = {
+  "ppt-master": {
+    platforms: {
+      [platform]: {
+        version: manifest.version,
+        url: urlBase ? `${urlBase}/${zipName}` : zipName,
+        sha256,
+        size,
+      },
+    },
+  },
+};
+fs.writeFileSync(snippetPath, `${JSON.stringify(snippet, null, 2)}\n`, "utf8");
 console.log(`[build] 完成: ${zipPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
+console.log(`[build] sha256: ${sha256}`);
+console.log(`[build] 清单片段: ${snippetPath}`);
+if (!urlBase) {
+  console.log("[build] 提示: 未提供 --url-base，请上传 zip 后把 url 替换为实际下载地址");
+}
 
 function registerUnindexedLayouts(stage) {
   const layoutsRoot = path.join(stage, "templates", "layouts");

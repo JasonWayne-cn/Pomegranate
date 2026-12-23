@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "pomegranate"
-version = "2.3.4"
+version = "2.4.5"
 dependencies = [
  "aes-gcm",
  "ai-profile",

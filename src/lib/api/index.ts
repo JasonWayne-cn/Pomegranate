@@ -420,7 +420,7 @@ export const packageApi = {
     invoke<PackageKind>("detect_package_kind", { path }),
 };
 
-/** 可选组件 API（OCR / PPT 扩展 / 助研插件） */
+/** 可选组件 API（OCR / PPT 扩展 / 3D 查看器 / 助研插件） */
 export const componentApi = {
   /** 本地状态（不联网） */
   list: () => invoke<ComponentInfo[]>("component_list"),
@@ -431,6 +431,11 @@ export const componentApi = {
   /** 卸载 */
   uninstall: (id: string) =>
     invoke<ComponentInfo[]>("component_uninstall", { id }),
+  /** 已安装 3D 查看器组件的目录（未安装返回 null） */
+  viewer3dDir: () => invoke<string | null>("component_viewer3d_dir"),
+  /** 已安装白板中文字体组件的目录（未安装返回 null） */
+  whiteboardFontsDir: () =>
+    invoke<string | null>("component_whiteboard_fonts_dir"),
 };
 
 /** 插件系统 API（MVP：管理元数据，不执行第三方 JS） */
