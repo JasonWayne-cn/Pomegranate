@@ -1,9 +1,9 @@
 # ─── Workspace 根 ────────────────────────────────────
-# 引入 mcp/ 子 crate 用来构建独立的 pome-mcp.exe（MCP Server sidecar）。
+# 引入 mcp/ 子 crate 用来构建独立的 pom-mcp.exe（MCP Server sidecar）。
 # 主 package（knowledge_base）仍然是 root member，原有 cargo build 行为不变。
 # mcp crate 完全独立、不依赖主包，避免被 cdylib + tauri 牵扯，编译出独立 binary。
 [workspace]
-# kb-core: 共享 lib，KbDb + KbServer + 12 个工具实现，主应用和 pome-mcp 都依赖它
+# kb-core: 共享 lib，KbDb + KbServer + 12 个工具实现，主应用和 pom-mcp 都依赖它
 # mcp: stdio MCP server binary，依赖 kb-core
 members = ["kb-core", "mcp"]
 

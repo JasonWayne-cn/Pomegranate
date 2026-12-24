@@ -556,7 +556,7 @@ AI 助手把本地文档作为上下文，支持基于知识库的问答、多�
 
 ### 8.6 接入 MCP（进阶）
 
-Pomegranate 自带 `pome-mcp` 边车程序，可把知识库接到 Claude Desktop、Cursor、Cherry Studio 等支持 MCP 的客户端：
+Pomegranate 自带 `pom-mcp` 边车程序，可把知识库接到 Claude Desktop、Cursor、Cherry Studio 等支持 MCP 的客户端：
 
 - 默认只读：查询文档、搜索、读取内容；
 - 加 `--writable` 启动参数后才允许写入；

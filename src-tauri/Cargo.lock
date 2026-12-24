@@ -5169,7 +5169,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60f6ce597ecdcc9a098e7fddacb1065093a3d66446fa16c675e7e71d1b5c28e6"
 
 [[package]]
-name = "pome-mcp"
+name = "pom-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -269,7 +269,7 @@ export function ReminderSoundSection() {
   return (
     <>
       {/* 总开关 */}
-      <div className="flex items-center justify-between py-1" style={rowStyle}>
+      <div className="flex items-center justify-between py-1" style={firstRowStyle}>
         <div>
           <div className="flex items-center gap-2">
             <Volume2 size={15} />
@@ -457,6 +457,11 @@ const rowStyle: React.CSSProperties = {
   borderTop: "1px solid var(--ant-color-border-secondary, var(--kb-border))",
   marginTop: 8,
   paddingTop: 12,
+};
+
+/** 卡片内第一行：不需要顶部分隔线 */
+const firstRowStyle: React.CSSProperties = {
+  paddingTop: 2,
 };
 
 export default ReminderSoundSection;

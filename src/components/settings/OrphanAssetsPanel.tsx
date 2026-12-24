@@ -211,7 +211,7 @@ export default function OrphanAssetsPanel() {
             }
             action={
               <Popconfirm
-                title="清理全部 5 类孤儿素材？"
+                title="清理全部 6 类孤儿素材？"
                 description={`将删除 ${totalCount} 项文件 / 目录，不可撤销。`}
                 okText="全部删除"
                 okType="danger"

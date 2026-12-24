@@ -234,6 +234,13 @@ export function CalendarView({
   const [dragging, setDragging] = useState(false);
   /** 日记任务弹窗对应的日期；null = 关闭 */
   const [taskModalDate, setTaskModalDate] = useState<string | null>(null);
+  /** 触发弹窗的日期任务数元素位置：弹窗下边沿贴在其上方 5mm */
+  const [taskModalAnchor, setTaskModalAnchor] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   /** 「未安排日期」抽屉是否收起。收起后日历能多拿一行高度。 */
   const [inboxCollapsed, setInboxCollapsed] = useState(false);
@@ -528,6 +535,13 @@ export function CalendarView({
                                 }
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  const r = e.currentTarget.getBoundingClientRect();
+                                  setTaskModalAnchor({
+                                    left: r.left,
+                                    top: r.top,
+                                    width: r.width,
+                                    height: r.height,
+                                  });
                                   setTaskModalDate(ymd);
                                 }}
                                 onDoubleClick={(e) => e.stopPropagation()}
@@ -795,7 +809,11 @@ export function CalendarView({
       <DiaryTaskModal
         open={taskModalDate !== null}
         date={taskModalDate}
-        onClose={() => setTaskModalDate(null)}
+        anchor={taskModalAnchor}
+        onClose={() => {
+          setTaskModalDate(null);
+          setTaskModalAnchor(null);
+        }}
       />
     </div>
   );

@@ -1,4 +1,4 @@
-//! pome-mcp · Knowledge Base MCP Server (stdio binary)
+//! pom-mcp · Knowledge Base MCP Server (stdio binary)
 //!
 //! 极薄的 stdio MCP server 入口：
 //! 1. CLI 解析 db_path / writable
@@ -32,7 +32,7 @@ use surface::ToolSurface;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "pome-mcp",
+    name = "pom-mcp",
     version,
     about = "Knowledge Base MCP Server - 把本地知识库以 MCP 协议暴露给 LLM 客户端"
 )]
@@ -133,7 +133,7 @@ async fn main() -> Result<()> {
 
     // 关键：日志走 stderr，stdout 是 JSON-RPC 通道，绝对不能污染
     eprintln!(
-        "[pome-mcp] starting v{}, db = {}, mode = {}, surface = {}",
+        "[pom-mcp] starting v{}, db = {}, mode = {}, surface = {}",
         env!("CARGO_PKG_VERSION"),
         cli.db_path.display(),
         if cli.writable {
@@ -162,8 +162,8 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| "rmcp serve(stdio) 启动失败")?;
 
-    eprintln!("[pome-mcp] ready");
+    eprintln!("[pom-mcp] ready");
     service.waiting().await?;
-    eprintln!("[pome-mcp] shutdown");
+    eprintln!("[pom-mcp] shutdown");
     Ok(())
 }

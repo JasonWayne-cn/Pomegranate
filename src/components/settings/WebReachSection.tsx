@@ -7,6 +7,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
   theme as antdTheme,
@@ -51,7 +52,7 @@ export function WebReachSection() {
   async function refresh() {
     try {
       const [saved, list] = await Promise.all([
-        configApi.get(ENABLED_KEY) as Promise<string | null>,
+        configApi.get(ENABLED_KEY).catch(() => null),
         webReachApi.listChannels(),
       ]);
       setEnabled(parseEnabled(saved));
@@ -65,6 +66,9 @@ export function WebReachSection() {
 
   useEffect(() => {
     void refresh();
+    const onSearchChanged = () => void refresh();
+    window.addEventListener("web-search-config-changed", onSearchChanged);
+    return () => window.removeEventListener("web-search-config-changed", onSearchChanged);
   }, []);
 
   async function handleToggle(checked: boolean) {
@@ -102,22 +106,20 @@ export function WebReachSection() {
   }
 
   function renderStatus(ch: WebReachChannelSpec) {
-    const tags: ReactNode[] = [];
+    const details: ReactNode[] = [];
     if (!enabled) {
-      tags.push(<Tag key="off">总开关未开启</Tag>);
+      details.push(<div key="off">总开关未开启</div>);
     }
     if (!ch.prerequisites_met) {
-      tags.push(
-        <Tag key="prereq" color="orange">
-          {ch.unavailable_reason ?? "前置条件未满足"}
-        </Tag>,
+      details.push(
+        <div key="prereq">{ch.unavailable_reason ?? "前置条件未满足"}</div>,
       );
     }
     if (ch.cooldown_remaining_seconds != null) {
-      tags.push(
-        <Tag key="cooldown" color="red">
+      details.push(
+        <div key="cooldown">
           限流冷却中（约 {ch.cooldown_remaining_seconds}s）
-        </Tag>,
+        </div>,
       );
     }
     if (
@@ -125,13 +127,21 @@ export function WebReachSection() {
       ch.prerequisites_met &&
       ch.cooldown_remaining_seconds == null
     ) {
-      tags.push(
-        <Tag key="ok" color="green">
-          可用
-        </Tag>,
+      return (
+        <Tooltip title="当前可用">
+          <Tag color="green">可用</Tag>
+        </Tooltip>
       );
     }
-    return <Space size={4} wrap>{tags}</Space>;
+    // 只显示一个结果状态，具体原因收进提示文字
+    const tag = ch.cooldown_remaining_seconds != null ? (
+      <Tag color="red">冷却中</Tag>
+    ) : !ch.prerequisites_met ? (
+      <Tag color="orange">不可用</Tag>
+    ) : (
+      <Tag>未开启</Tag>
+    );
+    return <Tooltip title={<div style={{ maxWidth: 320 }}>{details}</div>}>{tag}</Tooltip>;
   }
 
   function renderActions(ch: WebReachChannelSpec) {
@@ -165,8 +175,34 @@ export function WebReachSection() {
 
   function renderProbe(ch: WebReachChannelSpec) {
     const result = probeResults[ch.name];
+    const detail = result ? (
+      <div style={{ maxWidth: 360, maxHeight: 260, overflow: "auto" }}>
+        {result.results.map((row) => (
+          <div key={row.action} style={{ fontSize: 12, marginBottom: 6 }}>
+            <span style={{ fontWeight: 600, color: row.ok ? "#52c41a" : "#ff4d4f" }}>
+              {row.ok ? "PASS" : "FAIL"}
+            </span>{" "}
+            <span>{row.action}</span>
+            {row.backend ? <span> [{row.backend}]</span> : null}
+            {typeof row.elapsed_ms === "number" ? (
+              <span> {row.elapsed_ms}ms</span>
+            ) : null}
+            {row.error ? (
+              <div style={{ color: "#ff4d4f", wordBreak: "break-all" }}>
+                {row.error.code}: {row.error.message}
+              </div>
+            ) : null}
+            {row.error?.hint ? (
+              <div style={{ opacity: 0.75, wordBreak: "break-all" }}>
+                {row.error.hint}
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+    ) : null;
     return (
-      <div>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
         <Button
           size="small"
           loading={probing === ch.name}
@@ -176,33 +212,11 @@ export function WebReachSection() {
           检测
         </Button>
         {result && (
-          <div style={{ marginTop: 8 }}>
-            {result.results.map((row) => (
-              <div key={row.action} style={{ fontSize: 12, marginBottom: 4 }}>
-                <Tag
-                  color={row.ok ? "green" : "red"}
-                  style={{ marginRight: 4 }}
-                >
-                  {row.ok ? "PASS" : "FAIL"}
-                </Tag>
-                <span>{row.action}</span>
-                {row.backend ? <span> [{row.backend}]</span> : null}
-                {typeof row.elapsed_ms === "number" ? (
-                  <span> {row.elapsed_ms}ms</span>
-                ) : null}
-                {row.error ? (
-                  <div>
-                    <Text type="danger">
-                      {row.error.code}: {row.error.message}
-                    </Text>
-                    <div>
-                      <Text type="secondary">{row.error.hint}</Text>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            ))}
-          </div>
+          <Tooltip title={detail}>
+            <Tag color={result.ok ? "green" : "red"} style={{ marginInlineEnd: 0 }}>
+              {result.ok ? "通过" : "失败"}
+            </Tag>
+          </Tooltip>
         )}
       </div>
     );
@@ -212,7 +226,7 @@ export function WebReachSection() {
     {
       title: "渠道",
       dataIndex: "name",
-      width: 220,
+      width: "40%",
       render: (_: unknown, ch: WebReachChannelSpec) => (
         <div>
           <div>
@@ -235,18 +249,19 @@ export function WebReachSection() {
     {
       title: "动作与参数",
       key: "actions",
+      width: "40%",
       render: (_: unknown, ch: WebReachChannelSpec) => renderActions(ch),
     },
     {
       title: "状态",
       key: "status",
-      width: 190,
+      width: "10%",
       render: (_: unknown, ch: WebReachChannelSpec) => renderStatus(ch),
     },
     {
       title: "检测",
       key: "probe",
-      width: 260,
+      width: "10%",
       render: (_: unknown, ch: WebReachChannelSpec) => renderProbe(ch),
     },
   ];
@@ -311,6 +326,7 @@ export function WebReachSection() {
       <Table<WebReachChannelSpec>
         rowKey="name"
         size="small"
+        tableLayout="fixed"
         pagination={false}
         loading={loading}
         dataSource={data?.channels ?? []}

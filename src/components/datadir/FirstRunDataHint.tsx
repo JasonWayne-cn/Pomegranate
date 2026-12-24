@@ -37,7 +37,8 @@ export function FirstRunDataHint() {
 
   async function goChooseDir() {
     await dismiss();
-    window.location.hash = "#/settings";
+    // 分组设置页：?tab=app-config 会切到「数据&同步」分组并定位到数据目录
+    window.location.hash = "#/settings?tab=app-config";
     // 设置页是懒加载的，等它渲染出来再滚过去
     let tries = 0;
     const timer = window.setInterval(() => {

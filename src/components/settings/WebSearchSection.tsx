@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Input, Select, Space, Typography, message } from "antd";
+import { Alert, Button, Card, Input, Select, Space, Typography, message } from "antd";
+import { Globe } from "lucide-react";
 import { configApi } from "@/lib/api";
 
 const { Text } = Typography;
@@ -87,6 +88,8 @@ export function WebSearchSection() {
         configApi.set(BRAVE_KEY, braveKey.trim()),
       ]);
       message.success(mode === "disabled" ? "已关闭网络检索" : "网络检索配置已保存");
+      // 通知「互联网渠道」卡片重新拉取 web 渠道可用状态
+      window.dispatchEvent(new Event("web-search-config-changed"));
     } catch (e) {
       message.error(`保存失败：${e}`);
     } finally {
@@ -95,7 +98,15 @@ export function WebSearchSection() {
   }
 
   return (
-    <div>
+    <Card
+      id="settings-web-search"
+      title={
+        <span className="flex items-center gap-2">
+          <Globe size={16} />
+          网络检索
+        </span>
+      }
+    >
       <Alert
         type="warning"
         showIcon
@@ -195,6 +206,6 @@ export function WebSearchSection() {
           保存
         </Button>
       </Space>
-    </div>
+    </Card>
   );
 }

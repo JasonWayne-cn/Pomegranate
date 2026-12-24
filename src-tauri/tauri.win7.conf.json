@@ -48,7 +48,7 @@
     "targets": ["nsis"],
     "createUpdaterArtifacts": "v1Compatible",
     "externalBin": [
-      "binaries/pome-mcp"
+      "binaries/pom-mcp"
     ],
     "icon": [
       "icons/32x32.png",

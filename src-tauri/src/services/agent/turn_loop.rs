@@ -121,7 +121,7 @@ pub async fn run_turn(
             - update_plan(items)：更新本次任务的计划/待办（pending / in_progress / done）\n\
             - exit_plan_mode(summary?)：退出计划模式并开始执行（仅计划模式）\n\
             \n此外可能有外部 MCP 工具可用（名字以 `mcp__` 开头，描述里有 `[MCP/server名]` 标签）。\
-            这些工具来自用户在「设置 → MCP 服务器」加的第三方服务（如 GitHub / Filesystem / 高德地图 / pome-mcp 自身等）。\
+            这些工具来自用户在「设置 → MCP 服务器」加的第三方服务（如 GitHub / Filesystem / 高德地图 / pom-mcp 自身等）。\
             描述中 `[MCP/...]` 是工具来源标记，调用时仍按工具名（含 mcp__ 前缀）调用。\n\
             \n原则：\n\
             1. 回答涉及用户文档内容时，先用 search_notes 搜索，再按需 get_note 读全文；不要凭空编造。\n\

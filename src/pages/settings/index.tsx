@@ -19,7 +19,7 @@ import {
   Spin,
 } from "antd";
 import { PlusOutlined, PictureOutlined } from "@ant-design/icons";
-import { Trash2, Pencil, LayoutTemplate, Power, Palette, Layers, Puzzle } from "lucide-react";
+import { Trash2, Pencil, LayoutTemplate, Power, Palette, Layers, Puzzle, Bell } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useLocation, useSearchParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
@@ -29,7 +29,8 @@ import { useAppStore } from "@/store";
 import { SyncTabs } from "@/components/settings/SyncTabs";
 import { ComponentsSection } from "@/components/settings/ComponentsSection";
 import { DataDirSection } from "@/components/settings/DataDirSection";
-import { DocumentSettingsSection } from "@/components/settings/DocumentSettingsSection";
+// 本工程中已由「外部挂载」替代，暂不显示
+// import { DocumentSettingsSection } from "@/components/settings/DocumentSettingsSection";
 import { FeatureModulesSection } from "@/components/settings/FeatureModulesSection";
 import { ShortcutsSection } from "@/components/settings/ShortcutsSection";
 import { AppLockSection } from "@/components/applock/AppLockSection";
@@ -37,12 +38,12 @@ import { McpHttpSection } from "@/components/settings/McpHttpSection";
 import { TiptapEditor } from "@/components/editor";
 import { AboutDetails, CommunitySection, SponsorSection } from "@/pages/about";
 import { FeedbackSection } from "@/components/feedback/FeedbackSection";
-import { SettingsNav } from "@/components/settings/SettingsNav";
+import { SettingsNav, SETTINGS_GROUPS, findGroupBySection } from "@/components/settings/SettingsNav";
 import { ThemePicker } from "@/components/settings/ThemePicker";
 import { HiddenPinSection } from "@/components/hidden/HiddenPinSection";
 import { EditorTypographySection } from "@/components/settings/EditorTypographySection";
-import { ImportSection } from "@/components/settings/ImportSection";
-import { ExportSection } from "@/components/settings/ExportSection";
+// import { ImportSection } from "@/components/settings/ImportSection";
+// import { ExportSection } from "@/components/settings/ExportSection";
 import { AiModelsSection } from "@/components/settings/AiModelsSection";
 import { EmbeddingSection } from "@/components/settings/EmbeddingSection";
 import { WebSearchSection } from "@/components/settings/WebSearchSection";
@@ -97,7 +98,7 @@ function cancelIdle(handle: IdleHandle): void {
 
 const LEGACY_TAB_TARGETS: Record<string, string> = {
   about: "settings-about",
-  community: "settings-community",
+  community: "settings-sponsor",
   plugins: "settings-extensions",
   extensions: "settings-extensions",
   "app-config": "settings-data-dir",
@@ -345,35 +346,63 @@ function DesktopSettingsPage() {
     }
   }
 
-  // ─── 左导航滚动区 ────────────────────────────────
+  // ─── 左侧分组导航与右侧滚动区 ──────────────────────
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [activeGroup, setActiveGroup] = useState(SETTINGS_GROUPS[0].id);
+  /** 待定位的分区 id：先切到所属分组，等该分区挂载后再滚动高亮 */
+  const [pendingScroll, setPendingScroll] = useState<string | null>(null);
 
-  function scrollToSection(id: string) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "start" });
-    el.classList.add("settings-target-flash");
-    setTimeout(() => el.classList.remove("settings-target-flash"), 1800);
+  function goToSection(id: string) {
+    const g = findGroupBySection(id);
+    if (g) setActiveGroup(g);
+    setPendingScroll(id);
   }
 
-  // 旧深链 /settings?tab=xxx → 滚动到对应分区
+  function selectGroup(groupId: string) {
+    setPendingScroll(null);
+    setActiveGroup(groupId);
+    scrollRef.current?.scrollTo({ top: 0 });
+  }
+
+  useEffect(() => {
+    const id = pendingScroll;
+    if (!id) return;
+    let tries = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = () => {
+      const el = document.getElementById(id);
+      if (!el) {
+        if (++tries <= 20) timer = setTimeout(attempt, 30);
+        else setPendingScroll(null);
+        return;
+      }
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      el.classList.add("settings-target-flash");
+      setTimeout(() => el.classList.remove("settings-target-flash"), 1800);
+      setPendingScroll(null);
+    };
+    timer = setTimeout(attempt, 0);
+    return () => clearTimeout(timer);
+  }, [pendingScroll, activeGroup]);
+
+  // 旧深链 /settings?tab=xxx → 切到对应分组并定位到分区
   const [searchParams] = useSearchParams();
   useEffect(() => {
     const tab = searchParams.get("tab");
     if (!tab) return;
     const target = LEGACY_TAB_TARGETS[tab];
     if (target) {
-      const raf = requestAnimationFrame(() => scrollToSection(target));
+      const raf = requestAnimationFrame(() => goToSection(target));
       return () => cancelAnimationFrame(raf);
     }
   }, [searchParams]);
 
-  // 从其他页面带 state.scrollTo 跳转过来时，滚动到对应分区
+  // 从其他页面带 state.scrollTo 跳转过来时，切到对应分组并定位到分区
   const location = useLocation();
   useEffect(() => {
     const target = (location.state as { scrollTo?: string } | null)?.scrollTo;
     if (!target) return;
-    const raf = requestAnimationFrame(() => scrollToSection(target));
+    const raf = requestAnimationFrame(() => goToSection(target));
     return () => cancelAnimationFrame(raf);
   }, [location.state]);
 
@@ -439,275 +468,316 @@ function DesktopSettingsPage() {
 
   return (
     <div className="editor-page kb-settings">
-      <SettingsNav scrollRef={scrollRef} />
+      <SettingsNav
+        activeGroup={activeGroup}
+        onSelectGroup={selectGroup}
+        onJumpToSection={goToSection}
+      />
 
       <div className="kb-set-scroll" ref={scrollRef}>
         <div className="kb-set-inner">
-          {/* ─── 关于（系统信息 / 推荐，社区/赞赏拆到独立分区）──── */}
-          <div id="settings-about">
-            <AboutDetails
-              showHeader={false}
-              showAnchorNav={false}
-              showSettingsButton={false}
-              sections={{ community: false, sponsor: false }}
-            />
-          </div>
+          {/* ══════════════ 系统设置 ══════════════ */}
+          {activeGroup === "system" && (
+            <>
+              {/* 系统信息 */}
+              <div id="settings-about">
+                <AboutDetails
+                  showHeader={false}
+                  showAnchorNav={false}
+                  showSettingsButton={false}
+                  sections={{ community: false, sponsor: false }}
+                />
+              </div>
 
-          {/* ─── 启动设置（含应用启动锁）────────────────── */}
-          <div id="settings-startup">
-            <Card
-              title={
-                <span className="flex items-center gap-2">
-                  <Power size={16} />
-                  启动设置
-                </span>
-              }
-            >
-            <div className="grid grid-cols-2 gap-6 py-1">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div>开机自动启动</div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    登录系统后自动打开 Pomegranate，用于定时提醒等后台任务
-                  </Text>
-                </div>
-                <Switch
-                  checked={autostartEnabled}
-                  loading={autostartLoading}
-                  onChange={handleAutostartToggle}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div>启动时最小化到托盘</div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    仅在开机自动启动时生效；手动双击打开仍会正常显示窗口
-                  </Text>
-                </div>
-                <Switch
-                  checked={startMinimized}
-                  loading={startMinimizedLoading}
-                  disabled={!autostartEnabled}
-                  onChange={handleStartMinimizedToggle}
-                />
-              </div>
-            </div>
-            <div
-              className="py-1 mt-2"
-              style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
-            >
-              <div className="flex items-start justify-between gap-3">
-                <div style={{ flex: 1 }}>
-                  <div>关闭窗口时</div>
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    点击右上角关闭按钮的行为。选"每次询问"会弹出三选一对话框。
-                  </Text>
-                </div>
-                <Radio.Group
-                  value={closeAction}
-                  onChange={(e) => handleCloseActionChange(e.target.value)}
-                  optionType="button"
-                  buttonStyle="solid"
+              {/* 启动设置 */}
+              <div id="settings-startup">
+                <Card
+                  title={
+                    <span className="flex items-center gap-2">
+                      <Power size={16} />
+                      启动设置
+                    </span>
+                  }
                 >
-                  <Radio.Button value="ask">每次询问</Radio.Button>
-                  <Radio.Button value="minimize">最小化到托盘</Radio.Button>
-                  <Radio.Button value="exit">直接退出</Radio.Button>
-                </Radio.Group>
+                <div className="grid grid-cols-2 gap-6 py-1">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div>开机自动启动</div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        登录系统后自动打开 Pomegranate，用于定时提醒等后台任务
+                      </Text>
+                    </div>
+                    <Switch
+                      checked={autostartEnabled}
+                      loading={autostartLoading}
+                      onChange={handleAutostartToggle}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div>启动时最小化到托盘</div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        仅在开机自动启动时生效；手动双击打开仍会正常显示窗口
+                      </Text>
+                    </div>
+                    <Switch
+                      checked={startMinimized}
+                      loading={startMinimizedLoading}
+                      disabled={!autostartEnabled}
+                      onChange={handleStartMinimizedToggle}
+                    />
+                  </div>
+                </div>
+                <div
+                  className="py-1 mt-2"
+                  style={{ borderTop: "1px solid #f0f0f0", paddingTop: 12 }}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div style={{ flex: 1 }}>
+                      <div>关闭窗口时</div>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        点击右上角关闭按钮的行为。选"每次询问"会弹出三选一对话框。
+                      </Text>
+                    </div>
+                    <Radio.Group
+                      value={closeAction}
+                      onChange={(e) => handleCloseActionChange(e.target.value)}
+                      optionType="button"
+                      buttonStyle="solid"
+                    >
+                      <Radio.Button value="ask">每次询问</Radio.Button>
+                      <Radio.Button value="minimize">最小化到托盘</Radio.Button>
+                      <Radio.Button value="exit">直接退出</Radio.Button>
+                    </Radio.Group>
+                  </div>
+                </div>
+                </Card>
               </div>
-            </div>
-            </Card>
-            <AppLockSection />
-          </div>
 
-          {/* ─── 隐藏文档 PIN ─────────────────────────── */}
-          <div id="settings-hidden-pin">
-            <HiddenPinSection />
-          </div>
+              {/* 应用启动锁 */}
+              <AppLockSection />
 
-          {/* ─── 扩展与组件（统一管理组件 / 扩展 / 模板库）────── */}
-          <div id="settings-extensions">
-            <Card
-              title={
-                <span className="flex items-center gap-2">
-                  <Puzzle size={16} />
-                  扩展与组件
-                </span>
-              }
-            >
-              <Tabs
-                items={[
-                  {
-                    key: "components",
-                    label: "组件",
-                    children: (
-                      <ComponentsSection
-                        compact
-                        hiddenIds={EXTENSION_MANAGED_COMPONENT_IDS}
-                      />
-                    ),
-                  },
-                  {
-                    key: "extensions",
-                    label: "扩展",
-                    children: (
-                      <Suspense
-                        fallback={
-                          <div className="flex justify-center py-12">
-                            <Spin />
-                          </div>
-                        }
-                      >
-                        <ExtensionsView />
-                      </Suspense>
-                    ),
-                  },
-                  {
-                    key: "templates",
-                    label: "模板库",
-                    children: (
-                      <Suspense
-                        fallback={
-                          <div className="flex justify-center py-12">
-                            <Spin />
-                          </div>
-                        }
-                      >
-                        <TemplateLibrary />
-                      </Suspense>
-                    ),
-                  },
-                ]}
-              />
-            </Card>
-          </div>
+              {/* 隐藏文档访问保护 */}
+              <div id="settings-hidden-pin">
+                <HiddenPinSection />
+              </div>
 
-          {/* ─── 侧边栏（原「功能扩展」）────────────────── */}
-          <div id="settings-sidebar">
-            <FeatureModulesSection title="侧边栏" />
-          </div>
+              {/* 赞赏支持（含社区 / 反馈） */}
+              <div id="settings-sponsor">
+                <SponsorSection />
+                <CommunitySection />
+                <FeedbackSection />
+              </div>
+            </>
+          )}
 
-          {/* ─── 数据目录 ──────────────────────────────── */}
-          <div id="settings-data-dir">
-            <DataDirSection />
-          </div>
+          {/* ══════════════ 数据&同步 ══════════════ */}
+          {activeGroup === "data-sync" && (
+            <>
+              {/* 数据目录 */}
+              <div id="settings-data-dir">
+                <DataDirSection />
+              </div>
 
-          {/* ─── 文档 ──────────────────────────────────── */}
-          <DocumentSettingsSection />
+              {/* 孤儿素材清理 */}
+              <div id="settings-orphan-assets">
+                <OrphanAssetsPanel />
+              </div>
 
-          {/* ─── 导入文档 / 导出文档 ─────────────────────── */}
-          <ImportSection />
-          <ExportSection />
+              {/* 数据同步与备份 */}
+              <div id="settings-sync">
+                <SyncTabs />
+              </div>
 
-          {/* ─── 同步备份 ──────────────────────────────── */}
-          <div id="settings-sync">
-            <SyncTabs />
-          </div>
+              {/* 历史版本 */}
+              <div id="settings-snapshots">
+                <SnapshotSection />
+              </div>
+            </>
+          )}
 
-          {/* ─── 笔记列表 / 外观自定义 / 编辑器外观 ────────── */}
-          <NotesListSection />
-          <AppearanceSection />
-          <div id="settings-editor">
-            <EditorTypographySection />
-          </div>
+          {/* ══════════════ 扩展设置 ══════════════ */}
+          {activeGroup === "extensions" && (
+            <>
+              {/* 侧边栏 */}
+              <div id="settings-sidebar">
+                <FeatureModulesSection title="侧边栏" />
+              </div>
 
-          {/* ─── 文档模板 ──────────────────────────────── */}
-          <Card
-            id="settings-templates"
-            title={
-              <span className="flex items-center gap-2">
-                <LayoutTemplate size={16} />
-                文档模板
-              </span>
-            }
-            extra={
-              <Button
-                type="primary"
-                size="small"
-                icon={<PlusOutlined />}
-                onClick={openAddTemplate}
+              {/* 扩展与组件（统一管理组件 / 扩展 / 模板库） */}
+              <div id="settings-extensions">
+                <Card
+                  title={
+                    <span className="flex items-center gap-2">
+                      <Puzzle size={16} />
+                      扩展与组件
+                    </span>
+                  }
+                >
+                  <Tabs
+                    items={[
+                      {
+                        key: "components",
+                        label: "组件",
+                        children: (
+                          <ComponentsSection
+                            compact
+                            hiddenIds={EXTENSION_MANAGED_COMPONENT_IDS}
+                          />
+                        ),
+                      },
+                      {
+                        key: "extensions",
+                        label: "扩展",
+                        children: (
+                          <Suspense
+                            fallback={
+                              <div className="flex justify-center py-12">
+                                <Spin />
+                              </div>
+                            }
+                          >
+                            <ExtensionsView />
+                          </Suspense>
+                        ),
+                      },
+                      {
+                        key: "templates",
+                        label: "模板库",
+                        children: (
+                          <Suspense
+                            fallback={
+                              <div className="flex justify-center py-12">
+                                <Spin />
+                              </div>
+                            }
+                          >
+                            <TemplateLibrary />
+                          </Suspense>
+                        ),
+                      },
+                    ]}
+                  />
+                </Card>
+              </div>
+
+              {/* 本地 OCR */}
+              <OcrSection />
+            </>
+          )}
+
+          {/* ══════════════ 文档设置 ══════════════ */}
+          {activeGroup === "document" && (
+            <>
+              {/* 笔记列表 */}
+              <NotesListSection />
+
+              {/* 文档模板 */}
+              <Card
+                id="settings-templates"
+                title={
+                  <span className="flex items-center gap-2">
+                    <LayoutTemplate size={16} />
+                    文档模板
+                  </span>
+                }
+                extra={
+                  <Button
+                    type="primary"
+                    size="small"
+                    icon={<PlusOutlined />}
+                    onClick={openAddTemplate}
+                  >
+                    新建模板
+                  </Button>
+                }
               >
-                新建模板
-              </Button>
-            }
-          >
-            <Table
-              columns={[
-                { title: "模板名称", dataIndex: "name", key: "name" },
-                {
-                  title: "描述",
-                  dataIndex: "description",
-                  key: "description",
-                  ellipsis: true,
-                  render: (text: string) => (
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {text || "—"}
-                    </Text>
-                  ),
-                },
-                {
-                  title: "操作",
-                  key: "action",
-                  width: 100,
-                  render: (_: unknown, record: NoteTemplate) => (
-                    <Space size="small">
-                      <Button type="text" size="small" icon={<Pencil size={14} />} onClick={() => openEditTemplate(record)} />
-                      <Popconfirm title="确认删除此模板？" onConfirm={() => handleDeleteTemplate(record.id)}>
-                        <Button type="text" size="small" danger icon={<Trash2 size={14} />} />
-                      </Popconfirm>
-                    </Space>
-                  ),
-                },
-              ]}
-              dataSource={tplList}
-              rowKey="id"
-              loading={tplLoading}
-              pagination={false}
-              size="small"
-            />
-          </Card>
+                <Table
+                  columns={[
+                    { title: "模板名称", dataIndex: "name", key: "name" },
+                    {
+                      title: "描述",
+                      dataIndex: "description",
+                      key: "description",
+                      ellipsis: true,
+                      render: (text: string) => (
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {text || "—"}
+                        </Text>
+                      ),
+                    },
+                    {
+                      title: "操作",
+                      key: "action",
+                      width: 100,
+                      render: (_: unknown, record: NoteTemplate) => (
+                        <Space size="small">
+                          <Button type="text" size="small" icon={<Pencil size={14} />} onClick={() => openEditTemplate(record)} />
+                          <Popconfirm title="确认删除此模板？" onConfirm={() => handleDeleteTemplate(record.id)}>
+                            <Button type="text" size="small" danger icon={<Trash2 size={14} />} />
+                          </Popconfirm>
+                        </Space>
+                      ),
+                    },
+                  ]}
+                  dataSource={tplList}
+                  rowKey="id"
+                  loading={tplLoading}
+                  pagination={false}
+                  size="small"
+                />
+              </Card>
 
-          {/* ─── 全局快捷键 ────────────────────────────── */}
-          <div id="settings-shortcuts">
-            <ShortcutsSection />
-          </div>
+              {/* 编辑器排版 */}
+              <div id="settings-editor">
+                <EditorTypographySection />
+              </div>
+            </>
+          )}
 
-          {/* ─── 模型服务（AI 模型 / Embedding / 网络检索）── */}
-          <AiModelsSection />
-          <EmbeddingSection />
-          <WebSearchSection />
-          <WebReachSection />
+          {/* ══════════════ 显示&操作 ══════════════ */}
+          {activeGroup === "display-actions" && (
+            <>
+              {/* 待办提醒 */}
+              <Card
+                id="settings-task-reminder"
+                title={
+                  <span className="flex items-center gap-2">
+                    <Bell size={16} />
+                    待办提醒
+                  </span>
+                }
+              >
+                <ReminderSoundSection />
+              </Card>
 
-          {/* ─── 语音识别 ──────────────────────────────── */}
-          <AsrSection />
+              {/* 外观自定义 */}
+              <AppearanceSection />
 
-          {/* ─── MCP 服务器 ────────────────────────────── */}
-          <MCPServerSection />
+              {/* 全局快捷键 */}
+              <div id="settings-shortcuts">
+                <ShortcutsSection />
+              </div>
+            </>
+          )}
 
-          {/* ─── 本地 OCR ──────────────────────────────── */}
-          <OcrSection />
+          {/* ══════════════ AI 配置 ══════════════ */}
+          {activeGroup === "ai" && (
+            <>
+              {/* 模型服务（AI 模型 / Embedding / 网络检索） */}
+              <AiModelsSection />
+              <EmbeddingSection />
+              <WebSearchSection />
+              <WebReachSection />
 
-          {/* ─── 待办提醒 ──────────────────────────────── */}
-          <div id="settings-task-reminder">
-            <ReminderSoundSection />
-          </div>
+              {/* MCP 服务器（含 MCP HTTP 服务） */}
+              <MCPServerSection />
+              <McpHttpSection />
 
-          {/* ─── 历史版本 ──────────────────────────────── */}
-          <div id="settings-snapshots">
-            <SnapshotSection />
-          </div>
-
-          {/* ─── 孤儿素材清理 ──────────────────────────── */}
-          <div id="settings-orphan-assets">
-            <OrphanAssetsPanel />
-          </div>
-
-          {/* ─── 社区&支持（HTTP 服务 / 问题反馈 / 社区 / 赞赏）── */}
-          <div id="settings-community">
-            <McpHttpSection />
-            <FeedbackSection />
-            <CommunitySection />
-            <SponsorSection />
-          </div>
+              {/* 语音识别 */}
+              <AsrSection />
+            </>
+          )}
         </div>
       </div>
 

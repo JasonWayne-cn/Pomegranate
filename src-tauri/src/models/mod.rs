@@ -985,6 +985,8 @@ pub struct OrphanAssetScan {
     pub attachments: OrphanGroup,
     pub pdfs: OrphanGroup,
     pub sources: OrphanGroup,
+    /// 待办附件（task_files/<task_id>/）
+    pub task_files: OrphanGroup,
     /// 当前库里的未删除笔记数
     pub note_count: i64,
     /// 本次扫描到的孤儿总数
