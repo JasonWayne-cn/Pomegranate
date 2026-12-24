@@ -15,6 +15,10 @@
   transition: opacity 0.15s ease;
 }
 
+.archify-diagram-host [data-edge-from] {
+  transition: opacity 0.15s ease;
+}
+
 /* 选中节点高亮：弱化其余节点 */
 .archify-diagram-host[data-has-selection="true"] [data-node-id] {
   opacity: 0.32;
@@ -22,6 +26,32 @@
 
 .archify-diagram-host[data-has-selection="true"] [data-node-id].archify-node-selected {
   opacity: 1;
+}
+
+/* 悬停高亮：聚焦悬停节点与其直接相邻节点/连线，其余节点模糊弱化 */
+.archify-diagram-host[data-archify-hover="true"] [data-node-id] {
+  opacity: 0.16;
+  filter: blur(1.5px);
+  transition: opacity 0.18s ease, filter 0.18s ease;
+}
+
+.archify-diagram-host[data-archify-hover="true"] [data-edge-from] {
+  opacity: 0.12;
+}
+
+.archify-diagram-host[data-archify-hover="true"] [data-node-id].archify-node-related,
+.archify-diagram-host[data-archify-hover="true"] [data-node-id].archify-node-hovered {
+  opacity: 1;
+  filter: none;
+}
+
+.archify-diagram-host[data-archify-hover="true"] [data-node-id].archify-node-hovered {
+  filter: drop-shadow(0 0 8px var(--frontend-stroke, #22d3ee));
+}
+
+.archify-diagram-host[data-archify-hover="true"] [data-edge-from].archify-edge-related {
+  opacity: 1;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--frontend-stroke, #22d3ee) 60%, transparent));
 }
 
 /* 交互容器：填充父级高度，滚轮缩放 + 拖拽平移 */

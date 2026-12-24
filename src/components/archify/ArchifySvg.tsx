@@ -9,6 +9,7 @@
  *   focusRequest 把目标节点居中（供「定位」按钮使用）
  */
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { Spin, Tooltip } from "antd";
 import { Maximize, ZoomIn, ZoomOut } from "lucide-react";
 import { useAppStore } from "@/store";
@@ -186,6 +187,80 @@ export function ArchifySvg({
     }
   }, [svg, selectedNodeId]);
 
+  // 悬停高亮：高亮悬停节点及其直接相邻节点/连线，其余节点模糊弱化
+  const clearHoverHighlight = useCallback(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    host.removeAttribute("data-archify-hover");
+    host
+      .querySelectorAll(
+        ".archify-node-hovered, .archify-node-related, .archify-edge-related",
+      )
+      .forEach((el) =>
+        el.classList.remove(
+          "archify-node-hovered",
+          "archify-node-related",
+          "archify-edge-related",
+        ),
+      );
+  }, []);
+
+  const applyHoverHighlight = useCallback((nodeId: string) => {
+    const host = hostRef.current;
+    if (!host) return;
+    const related = new Set<string>([nodeId]);
+    const matchedEdges = new Set<Element>();
+    host.querySelectorAll("[data-edge-from]").forEach((edge) => {
+      const from = edge.getAttribute("data-edge-from");
+      const to = edge.getAttribute("data-edge-to");
+      if (from === nodeId || to === nodeId) {
+        matchedEdges.add(edge);
+        if (from) related.add(from);
+        if (to) related.add(to);
+      }
+    });
+    host.querySelectorAll("[data-node-id]").forEach((node) => {
+      const id = node.getAttribute("data-node-id");
+      node.classList.toggle("archify-node-hovered", id === nodeId);
+      node.classList.toggle(
+        "archify-node-related",
+        id !== nodeId && id != null && related.has(id),
+      );
+    });
+    host
+      .querySelectorAll("[data-edge-from]")
+      .forEach((edge) =>
+        edge.classList.toggle("archify-edge-related", matchedEdges.has(edge)),
+      );
+    host.setAttribute("data-archify-hover", "true");
+  }, []);
+
+  // SVG 重建后清掉残留的悬停态
+  useEffect(() => {
+    return () => clearHoverHighlight();
+  }, [svg, clearHoverHighlight]);
+
+  function handleHostPointerOver(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.pointerType === "touch" || dragRef.current) return;
+    const target = e.target as Element | null;
+    const node = target?.closest?.("[data-node-id]");
+    const id = node?.getAttribute("data-node-id");
+    if (!node || !id) return;
+    // 在同一节点内部移动不重复计算
+    const related = e.relatedTarget as Node | null;
+    if (related && node.contains(related)) return;
+    applyHoverHighlight(id);
+  }
+
+  function handleHostPointerOut(e: ReactPointerEvent<HTMLDivElement>) {
+    const target = e.target as Element | null;
+    const node = target?.closest?.("[data-node-id]");
+    if (!node) return;
+    const related = e.relatedTarget as Node | null;
+    if (related && node.contains(related)) return;
+    clearHoverHighlight();
+  }
+
   // 滚轮缩放（围绕鼠标位置）；需要 non-passive 监听才能 preventDefault
   useEffect(() => {
     if (!interactive || !hasSvg) return;
@@ -284,6 +359,7 @@ export function ArchifySvg({
     e.preventDefault();
     suppressClickRef.current = false;
     dragRef.current = { x: e.clientX, y: e.clientY, moved: false };
+    clearHoverHighlight();
   }
 
   function handleClick(e: React.MouseEvent<HTMLDivElement>) {
@@ -343,6 +419,9 @@ export function ArchifySvg({
               className="archify-diagram-host"
               data-theme={resolvedTheme}
               data-has-selection={selectedNodeId ? "true" : undefined}
+              onPointerOver={handleHostPointerOver}
+              onPointerOut={handleHostPointerOut}
+              onPointerLeave={clearHoverHighlight}
               // SVG 来自 vendored 渲染器对结构化 IR 的转义输出；不接受外部 SVG 字符串
               dangerouslySetInnerHTML={{ __html: svg }}
             />
@@ -376,6 +455,9 @@ export function ArchifySvg({
           className="archify-diagram-host"
           data-theme={resolvedTheme}
           data-has-selection={selectedNodeId ? "true" : undefined}
+          onPointerOver={handleHostPointerOver}
+          onPointerOut={handleHostPointerOut}
+          onPointerLeave={clearHoverHighlight}
           onClick={handleClick}
           dangerouslySetInnerHTML={{ __html: svg }}
         />
