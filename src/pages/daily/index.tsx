@@ -1,5 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import {
   Button,
   DatePicker,
@@ -38,6 +40,15 @@ import { DailyImportModal } from "@/components/DailyImportModal";
 import { LinkStatusBar } from "@/components/editor/LinkStatusBar";
 import { NoteAiDrawer } from "@/components/ai/NoteAiDrawer";
 import type { Note } from "@/types";
+
+/** 当前 webview 的 label（与 notes/editor 同口径，用于忽略自己保存触发的事件） */
+const CURRENT_WINDOW_LABEL = (() => {
+  try {
+    return getCurrentWindow().label;
+  } catch {
+    return "";
+  }
+})();
 
 /** 格式化日期为中文显示 */
 function formatDateCN(dateStr: string): string {
@@ -200,6 +211,37 @@ function DesktopDailyPage() {
   useEffect(() => {
     loadDaily(date);
   }, [date, loadDaily]);
+
+  // 左下角「日记任务」勾选会改写日记正文并广播 note:updated；
+  // 同步回编辑器，避免界面正文与数据库不一致（自动保存还会把勾选结果覆盖掉）。
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    listen<{ id: number; sourceLabel?: string }>("note:updated", async (e) => {
+      if (cancelled) return;
+      const payload = e.payload;
+      const current = noteRef.current;
+      if (!current || payload.id !== current.id) return;
+      if (payload.sourceLabel === CURRENT_WINDOW_LABEL) return;
+      try {
+        const fresh = await noteApi.get(current.id);
+        if (cancelled) return;
+        // 勾选只改正文，标题保留编辑器里可能尚未保存的输入
+        noteRef.current = { ...current, content: fresh.content };
+        setNote((prev) => (prev ? { ...prev, content: fresh.content } : prev));
+        setContent(fresh.content);
+      } catch {
+        // 拉取失败保留当前内容
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
 
   // 模块设置中心：开启「自动创建今日日记」时，首次进入今天且没有记录就建一条。
   // 必须等配置加载完成再判断，否则默认值 true 会在用户关闭该选项后仍然触发。

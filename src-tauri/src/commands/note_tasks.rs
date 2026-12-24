@@ -35,3 +35,22 @@ pub fn toggle_note_task(
     );
     Ok(r)
 }
+
+/// 往笔记末尾追加一行内容（弹窗输入区用）：`as_task=true` 追加 `- [ ] text`，否则普通文本。
+/// 成功后与勾选一样广播 `note:updated`，让日记编辑器同步。
+#[tauri::command(async)]
+pub fn append_note_task(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    note_id: i64,
+    text: String,
+    as_task: bool,
+) -> Result<NoteTaskToggleResult, String> {
+    let r =
+        note_tasks::append_task(&state.db, note_id, &text, as_task).map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "note:updated",
+        serde_json::json!({ "id": note_id, "sourceLabel": "note-tasks" }),
+    );
+    Ok(r)
+}

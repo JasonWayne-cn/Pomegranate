@@ -40,6 +40,8 @@ pub struct NoteTask {
     pub note_title: String,
     pub folder_id: Option<i64>,
     pub is_daily: bool,
+    /// 日记对应的日期（yyyy-mm-dd）；非日记为 None
+    pub daily_date: Option<String>,
     pub note_updated_at: String,
     pub line: usize,
     pub checked: bool,
@@ -189,6 +191,59 @@ pub fn set_checked(
     Ok(out)
 }
 
+/// 在正文末尾追加一行内容：`as_task` 为 true 时写成 `- [ ] text`，否则作为普通文本追加。
+pub fn append_task_line(content: &str, text: &str, as_task: bool) -> String {
+    let clean = text.trim().replace(['\r', '\n'], " ");
+    let line = if as_task {
+        format!("- [ ] {}", clean)
+    } else {
+        clean
+    };
+    if content.is_empty() {
+        format!("{}\n", line)
+    } else if content.ends_with('\n') {
+        format!("{}{}\n", content, line)
+    } else {
+        format!("{}\n{}\n", content, line)
+    }
+}
+
+/// 往笔记末尾追加一行内容（日记任务弹窗：勾选「作为任务」写 `- [ ]`，否则普通文本）。
+pub fn append_task(
+    db: &Database,
+    note_id: i64,
+    text: &str,
+    as_task: bool,
+) -> Result<NoteTaskToggleResult, AppError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(AppError::InvalidInput("内容不能为空".into()));
+    }
+    if db.get_note_is_encrypted(note_id)? {
+        return Err(AppError::InvalidInput("加密笔记请打开笔记后添加".into()));
+    }
+    let note = NoteService::get(db, note_id)?;
+    let content = append_task_line(&note.content, text, as_task);
+    NoteService::update(
+        db,
+        note_id,
+        &NoteInput {
+            title: note.title,
+            content,
+            folder_id: note.folder_id,
+        },
+    )?;
+    let writeback = match WriteBackService::write_back(db, note_id, false) {
+        Ok(WriteBackResult::Skipped { .. }) => None,
+        Ok(r) => Some(r),
+        Err(e) => {
+            log::warn!("[note-tasks] 笔记 {} 写回外部文件失败: {}", note_id, e);
+            None
+        }
+    };
+    Ok(NoteTaskToggleResult { writeback })
+}
+
 // ─── 对外 ───────────────────────────────────────
 
 /// 汇总所有笔记里的任务。`include_done = false` 时只要未完成的。
@@ -205,6 +260,7 @@ pub fn list(db: &Database, include_done: bool) -> Result<Vec<NoteTask>, AppError
                 note_title: n.title.clone(),
                 folder_id: n.folder_id,
                 is_daily: n.is_daily,
+                daily_date: n.daily_date.clone(),
                 note_updated_at: n.updated_at.clone(),
                 line: t.line,
                 checked: t.checked,

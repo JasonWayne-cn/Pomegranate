@@ -1,15 +1,17 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   theme as antdTheme,
   App as AntdApp,
   Button,
   Segmented,
+  Tooltip,
 } from "antd";
+import { listen } from "@tauri-apps/api/event";
 import { ChevronDown, ChevronLeft, ChevronRight, Inbox } from "lucide-react";
 import dayjs, { type Dayjs } from "dayjs";
-import type { Tag, Task } from "@/types";
+import type { NoteTask, Tag, Task } from "@/types";
 import { isAbandoned } from "@/types";
-import { taskApi } from "@/lib/api";
+import { dailyApi, noteTaskApi, taskApi } from "@/lib/api";
 import { useAppStore } from "@/store";
 import {
   COMPACT_BAR_H,
@@ -24,6 +26,7 @@ import {
   taskRange,
 } from "@/lib/calendarLayout";
 import { taskTimeLines } from "@/lib/taskTimestamps";
+import { DiaryTaskModal } from "@/components/daily/DiaryTaskModal";
 
 interface Props {
   tasks: Task[];
@@ -161,11 +164,76 @@ export function CalendarView({
     [weeks, tasks],
   );
 
+  const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
+  /** 日记正文中的 Markdown 任务（`- [ ]` / `- [x]`） */
+  const [diaryTasks, setDiaryTasks] = useState<NoteTask[]>([]);
+  /** 已有日记的日期集合 */
+  const [diaryDates, setDiaryDates] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const [all, entries] = await Promise.all([
+          noteTaskApi.list(true),
+          dailyApi.listAll(),
+        ]);
+        if (cancelled) return;
+        setDiaryTasks(all.filter((t) => t.is_daily && t.daily_date));
+        setDiaryDates(new Set(entries.map((e) => e.daily_date)));
+      } catch {
+        // 读取失败保留上一次统计
+      }
+    };
+    void load();
+    let timer: number | undefined;
+    let unlisten: (() => void) | undefined;
+    listen<{ id: number }>("note:updated", () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!cancelled) void load();
+      }, 600);
+    })
+      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [notesRefreshTick]);
+
+  /** 每天日记中的任务完成情况（完成数 / 总数） */
+  const dayStats = useMemo(() => {
+    const map = new Map<string, { done: number; total: number }>();
+    for (const t of diaryTasks) {
+      if (!t.daily_date) continue;
+      const s = map.get(t.daily_date) ?? { done: 0, total: 0 };
+      s.total += 1;
+      if (t.checked) s.done += 1;
+      map.set(t.daily_date, s);
+    }
+    return map;
+  }, [diaryTasks]);
+
+  /** 每天日记中的任务列表（悬停展示用） */
+  const dayTasks = useMemo(() => {
+    const map = new Map<string, NoteTask[]>();
+    for (const t of diaryTasks) {
+      if (!t.daily_date) continue;
+      const arr = map.get(t.daily_date) ?? [];
+      arr.push(t);
+      map.set(t.daily_date, arr);
+    }
+    return map;
+  }, [diaryTasks]);
+
   /**
    * 拖拽中把条带层整体设为 pointer-events:none，否则横条会挡住下面日期格的
    * dragover/drop，任务永远拖不到"被条压住"的那一天。
    */
   const [dragging, setDragging] = useState(false);
+  /** 日记任务弹窗对应的日期；null = 关闭 */
+  const [taskModalDate, setTaskModalDate] = useState<string | null>(null);
 
   /** 「未安排日期」抽屉是否收起。收起后日历能多拿一行高度。 */
   const [inboxCollapsed, setInboxCollapsed] = useState(false);
@@ -395,6 +463,9 @@ export function CalendarView({
                     const sameMonth = d.month() === anchor.month();
                     const isToday = ymd === todayYmd;
                     const isHover = hoverCell === ymd;
+                    const stat = dayStats.get(ymd);
+                    const hasDiary = diaryDates.has(ymd);
+                    const cellTasks = dayTasks.get(ymd) ?? [];
                     return (
                       <div
                         key={ymd}
@@ -427,20 +498,105 @@ export function CalendarView({
                         <div
                           className="text-xs font-semibold flex items-center gap-1"
                           style={{
-                            alignSelf: "flex-start",
+                            alignSelf: "stretch",
+                            justifyContent: "space-between",
                             lineHeight: 1.3,
                             color: sameMonth ? token.colorText : token.colorTextQuaternary,
                           }}
                         >
-                          {d.date()}
-                          {isToday && (
-                            <span
-                              className="text-[10px] leading-none px-1 py-0.5 rounded"
-                              style={{ background: token.colorPrimary, color: "#fff" }}
-                            >
-                              今
-                            </span>
-                          )}
+                          <span className="flex items-center gap-1">
+                            {d.date()}
+                            {isToday && (
+                              <span
+                                className="text-[10px] leading-none px-1 py-0.5 rounded"
+                                style={{ background: token.colorPrimary, color: "#fff" }}
+                              >
+                                今
+                              </span>
+                            )}
+                          </span>
+                          {(() => {
+                            const statEl = (
+                              <span
+                                className="text-[10px] leading-none"
+                                title={
+                                  cellTasks.length > 0
+                                    ? ""
+                                    : hasDiary
+                                      ? "当天日记暂无任务（点击查看/添加）"
+                                      : "无日记（点击查看/添加）"
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setTaskModalDate(ymd);
+                                }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                style={{
+                                  color: token.colorTextTertiary,
+                                  fontWeight: 500,
+                                  whiteSpace: "nowrap",
+                                  cursor: "pointer",
+                                  opacity: hasDiary && stat && stat.total > 0 ? 1 : 0.55,
+                                }}
+                              >
+                                {hasDiary
+                                  ? stat && stat.total > 0
+                                    ? `${stat.done}/${stat.total}`
+                                    : "0"
+                                  : "-"}
+                              </span>
+                            );
+                            if (cellTasks.length === 0) return statEl;
+                            return (
+                              <Tooltip
+                                mouseEnterDelay={0.15}
+                                title={
+                                  <div style={{ maxWidth: 280 }}>
+                                    <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                                      {ymd} 日记任务（{stat?.done ?? 0}/{stat?.total ?? 0}）
+                                    </div>
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: 4,
+                                        maxHeight: 220,
+                                        overflowY: "auto",
+                                      }}
+                                    >
+                                      {cellTasks.map((t) => (
+                                        <div
+                                          key={`${t.note_id}:${t.line}`}
+                                          style={{
+                                            display: "flex",
+                                            gap: 6,
+                                            alignItems: "flex-start",
+                                          }}
+                                        >
+                                          <span style={{ flexShrink: 0 }}>
+                                            {t.checked ? "☑" : "☐"}
+                                          </span>
+                                          <span
+                                            style={{
+                                              wordBreak: "break-word",
+                                              textDecoration: t.checked
+                                                ? "line-through"
+                                                : undefined,
+                                              opacity: t.checked ? 0.65 : 1,
+                                            }}
+                                          >
+                                            {t.text}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                }
+                              >
+                                {statEl}
+                              </Tooltip>
+                            );
+                          })()}
                         </div>
                         {overflowByCol[ci] > 0 && (
                           <div
@@ -635,6 +791,12 @@ export function CalendarView({
           </div>
         )}
       </div>
+
+      <DiaryTaskModal
+        open={taskModalDate !== null}
+        date={taskModalDate}
+        onClose={() => setTaskModalDate(null)}
+      />
     </div>
   );
 }

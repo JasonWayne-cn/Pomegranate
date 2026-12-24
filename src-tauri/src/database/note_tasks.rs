@@ -14,6 +14,8 @@ pub struct TaskNoteRow {
     pub content: String,
     pub updated_at: String,
     pub is_daily: bool,
+    /// 日记对应的日期（yyyy-mm-dd）；非日记为 None
+    pub daily_date: Option<String>,
 }
 
 impl Database {
@@ -27,7 +29,7 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, folder_id, content, updated_at, is_daily
+            "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
              FROM notes
              WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
                AND note_type = 'markdown'
@@ -43,6 +45,7 @@ impl Database {
                     content: row.get(3)?,
                     updated_at: row.get(4)?,
                     is_daily: row.get::<_, i64>(5)? != 0,
+                    daily_date: row.get(6)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
