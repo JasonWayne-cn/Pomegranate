@@ -146,26 +146,53 @@ export function WebReachSection() {
 
   function renderActions(ch: WebReachChannelSpec) {
     return (
-      <Space direction="vertical" size={4} style={{ width: "100%" }}>
+      <Space direction="vertical" size={6} style={{ width: "100%" }}>
         {ch.actions.map((action) => (
-          <div key={action.name}>
-            <Text strong>{action.name}</Text>{" "}
-            <Text type="secondary">{action.help}</Text>
-            <div>
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                参数：
-                {action.params.length === 0
-                  ? "无"
-                  : action.params
-                      .map((p) => {
-                        const def =
-                          p.default !== null && p.default !== undefined
-                            ? `，默认 ${String(p.default)}`
-                            : "";
-                        return `${p.name}${p.required ? "" : "（可选）"}${def}`;
-                      })
-                      .join("；")}
+          <div key={action.name} style={{ lineHeight: 1.6 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 6 }}>
+              <Text
+                strong
+                style={{
+                  fontSize: 12,
+                  fontFamily: "var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)",
+                  background: token.colorFillTertiary,
+                  padding: "0 5px",
+                  borderRadius: 4,
+                }}
+              >
+                {action.name}
               </Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>{action.help}</Text>
+            </div>
+            <div style={{ marginTop: 2, fontSize: 12 }}>
+              <Text type="secondary">参数：</Text>
+              {action.params.length === 0 ? (
+                <Text type="secondary">无</Text>
+              ) : (
+                <Space size={[4, 4]} wrap>
+                  {action.params.map((p) => {
+                    const def =
+                      p.default !== null && p.default !== undefined
+                        ? `，默认 ${String(p.default)}`
+                        : "";
+                    return (
+                      <Tag
+                        key={p.name}
+                        style={{
+                          margin: 0,
+                          fontSize: 11,
+                          lineHeight: "18px",
+                          padding: "0 5px",
+                        }}
+                      >
+                        {p.name}
+                        {p.required ? "" : "（可选）"}
+                        {def}
+                      </Tag>
+                    );
+                  })}
+                </Space>
+              )}
             </div>
           </div>
         ))}
