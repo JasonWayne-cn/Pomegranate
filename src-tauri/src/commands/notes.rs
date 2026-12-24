@@ -1,4 +1,6 @@
-use crate::models::{Note, NoteImageRef, NoteInput, NoteQuery, PageResult};
+use crate::models::{
+    Note, NoteContentItem, NoteImageRef, NoteInput, NotePresence, NoteQuery, PageResult,
+};
 use crate::services::folder_encrypt::FolderEncryptService;
 use crate::services::note::NoteService;
 #[cfg(desktop)]
@@ -74,6 +76,24 @@ pub fn get_notes_images(
     note_ids: Vec<i64>,
 ) -> Result<Vec<NoteImageRef>, String> {
     NoteService::images_for_notes(&state.db, &note_ids).map_err(|e| e.to_string())
+}
+
+/// 批量取文档正文（卡片视图 / 移动端预览等按需查询；列表接口不再返回 content）
+#[tauri::command(async)]
+pub fn get_notes_contents(
+    state: tauri::State<'_, AppState>,
+    note_ids: Vec<i64>,
+) -> Result<Vec<NoteContentItem>, String> {
+    NoteService::contents(&state.db, &note_ids).map_err(|e| e.to_string())
+}
+
+/// 批量查询文档是否存在 LLM 图谱 / 框图（只读索引表，不读正文）
+#[tauri::command(async)]
+pub fn get_notes_presence(
+    state: tauri::State<'_, AppState>,
+    note_ids: Vec<i64>,
+) -> Result<Vec<NotePresence>, String> {
+    NoteService::presence(&state.db, &note_ids).map_err(|e| e.to_string())
 }
 
 /// 切换文档置顶状态

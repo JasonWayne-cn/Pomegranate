@@ -1294,7 +1294,18 @@ export default function PptPage() {
         page_size: PAGE_SIZE,
         keyword: keyword.trim() || undefined,
       });
-      setDocuments(result.items);
+      // 列表接口不再返回正文：文档摘录与字数统计按当前页 id 单独取
+      let items = result.items;
+      if (items.length > 0) {
+        try {
+          const contents = await noteApi.getContents(items.map((n) => n.id));
+          const byId = new Map(contents.map((c) => [c.id, c.content]));
+          items = items.map((n) => ({ ...n, content: byId.get(n.id) ?? "" }));
+        } catch {
+          /* 正文拉取失败时摘录为空，不影响选择文档 */
+        }
+      }
+      setDocuments(items);
       setDocTotal(result.total);
     } catch (e) {
       message.error(`加载文档失败：${String(e)}`);

@@ -626,6 +626,19 @@ export interface Note {
   note_type: NoteType;
 }
 
+/** 批量取文档正文的返回项（卡片视图 / 移动端预览等按需查询） */
+export interface NoteContentItem {
+  id: number;
+  content: string;
+}
+
+/** 文档在列表中的轻量存在性标识（不读正文） */
+export interface NotePresence {
+  note_id: number;
+  has_llm_graph: boolean;
+  has_archify: boolean;
+}
+
 /**
  * 文档类型（对齐 Rust `models::note_type`）。
  *
@@ -799,6 +812,8 @@ export interface NoteQuery {
    * 省略 = 不过滤；空数组 = 明确不返回任何文档。
    */
   file_kinds?: string[];
+  /** false 时排除只读源文件（Office / PDF / EPUB）；省略或 true 不过滤 */
+  include_readonly?: boolean;
 }
 
 // ─── 文件夹 ───────────────────────────────────
@@ -2507,6 +2522,8 @@ export interface NoteTask {
   note_title: string;
   folder_id: number | null;
   is_daily: boolean;
+  /** 日记对应的日期（yyyy-mm-dd）；非日记为 null */
+  daily_date: string | null;
   note_updated_at: string;
   /** 0 起的行号；勾选时和 text 一起回传做双重定位 */
   line: number;

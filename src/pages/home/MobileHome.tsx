@@ -120,9 +120,20 @@ export function MobileHome() {
       tagApi.list("tag").catch(() => [] as Tag[]),
     ]);
     const today = ymd(new Date());
+    // 列表接口不再返回正文：首页最近文档的预览按这 8 篇 id 单独取
+    const notes = notesPage.items ?? [];
+    if (notes.length > 0) {
+      try {
+        const contents = await noteApi.getContents(notes.map((n) => n.id));
+        const byId = new Map(contents.map((c) => [c.id, c.content]));
+        for (const n of notes) n.content = byId.get(n.id) ?? "";
+      } catch {
+        /* 预览失败不影响首页其他区块 */
+      }
+    }
     setData({
       stats,
-      notes: notesPage.items ?? [],
+      notes,
       todoTasks: tasks,
       dueCards: dueCards.length,
       trend,

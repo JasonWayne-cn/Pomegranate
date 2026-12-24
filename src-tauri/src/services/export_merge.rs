@@ -46,6 +46,9 @@ pub(crate) struct MergeNote {
     /// 相对导出根的文件夹层级（不含根自身）。根直属文档为空数组
     #[allow(dead_code)] // EPUB 导出目前用标题顺序，不消费层级
     pub(crate) rel_path: Vec<String>,
+    /// 源文件类型（用于 EPUB 合并导出时排除 Office / PDF 及其影子文档）
+    #[allow(dead_code)]
+    pub(crate) source_file_type: Option<String>,
 }
 
 /// markdown 标题最深只到 h6，再深 CommonMark 就不认了
@@ -72,7 +75,7 @@ impl MergeExportService {
         let notes = Self::collect_notes(db, folder_id, recursive)?;
         if notes.is_empty() {
             return Err(AppError::Custom(
-                "该范围下没有可导出的文档（回收站中的文档不计入）".into(),
+                "该范围下没有可导出的文档（回收站中的文档、Office/PDF 及影子文档不计入）".into(),
             ));
         }
 
@@ -205,8 +208,10 @@ impl MergeExportService {
                     .join(",");
                 (
                     format!(
-                        "SELECT title, content, folder_id, is_daily, daily_date \
-                         FROM notes WHERE is_deleted = 0 AND folder_id IN ({})",
+                        "SELECT title, content, folder_id, is_daily, daily_date, source_file_type \
+                         FROM notes WHERE is_deleted = 0 \
+                           AND (source_file_type IS NULL OR LOWER(source_file_type) NOT IN ('pdf','docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm','ppt')) \
+                           AND folder_id IN ({})",
                         placeholders
                     ),
                     ids.into_iter()
@@ -215,8 +220,9 @@ impl MergeExportService {
                 )
             } else {
                 (
-                    "SELECT title, content, folder_id, is_daily, daily_date \
-                     FROM notes WHERE is_deleted = 0"
+                    "SELECT title, content, folder_id, is_daily, daily_date, source_file_type \
+                     FROM notes WHERE is_deleted = 0 \
+                       AND (source_file_type IS NULL OR LOWER(source_file_type) NOT IN ('pdf','docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm','ppt'))"
                         .into(),
                     vec![],
                 )
@@ -232,12 +238,13 @@ impl MergeExportService {
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, bool>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
 
         let mut notes = Vec::new();
         for row in rows {
-            let (title, content, note_folder_id, is_daily, daily_date) = row?;
+            let (title, content, note_folder_id, is_daily, daily_date, source_file_type) = row?;
             let rel_path = if is_daily {
                 vec!["日记".to_string()]
             } else {
@@ -256,6 +263,7 @@ impl MergeExportService {
                 title,
                 content,
                 rel_path,
+                source_file_type,
             });
         }
 
@@ -457,6 +465,7 @@ mod tests {
             title: title.into(),
             content: content.into(),
             rel_path: rel.iter().map(|s| s.to_string()).collect(),
+            source_file_type: None,
         }
     }
 

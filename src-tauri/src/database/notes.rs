@@ -1,7 +1,7 @@
 use rusqlite::{params, params_from_iter, OptionalExtension};
 
 use crate::error::AppError;
-use crate::models::{DailyEntry, HiddenFolderCount, Note, NoteInput};
+use crate::models::{DailyEntry, HiddenFolderCount, Note, NoteInput, NotePresence};
 
 use super::Database;
 
@@ -11,7 +11,7 @@ use super::Database;
 /// - `Some(空)`：用户取消了全部勾选 → 明确返回空集
 /// - 普通本地文档 `source_file_type` 为 NULL，归入 Markdown 类别
 fn file_kind_condition(file_kinds: Option<&[String]>) -> Option<String> {
-    const OFFICE_SQL: &str = "source_file_type IN ('docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm')";
+    const OFFICE_SQL: &str = "source_file_type IN ('docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm','ppt')";
     let kinds = file_kinds?;
     if kinds.is_empty() {
         return Some("1 = 0".to_string());
@@ -649,6 +649,7 @@ impl Database {
         include_external_docs: bool,
         search_content: bool,
         file_kinds: Option<&[String]>,
+        include_readonly: bool,
     ) -> Result<(Vec<Note>, usize), AppError> {
         // 先在锁外算好 folder_id 列表（涉及另一次 query，避免锁内嵌套）
         // include_descendants=true 时把 root 子树所有 ID 一起塞进 IN 子句
@@ -690,6 +691,13 @@ impl Database {
         }
         if let Some(cond) = file_kind_condition(file_kinds) {
             conditions.push(cond);
+        }
+        if !include_readonly {
+            // 与前端 isReadonlySourceNote 的只读类型集合保持一致（Office / PDF / EPUB）
+            conditions.push(
+                "(source_file_type IS NULL OR LOWER(source_file_type) NOT IN ('pdf','epub','docx','docm','doc','xlsx','xls','xlsm','xlsb','ods','csv','tsv','pptx','pptm','ppt'))"
+                    .to_string(),
+            );
         }
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -758,30 +766,33 @@ impl Database {
         // 置顶文档永远优先（is_pinned DESC），二级排序由 sort_by 决定。
         // 兜底全部带上 updated_at DESC 防止同值时顺序抖动。
         let mode = sort_by.unwrap_or("default");
+        // 列表查询不读取、不返回 content（正文仅供个别场景按需批量查询），
+        // content 统一置空字符串，避免把整页长文序列化后经 IPC 传输。
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Note> {
             Ok(Note {
                 id: row.get(0)?,
                 title: row.get(1)?,
-                content: row.get(2)?,
-                folder_id: row.get(3)?,
-                is_daily: row.get::<_, i32>(4)? != 0,
-                daily_date: row.get(5)?,
-                is_pinned: row.get::<_, i32>(6)? != 0,
-                is_hidden: row.get::<_, i32>(7)? != 0,
-                is_encrypted: row.get::<_, i32>(8)? != 0,
-                word_count: row.get(9)?,
-                created_at: row.get(10)?,
-                updated_at: row.get(11)?,
-                source_file_path: row.get(12)?,
-                source_file_type: row.get(13)?,
-                sort_order: row.get(14)?,
-                note_type: row.get(15)?,
-                is_scratch: row.get::<_, i32>(16)? != 0,
+                content: String::new(),
+                folder_id: row.get(2)?,
+                is_daily: row.get::<_, i32>(3)? != 0,
+                daily_date: row.get(4)?,
+                is_pinned: row.get::<_, i32>(5)? != 0,
+                is_hidden: row.get::<_, i32>(6)? != 0,
+                is_encrypted: row.get::<_, i32>(7)? != 0,
+                word_count: row.get(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+                source_file_path: row.get(11)?,
+                source_file_type: row.get(12)?,
+                sort_order: row.get(13)?,
+                note_type: row.get(14)?,
+                is_scratch: row.get::<_, i32>(15)? != 0,
             })
         };
         // 按「任务」排序（tasks）。任务不落库，只能在 Rust 侧扫正文解析：
         // 拉出满足筛选条件的全部文档 → 按 `- [ ]`/`- [x]` 统计完成/未完成数 → 内存排序后分页。
         // 倒序：未完成多的在前；正序：有任务的在前，完成任务数多的在前。
+        // 注意：此分支需要临时读取正文用于排序，但返回给前端的 items 依旧清空 content。
         if mode == "tasks" {
             let desc = sort_desc.unwrap_or(true);
             let list_sql = format!(
@@ -791,7 +802,27 @@ impl Database {
             );
             let mut stmt = conn.prepare(&list_sql)?;
             let mut all = stmt
-                .query_map(params_ref.as_slice(), map_row)?
+                .query_map(params_ref.as_slice(), |row| {
+                    Ok(Note {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        content: row.get(2)?,
+                        folder_id: row.get(3)?,
+                        is_daily: row.get::<_, i32>(4)? != 0,
+                        daily_date: row.get(5)?,
+                        is_pinned: row.get::<_, i32>(6)? != 0,
+                        is_hidden: row.get::<_, i32>(7)? != 0,
+                        is_encrypted: row.get::<_, i32>(8)? != 0,
+                        word_count: row.get(9)?,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                        source_file_path: row.get(12)?,
+                        source_file_type: row.get(13)?,
+                        sort_order: row.get(14)?,
+                        note_type: row.get(15)?,
+                        is_scratch: row.get::<_, i32>(16)? != 0,
+                    })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             // 统计每篇文档的（未完成数, 已完成数）
             let task_stats: std::collections::HashMap<i64, (usize, usize)> = all
@@ -821,11 +852,14 @@ impl Database {
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
             let all_total = all.len();
-            let page_notes = all
+            let mut page_notes = all
                 .into_iter()
                 .skip(offset)
                 .take(page_size)
                 .collect::<Vec<_>>();
+            for n in &mut page_notes {
+                n.content.clear();
+            }
             return Ok((page_notes, all_total));
         }
         // 自然方向：标题升序，时间降序，自定义升序；None 时保持旧行为
@@ -845,7 +879,7 @@ impl Database {
             _ => format!("is_pinned DESC, updated_at {dir}"),
         };
         let data_sql = format!(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
              FROM notes {} ORDER BY {} LIMIT ?{} OFFSET ?{}",
             where_clause,
             order_clause,
@@ -866,6 +900,91 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((notes, total))
+    }
+
+    /// 按 id 批量查询文档正文（卡片视图 / 移动端预览等按需调用）。
+    ///
+    /// 单次最多 500 个 id；不存在的 id 静默跳过。正文按原文返回（加密文档为占位符）。
+    pub fn get_note_contents(&self, ids: &[i64]) -> Result<Vec<(i64, String)>, AppError> {
+        let mut unique: Vec<i64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if seen.insert(*id) {
+                unique.push(*id);
+                if unique.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = (1..=unique.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, content FROM notes WHERE id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(unique.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 批量查询文档是否存在 LLM 图谱 / 框图（只读索引表 / 主键查询，不读取正文）。
+    pub fn list_note_presence(&self, ids: &[i64]) -> Result<Vec<NotePresence>, AppError> {
+        let mut unique: Vec<i64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if seen.insert(*id) {
+                unique.push(*id);
+                if unique.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = (1..=unique.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT n.id,
+                    EXISTS(SELECT 1 FROM llm_graph_runs r
+                           WHERE r.note_id = n.id AND r.status IN ('done', 'ok')),
+                    (EXISTS(SELECT 1 FROM note_archify_analysis a
+                            WHERE a.note_id = n.id AND a.has_archify = 1)
+                     OR EXISTS(SELECT 1 FROM note_archify_diagrams d
+                               WHERE d.note_id = n.id AND d.status = 'saved'))
+             FROM notes n WHERE n.id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(unique.iter()), |row| {
+                Ok(NotePresence {
+                    note_id: row.get(0)?,
+                    has_llm_graph: row.get::<_, i64>(1)? != 0,
+                    has_archify: row.get::<_, i64>(2)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     // ─── T-007 文档加密 DAO ────────────────────────

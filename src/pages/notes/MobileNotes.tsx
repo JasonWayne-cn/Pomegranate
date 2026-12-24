@@ -37,6 +37,7 @@ import { createMindMapAndOpen } from "@/lib/noteCreator";
 import type { Folder, Note, NoteQuery, NoteTagBrief, Tag } from "@/types";
 import { relativeTime } from "@/lib/utils";
 import { notePreviewText } from "@/lib/notePreview";
+import { isReadonlySourceNote } from "@/lib/noteFileType";
 import { folderSubtreeCount } from "@/lib/searchBrowse";
 import { FOLDER_SORT_OPTIONS, sortFolderLevel, type FolderSortMode } from "@/lib/folderSort";
 import { useLongPress } from "@/hooks/useLongPress";
@@ -146,11 +147,22 @@ export function MobileNotes() {
       setLoading(true);
       try {
         const res = await noteApi.list({ ...query, page: nextPage, page_size: PAGE_SIZE });
-        setNotes((prev) => (nextPage === 1 ? res.items ?? [] : [...prev, ...(res.items ?? [])]));
+        // 列表接口不再返回正文，移动端预览需要按当前页 id 单独取正文
+        let items = res.items ?? [];
+        if (items.length > 0) {
+          try {
+            const contents = await noteApi.getContents(items.map((n) => n.id));
+            const byId = new Map(contents.map((c) => [c.id, c.content]));
+            items = items.map((n) => ({ ...n, content: byId.get(n.id) ?? "" }));
+          } catch {
+            /* 正文拉取失败时预览为空，不影响列表 */
+          }
+        }
+        setNotes((prev) => (nextPage === 1 ? items : [...prev, ...items]));
         setTotal(res.total ?? 0);
         setPage(nextPage);
         // 行上的标签胶囊 +「↔ 链入 N」（原型 02）：这一页的笔记批量取，失败不影响列表
-        const ids = (res.items ?? []).map((n) => n.id);
+        const ids = items.map((n) => n.id);
         if (ids.length > 0) {
           Promise.all([linkApi.getBacklinkCounts(ids).catch(() => []), tagApi.getForNotes(ids).catch(() => ({}))]).then(([counts, tags]) => {
             setRowExtra((prev) => {
@@ -796,7 +808,12 @@ function NoteRow({ note, extra, onOpen, onMenu }: { note: Note; extra?: RowExtra
         ) : note.is_pinned ? (
           <Pin size={14} className="mt-[0.3em] shrink-0" style={{ color: "var(--m-accent-ink)" }} aria-label="已置顶" />
         ) : null}
-        <span className="m-t-title min-w-0 flex-1 line-clamp-2 break-words">{note.title || "未命名笔记"}</span>
+        <span
+          className="m-t-title min-w-0 flex-1 line-clamp-2 break-words"
+          style={isReadonlySourceNote(note) ? { fontStyle: "italic" } : undefined}
+        >
+          {note.title || "未命名笔记"}
+        </span>
       </div>
       {preview && (
         <div className="mt-1 truncate text-[14px]" style={{ color: "var(--m-ink3)" }}>

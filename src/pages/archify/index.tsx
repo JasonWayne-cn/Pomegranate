@@ -459,6 +459,71 @@ export default function ArchifyPage() {
             框图
             {note ? ` · ${note.title}` : ""}
           </span>
+          {noteId != null &&
+            (analysisStatus ? (
+              <Tooltip
+                title={
+                  <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+                    {analysisStatus.suggested_types.length > 0 && (
+                      <div>
+                        建议图型：
+                        {analysisStatus.suggested_types
+                          .map(
+                            (t) =>
+                              `${archifyDiagramLabel(t.diagram_type)}（${t.score} 分）`,
+                          )
+                          .join("、")}
+                      </div>
+                    )}
+                    {analysisStatus.reasons.length > 0 && (
+                      <div>依据：{analysisStatus.reasons.join("；")}</div>
+                    )}
+                    {analysisStatus.is_stale && (
+                      <div>正文或分析引擎已更新，建议重新分析</div>
+                    )}
+                    <div>
+                      分析时间：{analysisStatus.analyzed_at}（
+                      {analysisStatus.engine_version}）
+                    </div>
+                  </div>
+                }
+              >
+                <Tag
+                  color={
+                    analysisStatus.is_stale
+                      ? "gold"
+                      : analysisStatus.suitability === "recommended"
+                        ? "blue"
+                        : analysisStatus.suitability === "maybe"
+                          ? "gold"
+                          : "default"
+                  }
+                  style={{ margin: 0 }}
+                >
+                  {analysisStatus.is_stale
+                    ? "分析需更新"
+                    : analysisStatus.suitability === "recommended"
+                      ? `可做图${
+                          analysisStatus.suggested_types[0]
+                            ? `·${archifyDiagramLabel(
+                                analysisStatus.suggested_types[0].diagram_type,
+                              )}`
+                            : ""
+                        }`
+                      : analysisStatus.suitability === "maybe"
+                        ? `可试${
+                            analysisStatus.suggested_types[0]
+                              ? `·${archifyDiagramLabel(
+                                  analysisStatus.suggested_types[0].diagram_type,
+                                )}`
+                              : ""
+                          }`
+                        : "已分析"}
+                </Tag>
+              </Tooltip>
+            ) : (
+              <Tag style={{ margin: 0 }}>未分析</Tag>
+            ))}
           {blockSources.length > 0 && (
             <Tag color="green" style={{ margin: 0 }}>
               嵌入框图 {blockSources.length}

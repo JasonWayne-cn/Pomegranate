@@ -1,5 +1,4 @@
 import { useState, useEffect, useMemo, useCallback, useRef, startTransition, type ReactNode } from "react";
-import { listen } from "@tauri-apps/api/event";
 import { useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import {
   Table,
@@ -30,7 +29,6 @@ import {
 import {
   Search,
   Trash2,
-  Archive,
   Edit3,
   Share,
   LayoutList,
@@ -68,12 +66,9 @@ import {
   trashApi,
   moduleConfigApi,
   llmGraphApi,
-  archifyAnalysisApi,
-  archifyDiagramApi,
   mountApi,
   pdfApi,
   searchApi,
-  noteTaskApi,
 } from "@/lib/api";
 import { highlightSnippet, highlightText } from "@/lib/highlight";
 import { importWordFiles } from "@/lib/wordImport";
@@ -103,6 +98,10 @@ import { useTabsStore } from "@/store/tabs";
 import { useAppStore } from "@/store";
 import { relativeTime } from "@/lib/utils";
 import { notePreviewText } from "@/lib/notePreview";
+import {
+  isReadonlySourceNote,
+  isReadonlySourcePath,
+} from "@/lib/noteFileType";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { FolderCreateButton } from "@/components/FolderCreateButton";
 import { NewNoteButton } from "@/components/NewNoteButton";
@@ -110,17 +109,12 @@ import { createBlankAndOpen } from "@/lib/noteCreator";
 import { startAiChatWithNotes } from "@/lib/aiAttach";
 import { officePathForNote } from "@/lib/office/resolveOffice";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
-import { NoteDocTasksPopover } from "@/components/tasks/NoteDocTasksPopover";
-import { parseMindMap } from "@/components/mindmap/tree";
-import { ArchifyAnalysisBadge } from "@/components/notes/ArchifyAnalysisBadge";
-import { detectArchifyBlocks } from "@/lib/archifyAnalysis";
+import { ExportFolderModal } from "@/components/notes/ExportFolderModal";
 // AntD 已有 Tag 组件同名，这里给类型起个别名避免冲突
 import type {
   Note,
   PageResult,
   Folder,
-  ArchifyAnalysisStatus,
-  LlmExtractionStatus,
   LlmGraphScopeStatus,
   MountedSourceRef,
   SearchResult,
@@ -128,6 +122,20 @@ import type {
 } from "@/types";
 
 const { Title, Text, Paragraph } = Typography;
+
+/** 卡片视图固定高度与预览行数计算：卡片高度减去标题行（1 行）等固定占用后得到可显示预览行数 */
+const CARD_HEIGHT = 170;
+const CARD_BODY_PADDING_Y = 20; // 卡片 body 上下 padding 10 + 10
+const CARD_TITLE_ROW = 24; // 标题 1 行（含下边距）
+const CARD_FOOTER_ROW = 26; // 底部时间 / 操作行与间距
+const CARD_PREVIEW_LINE_HEIGHT = 16;
+const CARD_PREVIEW_ROWS = Math.max(
+  1,
+  Math.floor(
+    (CARD_HEIGHT - CARD_BODY_PADDING_Y - CARD_TITLE_ROW - CARD_FOOTER_ROW) /
+      CARD_PREVIEW_LINE_HEIGHT,
+  ),
+);
 
 /**
  * 菜单项动作延迟到下拉关闭动画结束后再执行。
@@ -142,27 +150,28 @@ function runAfterMenuClose(fn: () => void) {
 
 type ViewMode = "list" | "card" | "timeline";
 
-/** 文档列表「显示」筛选项（对齐挂载索引的文件类别） */
+/** 文档列表「显示」筛选项（四类：文本 / PDF / Office / EPUB，对齐挂载索引的文件类别） */
 const NOTE_FILE_FILTERS = [
-  { value: "text", label: "原生/文本（.md, .txt）" },
-  { value: "pdf", label: "PDF 文件（.pdf）" },
-  { value: "epub", label: "EPUB 电子书（.epub）" },
-  { value: "word", label: "Word 文件（.docx, .doc, .docm）" },
-  { value: "sheet", label: "Excel 表格（.xlsx, .xls, .csv 等）" },
-  { value: "slide", label: "PowerPoint 文件（.pptx, .pptm）" },
+  { value: "text", shortLabel: "文本", label: "文本（.md, .txt）" },
+  { value: "pdf", shortLabel: "PDF", label: "PDF（.pdf）" },
+  {
+    value: "office",
+    shortLabel: "Office",
+    label: "Office（.docx, .xlsx, .pptx 等）",
+  },
+  { value: "epub", shortLabel: "EPUB", label: "EPUB（.epub）" },
 ] as const;
 
 const NOTE_FILE_FILTER_VALUES = NOTE_FILE_FILTERS.map((f) => f.value);
 
-type SortMode = "default" | "custom" | "created" | "title" | "tasks";
+type SortMode = "default" | "custom" | "created" | "title";
 
-/** 每种排序模式的自然方向：标题升序、时间降序（最新在前）、自定义升序、按任务未完成数降序 */
+/** 每种排序模式的自然方向：标题升序、时间降序（最新在前）、自定义升序 */
 const SORT_DEFAULT_DESC: Record<SortMode, boolean> = {
   title: false,
   default: true,
   created: true,
   custom: false,
-  tasks: true,
 };
 
 /** 源文件类型 → 列表「类型」列文案 */
@@ -272,65 +281,70 @@ function formatDateLabel(dateStr: string): string {
   return dateStr;
 }
 
-/** LLM 抽取状态标识：已抽取 / 内容已更新 / 抽取失败 */
-function LlmExtractionBadge({ status }: { status?: LlmExtractionStatus }) {
-  if (!status) return null;
-  if (status.status === "failed") {
-    return (
-      <Tooltip
-        title={`LLM 抽取失败：${status.error ?? "未知错误"}（${status.updated_at}）`}
-      >
-        <Tag color="red" style={{ fontSize: 10, lineHeight: "14px", padding: "0 3px", margin: 0 }}>
-          LLM 失败
-        </Tag>
-      </Tooltip>
-    );
-  }
-  if (status.status === "done" || status.status === "ok") {
-    const stale = !!status.is_stale;
-    return (
-      <Tooltip
-        title={
-          stale
-            ? `已做过 LLM 抽取（${status.entity_count} 实体 / ${status.relation_count} 关系），但正文已更新，建议重新抽取`
-            : `已做过 LLM 抽取：${status.entity_count} 实体 / ${status.relation_count} 关系（${status.updated_at}）`
-        }
-      >
-        <Tag
-          color={stale ? "gold" : "green"}
-          style={{ fontSize: 10, lineHeight: "14px", padding: "0 3px", margin: 0 }}
-        >
-          {stale ? "LLM·旧" : "LLM 已抽取"}
-        </Tag>
-      </Tooltip>
-    );
-  }
-  return null;
-}
-
 /** 文档标签装饰（React.memo 避免重渲染） */
 const NoteDecorators = ({
   note,
   warningColor,
-  llmStatus,
-  archifyStatus,
+  hasLlmGraph,
+  hasArchify,
 }: {
   note: Note;
   warningColor: string;
-  llmStatus?: LlmExtractionStatus;
-  archifyStatus?: ArchifyAnalysisStatus;
-}) => (
-  <span className="inline-flex items-center gap-1 ml-1">
-    {note.is_pinned && <Pin size={11} style={{ color: warningColor }} />}
-    {note.is_daily && (
-      <Tag color="blue" style={{ fontSize: 10, lineHeight: "14px", padding: "0 3px", margin: 0 }}>
-        日记
-      </Tag>
-    )}
-    <LlmExtractionBadge status={llmStatus} />
-    <ArchifyAnalysisBadge status={archifyStatus} content={note.content} />
-  </span>
-);
+  hasLlmGraph?: boolean;
+  hasArchify?: boolean;
+}) => {
+  const navigate = useNavigate();
+  return (
+    <span className="inline-flex items-center gap-1 ml-1">
+      {note.is_pinned && <Pin size={11} style={{ color: warningColor }} />}
+      {note.is_daily && (
+        <Tag color="blue" style={{ fontSize: 10, lineHeight: "14px", padding: "0 3px", margin: 0 }}>
+          日记
+        </Tag>
+      )}
+      {hasLlmGraph && (
+        <Tooltip title="已有 LLM 图谱，点击打开 LLM 图谱页">
+          <Tag
+            color="green"
+            style={{
+              fontSize: 10,
+              lineHeight: "14px",
+              padding: "0 3px",
+              margin: 0,
+              cursor: "pointer",
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate(`/graph?note=${note.id}`);
+            }}
+          >
+            LLM
+          </Tag>
+        </Tooltip>
+      )}
+      {hasArchify && (
+        <Tooltip title="已有框图，点击打开框图页">
+          <Tag
+            color="green"
+            style={{
+              fontSize: 10,
+              lineHeight: "14px",
+              padding: "0 3px",
+              margin: 0,
+              cursor: "pointer",
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              navigate(`/archify?note=${note.id}`);
+            }}
+          >
+            框图
+          </Tag>
+        </Tooltip>
+      )}
+    </span>
+  );
+};
 
 /** 列表视图状态按钮列里的小标签样式 */
 const STATUS_CELL_TAG_STYLE = {
@@ -787,22 +801,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     page_size: 12,
   });
   const [loading, setLoading] = useState(false);
-  /** 当前页文档的 LLM 抽取状态（note_id -> status；未抽取的不在 map 中） */
-  /** 文档任务统计（完成任务数 / 总任务数）；正文 `- [ ]` 不落库，按 note_id 聚合一次全量扫描 */
-  const [noteTaskStats, setNoteTaskStats] = useState<
-    Record<number, { done: number; total: number }>
+  /** 当前页文档的轻量存在性标识（是否已有 LLM 图谱 / 框图；不读正文） */
+  const [presenceMap, setPresenceMap] = useState<
+    Record<number, { has_llm_graph: boolean; has_archify: boolean }>
   >({});
-  /** 弹出层里勾选任务后触发统计刷新 */
-  const [noteTaskStatsTick, setNoteTaskStatsTick] = useState(0);
-  const [llmStatusMap, setLlmStatusMap] = useState<Record<number, LlmExtractionStatus>>({});
-  /** 当前页文档的 Archify 适用性分析状态（仅已分析过的在 map 中） */
-  const [archifyStatusMap, setArchifyStatusMap] = useState<
-    Record<number, ArchifyAnalysisStatus>
-  >({});
-  /** 当前页文档已保存的独立框图数量（note_id -> count） */
-  const [savedDiagramCountMap, setSavedDiagramCountMap] = useState<
-    Record<number, number>
-  >({});
+  /** 卡片视图按需拉取的当前页文档正文（note_id -> content） */
+  const [cardContents, setCardContents] = useState<Record<number, string>>({});
+  /** 列表存在性请求序号：丢弃过期响应，避免快速翻页时旧结果覆盖新结果 */
+  const presenceReqRef = useRef(0);
   const [keyword, setKeyword] = useState(searchParams.get("keyword") || "");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   /** 列表视图每页条数：持久化在 store（默认 30，上限 100） */
@@ -845,7 +851,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          // 旧偏好值（md/txt/office/html/other）迁移到新的类别
+          // 旧偏好值（md/txt/word/sheet/slide/office 等）迁移到新的四类
           const migrated = new Set<string>();
           for (const raw of parsed) {
             if (typeof raw !== "string") continue;
@@ -859,15 +865,13 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                 migrated.add("pdf");
                 break;
               case "epub":
+                migrated.add("epub");
+                break;
               case "word":
               case "sheet":
               case "slide":
-                migrated.add(raw);
-                break;
               case "office":
-                migrated.add("word");
-                migrated.add("sheet");
-                migrated.add("slide");
+                migrated.add("office");
                 break;
               default:
                 break;
@@ -929,6 +933,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       return false;
     }
   });
+  /** 是否包含只读源文件（Office / PDF / EPUB）；默认勾选以保持原列表行为，偏好持久化 */
+  const [includeReadonly, setIncludeReadonly] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("notes.includeReadonly") !== "0";
+    } catch {
+      return true;
+    }
+  });
   /**
    * 全文检索态：搜索方式 = fulltext + 关键词非空 + 列表视图 → 走后端 FTS，
    * 结果临时替换分页表格；切回标题/正文检索或清空关键词恢复普通列表。
@@ -945,6 +957,11 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   /** 导出全部为 ZIP 的进行中状态 */
   const [exportingZip, setExportingZip] = useState(false);
+  /** 合并导出弹窗目标（null = 全库，打开时设置具体目标） */
+  const [exportTarget, setExportTarget] = useState<{
+    id: number | null;
+    name: string;
+  } | null>(null);
   /** 批量移动 Popover 的开关 */
   const [batchMoveOpen, setBatchMoveOpen] = useState(false);
   /** 选中项中挂载影子文档的原文件引用（用于「导入为原生文档」） */
@@ -1187,6 +1204,35 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchMode, searchRecursive]);
 
+  // 「含子文件夹」切换时即使没有搜索词也要重拉列表：
+  // 选中 → 包含子文件夹文档（include_descendants=true）；取消 → 只查当前文件夹直属
+  const skipRecursiveInitRef = useRef(true);
+  useEffect(() => {
+    if (skipRecursiveInitRef.current) {
+      skipRecursiveInitRef.current = false;
+      return;
+    }
+    if (!active) return;
+    // 有搜索词时由上方 effect / FTS effect 负责
+    if (keyword.trim()) return;
+    loadNotes(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchRecursive]);
+
+  // 「含只读文件」切换时重拉列表 / 重新全文检索
+  const skipIncludeReadonlyInitRef = useRef(true);
+  useEffect(() => {
+    if (skipIncludeReadonlyInitRef.current) {
+      skipIncludeReadonlyInitRef.current = false;
+      return;
+    }
+    if (!active) return;
+    const fulltextInList = searchMode === "fulltext" && viewMode === "list";
+    if (fulltextInList && keyword.trim()) return; // FTS effect 依赖 includeReadonly，会自动重查
+    loadNotes(1, keyword.trim() ? keyword : undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [includeReadonly]);
+
   // 模块设置中心：读取「文档 → 默认排序」，并在抽屉保存后即时应用。
   // 读取失败或值不合法时保持页面默认排序，不打断列表加载。
   useEffect(() => {
@@ -1230,43 +1276,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notesRefreshTick, active]);
 
-  // 文档任务统计：一次扫全量笔记任务按 note_id 汇总「完成/总数」；
-  // 文档保存 / 任务勾选（note:updated）后防抖刷新
-  useEffect(() => {
-    if (!active) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    let unlisten: (() => void) | undefined;
-    const refresh = () => {
-      noteTaskApi
-        .list(true)
-        .then((list) => {
-          if (cancelled) return;
-          const map: Record<number, { done: number; total: number }> = {};
-          for (const t of list) {
-            const cur = map[t.note_id] ?? { done: 0, total: 0 };
-            cur.total += 1;
-            if (t.checked) cur.done += 1;
-            map[t.note_id] = cur;
-          }
-          setNoteTaskStats(map);
-        })
-        .catch(() => {});
-    };
-    refresh();
-    listen("note:updated", () => {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(refresh, 800);
-    })
-      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-      unlisten?.();
-    };
-  }, [active, notesRefreshTick, noteTaskStatsTick]);
-
   // 列表内全文检索：复用全局 search_notes（FTS5），按当前文件夹 / 未分类限定范围。
   // 仅 searchMode = fulltext 时启用；防抖 300ms；清空关键词恢复普通分页列表。
   useEffect(() => {
@@ -1302,7 +1311,13 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           ...(uncategorized ? { uncategorized: true } : {}),
           excludeDaily: true,
         });
-        if (!cancelled) setSearchResults(results);
+        // 取消「含只读文件」时过滤掉只读源文件结果（外部二进制索引 / 只读扩展名）
+        const visibleResults = includeReadonly
+          ? results
+          : results.filter(
+              (r) => !(r.ext_index_only || isReadonlySourcePath(r.abs_path)),
+            );
+        if (!cancelled) setSearchResults(visibleResults);
       } catch (e) {
         if (!cancelled) {
           setSearchError(String(e));
@@ -1322,6 +1337,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     folderId,
     searchRecursive,
     searchMode,
+    includeReadonly,
     folders,
     notesRefreshTick,
   ]);
@@ -1387,35 +1403,33 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             fileKinds.length === NOTE_FILE_FILTER_VALUES.length
               ? undefined
               : fileKinds,
+          // 取消勾选「含只读文件」时排除 Office / PDF / EPUB 等只读源文件
+          include_readonly: includeReadonly,
         });
         setData(result);
-        // 批量拉取当前页文档的 LLM 抽取状态（失败不阻塞列表）
+        setLoading(false);
+        // 状态徽标改为异步补充存在性（不阻塞列表 loading；只查索引表不读正文）
         const ids = result.items.map((n) => n.id);
+        const reqId = ++presenceReqRef.current;
         if (ids.length === 0) {
-          setLlmStatusMap({});
-          setArchifyStatusMap({});
+          setPresenceMap({});
         } else {
-          try {
-            const statuses = await llmGraphApi.getStatuses(ids);
-            const map: Record<number, LlmExtractionStatus> = {};
-            for (const s of statuses) map[s.note_id] = s;
-            setLlmStatusMap(map);
-          } catch {
-            setLlmStatusMap({});
-          }
-          try {
-            const statuses = await archifyAnalysisApi.getStatuses(ids);
-            const map: Record<number, ArchifyAnalysisStatus> = {};
-            for (const s of statuses) map[s.note_id] = s;
-            setArchifyStatusMap(map);
-          } catch {
-            setArchifyStatusMap({});
-          }
-          try {
-            setSavedDiagramCountMap(await archifyDiagramApi.counts(ids));
-          } catch {
-            setSavedDiagramCountMap({});
-          }
+          noteApi
+            .presence(ids)
+            .then((list) => {
+              if (presenceReqRef.current !== reqId) return;
+              const map: Record<number, { has_llm_graph: boolean; has_archify: boolean }> = {};
+              for (const p of list) {
+                map[p.note_id] = {
+                  has_llm_graph: p.has_llm_graph,
+                  has_archify: p.has_archify,
+                };
+              }
+              setPresenceMap(map);
+            })
+            .catch(() => {
+              if (presenceReqRef.current === reqId) setPresenceMap({});
+            });
         }
       } catch (e) {
         message.error(String(e));
@@ -1432,6 +1446,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       sortDesc,
       searchMode,
       searchRecursive,
+      includeReadonly,
       fileKinds,
     ],
   );
@@ -1686,9 +1701,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     }
   }, []);
 
-  /** 批量 Word/HTML 导出：选一次目录，循环按 `{title}.{ext}` 命名；同名自动加序号 _2、_3 */
+  /** 批量导出为单篇文件（Word/HTML/EPUB）：选一次目录，循环按 `{title}.{ext}` 命名；同名自动加序号 _2、_3 */
   const handleExportBatchSingleFile = useCallback(
-    async (ids: number[], ext: "docx" | "html") => {
+    async (ids: number[], ext: "docx" | "html" | "epub") => {
       if (ids.length === 0) return;
       const parentDir = await openDialog({
         directory: true,
@@ -1722,9 +1737,12 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           if (ext === "docx") {
             const r = await exportApi.exportSingleToWord(id, targetPath);
             images += r.imagesEmbedded;
-          } else {
+          } else if (ext === "html") {
             const r = await exportApi.exportSingleToHtml(id, targetPath);
             images += r.imagesInlined;
+          } else {
+            const r = await exportApi.exportSingleToEpub(id, targetPath);
+            images += r.imagesEmbedded;
           }
           success += 1;
         } catch (e) {
@@ -1739,7 +1757,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           <div>
             <p style={{ marginBottom: 4 }}>
               成功 {success} 篇{failed.length > 0 ? `，失败 ${failed.length} 篇` : ""}；
-              {ext === "docx" ? "嵌入" : "内嵌"} {images} 张图片。目录：
+              {ext === "docx" ? "嵌入" : ext === "html" ? "内嵌" : "打包"} {images} 张图片。目录：
             </p>
             <p style={{ fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
               {parentDir}
@@ -1756,9 +1774,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
 
   const handleTrashAll = useCallback(() => {
     Modal.confirm({
-      title: "全部移到回收站",
-      content: `将全部 ${data.total} 篇文档移到回收站，可在回收站中恢复或彻底删除。`,
-      okText: "确认移入回收站",
+      title: "全部删除",
+      content: `将全部 ${data.total} 篇文档删除，可在回收站中恢复或彻底删除。`,
+      okText: "确认删除",
       cancelText: "取消",
       onOk: async () => {
         try {
@@ -1881,10 +1899,12 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       return;
     }
     try {
+      // 列表接口不再返回正文：重命名前先取完整文档再写回，避免把 content 清空
+      const fresh = await noteApi.get(renameTarget.id);
       await noteApi.update(renameTarget.id, {
         title: newTitle,
-        content: renameTarget.content,
-        folder_id: renameTarget.folder_id,
+        content: fresh.content,
+        folder_id: fresh.folder_id,
       });
       message.success("已重命名");
       setRenameTarget(null);
@@ -1941,6 +1961,43 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
       },
       { type: "divider" },
       {
+        key: "export-md",
+        label: "导出为 Markdown",
+        icon: <FileDown size={13} />,
+        onClick: () => {
+          noteCtx.close();
+          void handleExport(note);
+        },
+      },
+      {
+        key: "export-word",
+        label: "导出为 Word (.docx)",
+        icon: <FileDown size={13} />,
+        onClick: () => {
+          noteCtx.close();
+          void handleExportWordSingle(note);
+        },
+      },
+      {
+        key: "export-html",
+        label: "导出为 HTML (单文件)",
+        icon: <FileDown size={13} />,
+        onClick: () => {
+          noteCtx.close();
+          void handleExportHtmlSingle(note);
+        },
+      },
+      {
+        key: "export-epub",
+        label: "导出为 EPUB (.epub)",
+        icon: <FileDown size={13} />,
+        onClick: () => {
+          noteCtx.close();
+          void handleExportEpubSingle(note);
+        },
+      },
+      { type: "divider" },
+      {
         key: "soft-delete",
         label: "移到回收站",
         icon: <Trash2 size={13} />,
@@ -1951,7 +2008,16 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         },
       },
     ];
-  }, [noteCtx, navigate, handleTogglePin, handleSoftDelete]);
+  }, [
+    noteCtx,
+    navigate,
+    handleTogglePin,
+    handleSoftDelete,
+    handleExport,
+    handleExportWordSingle,
+    handleExportHtmlSingle,
+    handleExportEpubSingle,
+  ]);
 
   const columns: ColumnsType<Note> = useMemo(
     () => [
@@ -2022,57 +2088,19 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                   </span>
                 </Tooltip>
               )}
-              <a onClick={() => openNoteOrOffice(record)}>{title}</a>
-              {/* 列表视图：LLM / 框图 / 思维导图 状态改由独立状态按钮列展示 */}
+              <a
+                onClick={() => openNoteOrOffice(record)}
+                style={
+                  isReadonlySourceNote(record)
+                    ? { fontStyle: "italic" }
+                    : undefined
+                }
+              >
+                {title}
+              </a>
+              {/* 列表视图：LLM / 框图 / 思维导图 入口改由独立状态按钮列展示 */}
               <NoteDecorators note={record} warningColor={token.colorWarning} />
             </span>
-          );
-        },
-      },
-      {
-        title: "任务",
-        key: "note_tasks",
-        width: 64,
-        align: "center" as const,
-        render: (_: unknown, record: Note) => {
-          const st = noteTaskStats[record.id];
-          const done = st?.done ?? 0;
-          const total = st?.total ?? 0;
-          if (total === 0) {
-            // 无任务：蓝色
-            return (
-              <span style={{ color: token.colorPrimary, fontSize: 12 }}>
-                0/0
-              </span>
-            );
-          }
-          const openCount = total - done;
-          return (
-            <NoteDocTasksPopover
-              noteId={record.id}
-              noteTitle={record.title}
-              onChanged={() => setNoteTaskStatsTick((n) => n + 1)}
-            >
-              <Tooltip
-                title={`已完成 ${done} 条 / 共 ${total} 条任务，未完成 ${openCount} 条；点击查看该文档的任务列表`}
-              >
-                <span
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    fontSize: 12,
-                    fontVariantNumeric: "tabular-nums",
-                    // 有未完成 → 红色；全部完成 → 绿色
-                    color:
-                      openCount > 0 ? token.colorError : token.colorSuccess,
-                    cursor: "pointer",
-                    textDecoration: "underline dotted",
-                    textUnderlineOffset: 2,
-                  }}
-                >
-                  {done}/{total}
-                </span>
-              </Tooltip>
-            </NoteDocTasksPopover>
           );
         },
       },
@@ -2081,24 +2109,17 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         key: "llm_graph",
         width: 76,
         render: (_: unknown, record: Note) => {
-          const st = llmStatusMap[record.id];
-          const failed = st?.status === "failed";
-          const done = !!st && (st.status === "done" || st.status === "ok");
-          const stale = !!st?.is_stale;
-          const tip = failed
-            ? `LLM 抽取失败：${st?.error ?? "未知错误"}；点击进入文档图谱`
-            : done
-              ? stale
-                ? "已抽取但正文已更新；点击进入文档图谱重新抽取"
-                : `已抽取 ${st.entity_count} 实体 / ${st.relation_count} 关系；点击进入文档图谱`
-              : "尚未抽取 LLM 图谱；点击进入文档图谱";
+          const hasGraph = !!presenceMap[record.id]?.has_llm_graph;
+          const tip = hasGraph
+            ? "已有 LLM 图谱；点击进入文档图谱查看状态"
+            : "暂无 LLM 图谱；点击进入文档图谱";
           return (
             <StatusCellButton title={tip} onClick={() => navigate(`/graph?note=${record.id}`)}>
               <Tag
-                color={failed ? "red" : done ? (stale ? "gold" : "green") : "default"}
+                color={hasGraph ? "green" : "default"}
                 style={STATUS_CELL_TAG_STYLE}
               >
-                {failed ? "失败" : done ? (stale ? "需更新" : "已抽取") : "未抽取"}
+                {hasGraph ? "有" : "无"}
               </Tag>
             </StatusCellButton>
           );
@@ -2110,27 +2131,18 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         width: 44,
         align: "center" as const,
         render: (_: unknown, record: Note) => {
-          const st = archifyStatusMap[record.id];
-          const liveBlocks = detectArchifyBlocks(record.content);
-          // 正文内嵌 archify 代码块 / 分析缓存 / 独立保存的框图 任一存在即算「有框图」
-          const blockCount = Math.max(
-            liveBlocks,
-            st?.has_archify ? st.archify_block_count : 0,
-            savedDiagramCountMap[record.id] ?? 0,
-          );
-          const tip =
-            blockCount > 0
-              ? `已有框图（${blockCount} 个）；点击查看该文档的框图`
-              : "暂无框图；点击查看该文档的框图";
+          const hasArchify = !!presenceMap[record.id]?.has_archify;
+          const tip = hasArchify
+            ? "已有框图；点击查看该文档的框图"
+            : "暂无框图；点击查看该文档的框图";
           return (
             <StatusCellButton title={tip} onClick={() => navigate(`/archify?note=${record.id}`)}>
               <Network
                 size={14}
                 style={{
-                  color:
-                    blockCount > 0
-                      ? token.colorSuccess
-                      : token.colorTextQuaternary,
+                  color: hasArchify
+                    ? token.colorSuccess
+                    : token.colorTextQuaternary,
                 }}
               />
             </StatusCellButton>
@@ -2142,30 +2154,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         key: "mindmap_entry",
         width: 44,
         align: "center" as const,
-        render: (_: unknown, record: Note) => {
-          const hasMindMap =
-            parseMindMap(record.content ?? "", record.title ?? "").root.children
-              .length > 0;
-          return (
-            <StatusCellButton
-              title={
-                hasMindMap
-                  ? "查看该文档的思维导图"
-                  : "该文档暂无标题 / 列表结构可生成导图；点击查看"
-              }
-              onClick={() => navigate(`/mindmap?note=${record.id}`)}
-            >
-              <Sparkles
-                size={14}
-                style={{
-                  color: hasMindMap
-                    ? token.colorSuccess
-                    : token.colorTextQuaternary,
-                }}
-              />
-            </StatusCellButton>
-          );
-        },
+        render: (_: unknown, record: Note) => (
+          <StatusCellButton
+            title="查看该文档的思维导图"
+            onClick={() => navigate(`/mindmap?note=${record.id}`)}
+          >
+            <Sparkles size={14} style={{ color: token.colorTextQuaternary }} />
+          </StatusCellButton>
+        ),
       },
       {
         title: "目录",
@@ -2207,21 +2203,48 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         ),
       },
     ],
-    [navigate, token.colorWarning, token.colorError, token.colorSuccess, token.colorTextQuaternary, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, llmStatusMap, archifyStatusMap, savedDiagramCountMap, noteTaskStats],
+    [navigate, token.colorWarning, token.colorError, token.colorSuccess, token.colorTextQuaternary, token.colorTextTertiary, folderMap, folders, loadNotes, data.page, data.page_size, presenceMap],
   );
 
   // 时间线分组（缓存）
   const dateGroups = useMemo(() => groupByDate(data.items), [data.items]);
 
-  // 文档纯文本预览（缓存：仅当 data.items 变化才重算，避免每次 render 都跑）
+  // 文档纯文本预览（仅卡片视图需要；基于按需拉取的 cardContents 计算）
   // 用 notePreviewText 而非 stripHtml：剥掉 Markdown / 双链 / 白板 JSON 等语法噪声
   const notePreviews = useMemo(() => {
     const map = new Map<number, string>();
     for (const n of data.items) {
-      map.set(n.id, notePreviewText(n.content, { title: n.title, noteType: n.note_type }));
+      const content = cardContents[n.id];
+      if (content === undefined) continue;
+      map.set(n.id, notePreviewText(content, { title: n.title, noteType: n.note_type }));
     }
     return map;
-  }, [data.items]);
+  }, [data.items, cardContents]);
+
+  // 卡片视图单独查询当前页正文（列表接口不再返回 content）
+  useEffect(() => {
+    if (!active || viewMode !== "card") return;
+    const ids = data.items.map((n) => n.id);
+    if (ids.length === 0) {
+      setCardContents({});
+      return;
+    }
+    let cancelled = false;
+    noteApi
+      .getContents(ids)
+      .then((items) => {
+        if (cancelled) return;
+        const map: Record<number, string> = {};
+        for (const it of items) map[it.id] = it.content;
+        setCardContents(map);
+      })
+      .catch(() => {
+        if (!cancelled) setCardContents({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, viewMode, data.items]);
 
   // ─── 虚拟滚动（卡片视图） ────────────────────
   // 将文档按 3 列分行
@@ -2344,19 +2367,32 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             />
           }
         >
-          <Button size="small" title="可按文件类型过滤显示">
-            {fileKinds.length === NOTE_FILE_FILTER_VALUES.length
-              ? "全部"
-              : fileKinds.length === 0
-                ? "无"
-                : `已选 ${fileKinds.length}`}
+          <Button
+            size="small"
+            title="可按文件类型过滤显示"
+            style={{
+              maxWidth: 340,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {fileKinds.length === 0
+              ? "无"
+              : NOTE_FILE_FILTERS.filter((f) =>
+                  fileKinds.includes(f.value),
+                )
+                  .map((f) => f.shortLabel)
+                  .join("、")}
           </Button>
         </Popover>
+      </div>
+      {/* 排序工具条居中布局 */}
+      <div className="flex min-w-0 flex-1 items-center justify-center gap-1.5">
         <span
           style={{
             fontSize: 12,
             color: token.colorTextSecondary,
-            marginLeft: 4,
           }}
         >
           排序
@@ -2398,14 +2434,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                 </Tooltip>
               ),
             },
-            {
-              value: "tasks",
-              label: (
-                <Tooltip title="按未完成任务数量排序">
-                  <span>任务</span>
-                </Tooltip>
-              ),
-            },
           ]}
         />
         <Tooltip
@@ -2428,20 +2456,38 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         </Tooltip>
       </div>
       <div className="flex items-center gap-2">
-        <Button
-          size="small"
-          loading={exportingZip}
-          onClick={() => void handleExportAllZip()}
-        >
-          导出全部
-        </Button>
+        <Space.Compact size="small">
+          <Button
+            loading={exportingZip}
+            onClick={() => void handleExportAllZip()}
+          >
+            导出全部
+          </Button>
+          <Dropdown
+            trigger={["click"]}
+            menu={{
+              items: [
+                {
+                  key: "merged-all",
+                  label: "合并导出全部（单文件）…",
+                  onClick: () =>
+                    runAfterMenuClose(() =>
+                      setExportTarget({ id: null, name: "全部文档" }),
+                    ),
+                },
+              ],
+            }}
+          >
+            <Button icon={<ChevronDown size={12} />} title="更多导出方式" />
+          </Dropdown>
+        </Space.Compact>
         {data.total > 0 && (
           <Button
             size="small"
-            icon={<Archive size={14} />}
+            icon={<Trash2 size={14} />}
             onClick={handleTrashAll}
           >
-            全部移到回收站
+            全部删除
           </Button>
         )}
       </div>
@@ -2553,18 +2599,23 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         data-tour="notes-search"
         style={{ fontSize: 12 }}
       >
-        <Segmented
-          size="small"
-          value={searchMode}
-          onChange={(v) =>
-            updateSearchMode(v as "title" | "body" | "fulltext")
-          }
-          options={[
-            { value: "title", label: "标题" },
-            { value: "body", label: "正文" },
-            { value: "fulltext", label: "全文" },
-          ]}
-        />
+        <Tooltip title="包含 PDF / Word / Excel / EPUB 等只读源文件">
+          <Checkbox
+            checked={includeReadonly}
+            onChange={(e) => {
+              const v = e.target.checked;
+              setIncludeReadonly(v);
+              try {
+                localStorage.setItem("notes.includeReadonly", v ? "1" : "0");
+              } catch {
+                /* localStorage 不可用时忽略 */
+              }
+            }}
+            style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+          >
+            含只读文件
+          </Checkbox>
+        </Tooltip>
         {folderId && folderId !== "uncategorized" && (
           <Checkbox
             checked={searchRecursive}
@@ -2582,6 +2633,18 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
             含子文件夹
           </Checkbox>
         )}
+        <Segmented
+          size="small"
+          value={searchMode}
+          onChange={(v) =>
+            updateSearchMode(v as "title" | "body" | "fulltext")
+          }
+          options={[
+            { value: "title", label: "标题" },
+            { value: "body", label: "正文" },
+            { value: "fulltext", label: "全文" },
+          ]}
+        />
         <Input
           placeholder={
             searchMode === "fulltext"
@@ -2730,6 +2793,11 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                     label: "批量导出为 HTML (单文件)",
                     onClick: () => runAfterMenuClose(() => void handleExportBatchSingleFile(selectedIds, "html")),
                   },
+                  {
+                    key: "epub",
+                    label: "批量导出为 EPUB (.epub)",
+                    onClick: () => runAfterMenuClose(() => void handleExportBatchSingleFile(selectedIds, "epub")),
+                  },
                 ],
               }}
             >
@@ -2856,7 +2924,14 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                               size={13}
                             />
                           )}
-                          <span className="truncate">
+                          <span
+                            className="truncate"
+                            style={
+                              isReadonlySourcePath(r.abs_path)
+                                ? { fontStyle: "italic" }
+                                : undefined
+                            }
+                          >
                             {highlightText(r.title || "未命名", keyword.trim())}
                           </span>
                           {r.folder_id != null && (
@@ -3023,7 +3098,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                                 size="small"
                                 onClick={() => openNoteOrOffice(note)}
                                 style={{
-                                  height: 170,
+                                  height: CARD_HEIGHT,
                                   display: "flex",
                                   flexDirection: "column",
                                   borderLeft: note.is_pinned
@@ -3055,24 +3130,58 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                                   <Title
                                     level={5}
                                     ellipsis
-                                    style={{ marginBottom: 0, fontSize: 13, flex: 1 }}
+                                    style={{
+                                      marginBottom: 0,
+                                      fontSize: 13,
+                                      flex: 1,
+                                      fontStyle: isReadonlySourceNote(note)
+                                        ? "italic"
+                                        : undefined,
+                                    }}
                                   >
                                     {note.title}
                                   </Title>
                                   <NoteDecorators
-                                note={note}
-                                warningColor={token.colorWarning}
-                                llmStatus={llmStatusMap[note.id]}
-                                archifyStatus={archifyStatusMap[note.id]}
-                              />
+                                    note={note}
+                                    warningColor={token.colorWarning}
+                                    hasLlmGraph={presenceMap[note.id]?.has_llm_graph}
+                                    hasArchify={presenceMap[note.id]?.has_archify}
+                                  />
                                 </div>
-                                <Paragraph
-                                  type="secondary"
-                                  ellipsis={{ rows: 3 }}
-                                  style={{ fontSize: 11, flex: 1, marginBottom: 6 }}
-                                >
-                                  {notePreviews.get(note.id) || "暂无内容"}
-                                </Paragraph>
+                                {isReadonlySourceNote(note) ? (
+                                  <div
+                                    style={{
+                                      flex: 1,
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "center",
+                                      marginBottom: 6,
+                                    }}
+                                  >
+                                    <FileTypeIcon
+                                      type={note.source_file_type}
+                                      size={40}
+                                    />
+                                  </div>
+                                ) : (
+                                  <Paragraph
+                                    type="secondary"
+                                    ellipsis={{ rows: CARD_PREVIEW_ROWS }}
+                                    style={{
+                                      fontSize: 11,
+                                      lineHeight: `${CARD_PREVIEW_LINE_HEIGHT}px`,
+                                      flex: 1,
+                                      marginBottom: 6,
+                                    }}
+                                  >
+                                    {cardContents[note.id] === undefined
+                                      ? "加载中…"
+                                      : notePreviews.get(note.id)?.slice(
+                                          0,
+                                          CARD_PREVIEW_ROWS * 60,
+                                        ) || "暂无内容"}
+                                  </Paragraph>
+                                )}
                                 <div className="flex items-center justify-between">
                                   <Text type="secondary" style={{ fontSize: 10 }}>
                                     {relativeTime(note.updated_at)}
@@ -3236,17 +3345,22 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                               style={{ flexShrink: 0 }}
                             />
                             <Text
-                              style={{ fontSize: 13 }}
+                              style={{
+                                fontSize: 13,
+                                fontStyle: isReadonlySourceNote(note)
+                                  ? "italic"
+                                  : undefined,
+                              }}
                               className="group-hover:text-blue-500 transition-colors"
                             >
                               {note.title}
                             </Text>
                             <NoteDecorators
-                                note={note}
-                                warningColor={token.colorWarning}
-                                llmStatus={llmStatusMap[note.id]}
-                                archifyStatus={archifyStatusMap[note.id]}
-                              />
+                              note={note}
+                              warningColor={token.colorWarning}
+                              hasLlmGraph={presenceMap[note.id]?.has_llm_graph}
+                              hasArchify={presenceMap[note.id]?.has_archify}
+                            />
                             <Text
                               type="secondary"
                               style={{ fontSize: 10, marginLeft: "auto" }}
@@ -3254,19 +3368,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                               {note.updated_at.slice(11, 16)}
                             </Text>
                           </div>
-                          {note.content && (
-                            <Paragraph
-                              type="secondary"
-                              ellipsis={{ rows: 1 }}
-                              style={{
-                                fontSize: 11,
-                                marginBottom: 0,
-                                marginTop: 2,
-                              }}
-                            >
-                              {(notePreviews.get(note.id) ?? "").slice(0, 100)}
-                            </Paragraph>
-                          )}
                         </div>
                       ),
                     }))}
@@ -3321,6 +3422,12 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           autoFocus
         />
       </Modal>
+
+      {/* 合并导出弹窗（单文件 / 支持 EPUB / Word / HTML / Markdown） */}
+      <ExportFolderModal
+        target={exportTarget}
+        onClose={() => setExportTarget(null)}
+      />
 
     </div>
   );

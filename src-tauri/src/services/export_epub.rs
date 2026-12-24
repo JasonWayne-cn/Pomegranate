@@ -74,6 +74,8 @@ impl EpubExportService {
     }
 
     /// 文件夹（或全库）合并导出为一本带章节的 EPUB。
+    ///
+    /// Office / PDF 及其对应的外部影子文档由 collect_notes 统一排除。
     pub fn export_merged(
         db: &Database,
         data_dir: &Path,
@@ -85,7 +87,7 @@ impl EpubExportService {
         let notes = MergeExportService::collect_notes(db, folder_id, recursive)?;
         if notes.is_empty() {
             return Err(AppError::Custom(
-                "该范围下没有可导出的文档（回收站中的文档不计入）".into(),
+                "该范围下没有可导出的文档（回收站中的文档、Office/PDF 及影子文档不计入）".into(),
             ));
         }
         let title = if root_title.trim().is_empty() {

@@ -1,6 +1,9 @@
 use crate::database::Database;
 use crate::error::AppError;
-use crate::models::{HiddenFolderCount, Note, NoteImageRef, NoteInput, NoteQuery, PageResult};
+use crate::models::{
+    HiddenFolderCount, Note, NoteContentItem, NoteImageRef, NoteInput, NotePresence, NoteQuery,
+    PageResult,
+};
 use crate::services::mount::MountService;
 use crate::services::sync_v1::attachment_scan::extract_local_refs;
 
@@ -263,6 +266,7 @@ impl NoteService {
             query.include_external_docs.unwrap_or(false),
             query.search_content.unwrap_or(false),
             query.file_kinds.as_deref(),
+            query.include_readonly.unwrap_or(true),
         )?;
 
         Ok(PageResult {
@@ -271,6 +275,20 @@ impl NoteService {
             page,
             page_size,
         })
+    }
+
+    /// 按 id 批量取文档正文（卡片视图 / 移动端预览等按需查询）。
+    pub fn contents(db: &Database, note_ids: &[i64]) -> Result<Vec<NoteContentItem>, AppError> {
+        let rows = db.get_note_contents(note_ids)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, content)| NoteContentItem { id, content })
+            .collect())
+    }
+
+    /// 批量查询文档是否存在 LLM 图谱 / 框图（列表仅判断有无，状态在单文档页查询）。
+    pub fn presence(db: &Database, note_ids: &[i64]) -> Result<Vec<NotePresence>, AppError> {
+        db.list_note_presence(note_ids)
     }
 
     // ─── T-003 隐藏文档 ────────────────────────────

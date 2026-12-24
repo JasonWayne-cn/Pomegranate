@@ -1348,6 +1348,9 @@ pub fn run() {
             commands::notes::list_hidden_folder_counts,
             // AI 引用配图 / 拖拽排序完整 id 列表 / 临时编辑文档
             commands::notes::get_notes_images,
+            // 卡片视图 / 移动端预览按需取正文；列表存在性（LLM / 框图）轻量查询
+            commands::notes::get_notes_contents,
+            commands::notes::get_notes_presence,
             commands::notes::list_note_ids_for_reorder,
             commands::notes::list_scratch_notes,
             commands::notes::set_note_scratch,
@@ -1741,6 +1744,7 @@ pub fn run() {
             // 笔记任务：汇总笔记里的 - [ ]，勾选写回
             commands::note_tasks::list_note_tasks,
             commands::note_tasks::toggle_note_task,
+            commands::note_tasks::append_note_task,
             // 待办桌面便签（仅桌面端）
             #[cfg(desktop)]
             commands::task_widget::task_widget_list,

@@ -22,8 +22,10 @@ import type {
   DingTalkConfig,
   DashboardStats,
   Note,
+  NoteContentItem,
   NoteImageRef,
   NoteInput,
+  NotePresence,
   NoteQuery,
   PageResult,
   ExternalMount,
@@ -516,6 +518,12 @@ export const noteApi = {
     invoke<NoteImageRef[]>("get_notes_images", { noteIds }),
   list: (query: NoteQuery = {}) =>
     invoke<PageResult<Note>>("list_notes", { query }),
+  /** 按 id 批量取文档正文（列表接口不返回 content，卡片/移动端预览按需调用） */
+  getContents: (noteIds: number[]) =>
+    invoke<NoteContentItem[]>("get_notes_contents", { noteIds }),
+  /** 批量查询文档是否存在 LLM 图谱 / 框图（列表仅判断有无，不读正文） */
+  presence: (noteIds: number[]) =>
+    invoke<NotePresence[]>("get_notes_presence", { noteIds }),
   togglePin: (id: number) => invoke<boolean>("toggle_pin", { id }),
 
   // ─── 历史版本 ────────────────────────────────────────────
@@ -2209,6 +2217,9 @@ export const noteTaskApi = {
       text: t.text,
       checked,
     }),
+  /** 在笔记末尾追加一行：asTask=true 写 `- [ ] text`，否则普通文本 */
+  append: (noteId: number, text: string, asTask = true) =>
+    invoke<NoteTaskToggleResult>("append_note_task", { noteId, text, asTask }),
 };
 
 /**

@@ -38,6 +38,7 @@ import {
   Sparkles,
   Lock,
   Unlock,
+  FileDown,
 } from "lucide-react";
 import { useFolderEncrypt } from "@/components/vault/useFolderEncrypt";
 import { isFolderEncrypted } from "@/components/vault/useVaultGate";
@@ -61,10 +62,12 @@ import type { Folder, Note, ScannedFile } from "@/types";
 import { officePathForSource } from "@/lib/office/formats";
 import { officePathForNote } from "@/lib/office/resolveOffice";
 import { parseEmojiPrefix } from "@/lib/treeIcons";
+import { isReadonlySourceNote } from "@/lib/noteFileType";
 import { FileTypeIcon } from "@/components/FileTypeIcon";
 import { FolderCreateButton } from "@/components/FolderCreateButton";
 import { NewNoteButton } from "@/components/NewNoteButton";
 import { TemplatePickerModal } from "@/components/TemplatePickerModal";
+import { ExportFolderModal } from "@/components/notes/ExportFolderModal";
 import {
   createBlankAndOpen,
   importEpubsFlow,
@@ -614,6 +617,11 @@ export function NotesPanel() {
 
   // 右键"从模板…"弹窗状态：folderId=null 表示尚未打开
   const [templatePickerFolder, setTemplatePickerFolder] = useState<number | null>(null);
+  /** 文件夹导出弹窗目标（支持保留目录结构 / 合并为单个文件） */
+  const [exportFolderTarget, setExportFolderTarget] = useState<{
+    id: number | null;
+    name: string;
+  } | null>(null);
 
   // 外部点击 / Esc 关闭由 ContextMenuOverlay 内部自管，无需在此挂监听
 
@@ -914,10 +922,12 @@ export function NotesPanel() {
         return;
       }
       try {
+        // 列表接口不再返回正文：改名先取完整文档再写回，避免清空正文
+        const fresh = await noteApi.get(id);
         await noteApi.update(id, {
           title: name,
-          content: note.content,
-          folder_id: note.folder_id,
+          content: fresh.content,
+          folder_id: fresh.folder_id,
         });
         setEditingKey(null);
         setEditingName("");
@@ -1387,6 +1397,15 @@ export function NotesPanel() {
           } catch (e) {
             message.error(`发起文件夹问答失败: ${e}`);
           }
+        },
+      },
+      {
+        key: "export-folder",
+        icon: <FileDown size={14} />,
+        label: "导出此文件夹…",
+        onClick: () => {
+          close();
+          setExportFolderTarget({ id: folderId, name });
         },
       },
       { type: "divider" },
@@ -1871,7 +1890,16 @@ export function NotesPanel() {
           ) : (
             <FileTypeIcon type={iconType} size={14} />
           )}
-          <span className="truncate">{display}</span>
+          <span
+            className="truncate"
+            style={
+              note && isReadonlySourceNote(note)
+                ? { fontStyle: "italic" }
+                : undefined
+            }
+          >
+            {display}
+          </span>
         </span>
       );
     }
@@ -2478,6 +2506,12 @@ export function NotesPanel() {
         open={templatePickerFolder !== null}
         folderId={templatePickerFolder}
         onClose={() => setTemplatePickerFolder(null)}
+      />
+
+      {/* 文件夹导出（保留目录结构 / 合并为单个文件） */}
+      <ExportFolderModal
+        target={exportFolderTarget}
+        onClose={() => setExportFolderTarget(null)}
       />
     </div>
   );

@@ -7,6 +7,7 @@ import {
   Segmented,
   Tooltip,
   Button,
+  Tag,
   message,
 } from "antd";
 import { listen } from "@tauri-apps/api/event";
@@ -27,6 +28,7 @@ import type {
   GraphData,
   LlmGraphData,
   LlmGraphProgress,
+  LlmExtractionStatus,
   Folder,
 } from "@/types";
 
@@ -118,6 +120,8 @@ export default function GraphPage() {
   const [graphData, setGraphData] = useState<GraphData | null>(null);
   const [llmData, setLlmData] = useState<LlmGraphData | null>(null);
   const [extracting, setExtracting] = useState(false);
+  /** 单文档 LLM 抽取状态（undefined=未加载 / null=未抽取） */
+  const [noteStatus, setNoteStatus] = useState<LlmExtractionStatus | null | undefined>(undefined);
   const [progress, setProgress] = useState<LlmGraphProgress | null>(null);
   const [layout, setLayout] = useState<string>("d3-force");
   /** 单击节点后的卡片（G6 画布右上角浮层） */
@@ -285,6 +289,27 @@ export default function GraphPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folderId, noteId, mode]);
 
+  // 单文档页显示该文档的 LLM 抽取状态（已抽取 / 需更新 / 失败 / 未抽取）
+  useEffect(() => {
+    if (noteId == null) {
+      setNoteStatus(undefined);
+      return;
+    }
+    let cancelled = false;
+    setNoteStatus(undefined);
+    llmGraphApi
+      .getStatus(noteId)
+      .then((st) => {
+        if (!cancelled) setNoteStatus(st ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setNoteStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [noteId]);
+
   // 给 G6 画布容器原生挂 contextmenu capture-phase listener，吞 WebView 默认菜单。
   // G6 v5 的 canvas 内部会拦截 contextmenu 不冒泡到 React 外层 div，所以
   // 顶层 <div onContextMenu> 收不到画布空白处的右键事件。capture phase 的
@@ -335,6 +360,10 @@ export default function GraphPage() {
         message.success(
           `文档抽取完成：${r.entity_count} 个实体 / ${r.relation_count} 条关系`,
         );
+        llmGraphApi
+          .getStatus(noteId)
+          .then((st) => setNoteStatus(st ?? null))
+          .catch(() => {});
       } else {
         const items = await llmGraphApi.extractFolder(folderId, 20);
         const ok = items.filter((i) => i.ok).length;
@@ -716,6 +745,45 @@ export default function GraphPage() {
     return parts.join(" · ");
   }, [nodeCount, edgeCount, mode, llmSourceHint, folderId, noteId]);
 
+  const noteStatusTag = (() => {
+    if (noteId == null || noteStatus === undefined) return null;
+    if (noteStatus === null) {
+      return (
+        <Tag style={{ margin: 0 }} title="尚未抽取 LLM 图谱">
+          未抽取
+        </Tag>
+      );
+    }
+    if (noteStatus.status === "failed") {
+      return (
+        <Tooltip
+          title={`LLM 抽取失败：${noteStatus.error ?? "未知错误"}（${noteStatus.updated_at}）`}
+        >
+          <Tag color="red" style={{ margin: 0 }}>
+            抽取失败
+          </Tag>
+        </Tooltip>
+      );
+    }
+    if (noteStatus.status === "done" || noteStatus.status === "ok") {
+      const stale = !!noteStatus.is_stale;
+      return (
+        <Tooltip
+          title={
+            stale
+              ? `已抽取 ${noteStatus.entity_count} 实体 / ${noteStatus.relation_count} 关系，但正文已更新，建议重新抽取（${noteStatus.updated_at}）`
+              : `已抽取：${noteStatus.entity_count} 实体 / ${noteStatus.relation_count} 关系（${noteStatus.updated_at}）`
+          }
+        >
+          <Tag color={stale ? "gold" : "green"} style={{ margin: 0 }}>
+            {stale ? "需更新" : "已抽取"}
+          </Tag>
+        </Tooltip>
+      );
+    }
+    return null;
+  })();
+
   const headerBar = (right?: React.ReactNode) => (
     <div
       className="flex items-center justify-between px-4 py-2 shrink-0 kb-surface"
@@ -746,6 +814,7 @@ export default function GraphPage() {
                 : ""}
           </span>
         </Tooltip>
+        {noteStatusTag}
       </div>
       {right && <div className="flex items-center gap-2 shrink-0">{right}</div>}
     </div>

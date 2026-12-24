@@ -330,6 +330,23 @@ pub struct NoteInput {
     pub folder_id: Option<i64>,
 }
 
+/// 批量取文档正文（卡片视图 / 移动端预览等按需查询；列表接口不再返回 content）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteContentItem {
+    pub id: i64,
+    pub content: String,
+}
+
+/// 文档在列表中的轻量存在性标识（不读正文）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotePresence {
+    pub note_id: i64,
+    /// 是否有已完成的 LLM 图谱抽取记录
+    pub has_llm_graph: bool,
+    /// 是否已有框图（正文内嵌 archify / 分析缓存 / 独立保存框图任一存在）
+    pub has_archify: bool,
+}
+
 /// 文档列表查询参数
 #[derive(Debug, Clone, Deserialize)]
 pub struct NoteQuery {
@@ -366,6 +383,10 @@ pub struct NoteQuery {
     /// None = 不过滤；Some(空) = 明确不返回任何文档（用户取消全部勾选）。
     #[serde(default)]
     pub file_kinds: Option<Vec<String>>,
+    /// 是否包含只读源文件（Office / PDF / EPUB）。
+    /// None / Some(true) = 不过滤（保持旧行为）；Some(false) = 排除这些只读源文件类型。
+    #[serde(default)]
+    pub include_readonly: Option<bool>,
 }
 
 // ─── 文件夹 ───────────────────────────────────
