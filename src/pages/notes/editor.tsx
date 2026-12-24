@@ -61,6 +61,15 @@ import type { Note, Tag, Folder, NoteLink, MountNoteStatus, WordExportResult } f
 
 const { Text } = Typography;
 
+/**
+ * 交给系统默认应用打开前去掉 Windows 扩展路径前缀（`\\?\`，UNC 为 `\\?\UNC\`）。
+ * 挂载文档的 source_file_path 是 canonicalize 后的路径，ShellExecute 不认该前缀。
+ */
+function shellOpenablePath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return "\\\\" + path.slice(8);
+  return path.replace(/^\\\\\?\\/, "");
+}
+
 // 当前 webview 的 label。同一 webview 内不变，模块级常量即可。
 // popout 窗口的 label 形如 `popout-note-{id}`（由 popout_window.rs 创建），主窗口是 "main"。
 const CURRENT_WINDOW_LABEL = (() => {
@@ -1198,6 +1207,8 @@ function DesktopNoteEditorPage({
         if (!s.external) return;
         // 只对二进制文档提示；文本文件的写回/重抽是常规同步，不需要打扰
         const ext = (s.sourceExt ?? s.sourceType ?? "").toLowerCase();
+        // 旧版 .doc 由 Office 工作台展示空白 Word + 不支持提示，编辑器内不再弹抽取失败
+        if (ext === "doc") return;
         const binary = !!ext &&
           !["md", "markdown", "txt", "text"].includes(ext);
         if (!binary) return;
@@ -1218,22 +1229,41 @@ function DesktopNoteEditorPage({
           ),
           duration: 0,
           actions: (
-            <Button
-              size="small"
-              type="primary"
-              onClick={async () => {
-                try {
-                  await mountApi.reextract(noteId);
-                  notification.destroy(`mount-stale-${noteId}`);
-                  message.success("已重新抽取原文件");
-                  await loadData();
-                } catch (e) {
-                  message.error(`重新抽取失败: ${e}`);
-                }
-              }}
-            >
-              重新抽取
-            </Button>
+            <Space size={8}>
+              <Button
+                size="small"
+                onClick={async () => {
+                  try {
+                    const abs = await sourceFileApi.getAbsolutePath(noteId);
+                    if (!abs) {
+                      message.warning("原始文件丢失或未关联");
+                      return;
+                    }
+                    await openPath(shellOpenablePath(abs));
+                  } catch (e) {
+                    message.error(`打开失败: ${e}`);
+                  }
+                }}
+              >
+                用系统程序打开原文件
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                onClick={async () => {
+                  try {
+                    await mountApi.reextract(noteId);
+                    notification.destroy(`mount-stale-${noteId}`);
+                    message.success("已重新抽取原文件");
+                    await loadData();
+                  } catch (e) {
+                    message.error(`重新抽取失败: ${e}`);
+                  }
+                }}
+              >
+                重新抽取
+              </Button>
+            </Space>
           ),
         });
       })
@@ -1914,7 +1944,7 @@ function DesktopNoteEditorPage({
         setPdfPreviewAbsPath(abs);
         setPdfPreviewOpen(true);
       } else {
-        await openPath(abs);
+        await openPath(shellOpenablePath(abs));
       }
     } catch (e) {
       message.error(`打开失败: ${e}`);

@@ -13,6 +13,8 @@ interface Props {
   onEdit: (t: Task) => void;
   /** 新建任务：象限隐含 priority + important 预设 */
   onNew: (preset: { priority: TaskPriority; important: boolean }) => void;
+  /** 嵌入桌面待办窗时撑满可用高度，四个象限各自内部垂直滚动 */
+  fillHeight?: boolean;
 }
 
 type Quadrant = 1 | 2 | 3 | 4;
@@ -38,7 +40,7 @@ function getQuadrant(t: Task): Quadrant {
   return 4;
 }
 
-export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew }: Props) {
+export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeight }: Props) {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
   const [draggingId, setDraggingId] = useState<number | null>(null);
@@ -132,21 +134,26 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew }: Props)
   }
 
   return (
-    <div className="grid grid-cols-2 grid-rows-2 gap-3" style={{ minHeight: 540 }}>
+    <div
+      className={`grid grid-cols-2 gap-3 ${
+        fillHeight ? "grid-rows-2 h-full min-h-0 overflow-hidden" : "grid-rows-2"
+      }`}
+      style={fillHeight ? undefined : { minHeight: 540 }}
+    >
       {quads.map((q) => {
         const colTasks = activeTasks.filter((t) => getQuadrant(t) === q.key);
         const isHover = hoverQ === q.key;
         return (
           <div
             key={q.key}
-            className="rounded-lg border flex flex-col kb-surface-tint"
+            className="rounded-lg border flex flex-col min-h-0 overflow-hidden kb-surface-tint"
             style={{
               background: q.bg,
               // 见 KanbanView 同处注释：保留象限语义色，只稀释不透明度
               ["--kb-tint" as string]: q.bg,
               borderColor: isHover ? q.color : q.border,
               borderWidth: isHover ? 1.5 : 1,
-              minHeight: 260,
+              minHeight: fillHeight ? 0 : 260,
             }}
             onDragOver={(e) => {
               e.preventDefault();
@@ -157,7 +164,7 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew }: Props)
             onDrop={(e) => handleDrop(e, q)}
           >
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3 py-2 flex-shrink-0"
               style={{ borderBottom: `1px solid ${q.border}` }}
             >
               <div className="flex items-center gap-1.5 text-xs font-semibold">
@@ -203,7 +210,7 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew }: Props)
                 <Plus size={14} />
               </button>
             </div>
-            <div className="p-2 flex flex-col gap-2 overflow-y-auto flex-1">
+            <div className="p-2 flex flex-col gap-2 overflow-y-auto flex-1 min-h-0">
               {colTasks.length === 0 ? (
                 <div
                   className="flex items-center justify-center py-6 text-[11px] rounded border border-dashed"

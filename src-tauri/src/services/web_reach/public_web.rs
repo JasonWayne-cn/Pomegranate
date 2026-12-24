@@ -54,9 +54,16 @@ fn readable(title: &str, text: &str) -> bool {
         "prove your humanity",
     ];
     if WALL_TITLES.iter().any(|wall| {
-        title_low == *wall
-            || title_low.starts_with(&format!("{wall} -"))
-            || title_low.starts_with(&format!("{wall} |"))
+        if !title_low.starts_with(wall) {
+            return false;
+        }
+        let rest = title_low[wall.len()..].trim_start();
+        rest.is_empty()
+            || rest
+                .chars()
+                .next()
+                .map(|c| matches!(c, '.' | '-' | '|' | '·' | ':' | '…'))
+                .unwrap_or(true)
     }) {
         return false;
     }

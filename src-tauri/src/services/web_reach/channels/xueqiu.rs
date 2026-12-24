@@ -109,7 +109,7 @@ fn extract_quoted(body: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-fn parse_quote_body(body: &str, _symbol: &str) -> Result<Vec<ReachItem>, ReachError> {
+fn parse_quote_body(body: &str, tencent_code_str: &str) -> Result<Vec<ReachItem>, ReachError> {
     let inner = extract_quoted(body)
         .ok_or_else(|| ReachError::new(ErrorCode::NotFound, "未找到该股票行情"))?;
     if inner.matches('~').count() < 34 {
@@ -121,7 +121,7 @@ fn parse_quote_body(body: &str, _symbol: &str) -> Result<Vec<ReachItem>, ReachEr
     let f: Vec<&str> = inner.split('~').collect();
     let get = |idx: usize| f.get(idx).copied().unwrap_or("");
     let code = get(2);
-    let market: String = code.chars().take(2).collect();
+    let market: String = tencent_code_str.chars().take(2).collect();
     let xq = xueqiu_symbol(&market, code);
     let name = get(1);
     let current = get(3);
@@ -217,7 +217,7 @@ pub async fn run(
             let code = tencent_code(&symbol)?;
             let bytes = get_quote_bytes(&format!("/q={code}"), timeout).await?;
             let body = decode_gbk(&bytes);
-            parse_quote_body(&body, &symbol)
+            parse_quote_body(&body, &code)
         }
         "search" => {
             let query = arg_str(args, "query")?;
@@ -283,7 +283,7 @@ mod tests {
         fields[33] = "1510.00";
         fields[34] = "1480.00";
         let body = format!("v_sh600519=\"{}\";", fields.join("~"));
-        let items = parse_quote_body(&body, "SH600519").unwrap();
+        let items = parse_quote_body(&body, "sh600519").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title.as_deref(), Some("贵州茅台 (SH600519)"));
         assert_eq!(items[0].url.as_deref(), Some("https://xueqiu.com/S/SH600519"));

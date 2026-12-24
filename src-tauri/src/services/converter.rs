@@ -284,10 +284,19 @@ fn run_vbs(script: &str) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("kb_com_vbs_{}", nanos));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败: {}", e))?;
     let path = dir.join("run.vbs");
-    std::fs::write(&path, script.as_bytes()).map_err(|e| format!("写 VBS 脚本失败: {}", e))?;
+    // 必须写 UTF-16LE + BOM：中文 Windows 的 cscript 对无 BOM 文件按 ANSI(GBK) 读，
+    // 含中文 / `★` 的路径会被解成乱码，Word/WPS 收到坏路径后 Open 直接失败。
+    let mut bytes = Vec::with_capacity(script.len() * 2 + 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("写 VBS 脚本失败: {}", e))?;
 
     let mut cmd = Command::new("cscript");
-    cmd.args(["//nologo", "//B", &path.to_string_lossy()]);
+    // 不加 `//B`：批处理模式会吞掉 WScript.Echo 输出，失败时看不到 HRESULT/原因。
+    // cscript 是控制台宿主，配合 CREATE_NO_WINDOW 不会弹窗。
+    cmd.args(["//nologo", &path.to_string_lossy()]);
     add_no_window(&mut cmd);
     let output = cmd.output();
     let _ = std::fs::remove_dir_all(&dir);

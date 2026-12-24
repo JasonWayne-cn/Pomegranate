@@ -32,6 +32,7 @@ interface OfficeTopBarProps {
 }
 
 function saveStateTag(session: OfficeSessionMeta): { text: string; color: string } {
+  if (session.format === "doc") return { text: "格式不支持", color: "warning" };
   if (session.status === "loading") return { text: "打开中", color: "processing" };
   if (session.status === "error") return { text: "打开失败", color: "error" };
   if (session.saving) return { text: "保存中", color: "processing" };

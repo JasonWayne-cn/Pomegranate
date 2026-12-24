@@ -16,6 +16,7 @@ describe("formatOf", () => {
     expect(formatOf("c.xlsx")).toBe("xlsx");
     expect(formatOf("d.XLSM")).toBe("xlsx");
     expect(formatOf("e.pdf")).toBe("pdf");
+    expect(formatOf("f.doc")).toBe("doc");
   });
 
   it("拒绝不支持的类型", () => {
@@ -41,6 +42,7 @@ describe("路径工具", () => {
     expect(isEditable("docx")).toBe(true);
     expect(isEditable("xlsx")).toBe(true);
     expect(isEditable("pdf")).toBe(false);
+    expect(isEditable("doc")).toBe(false);
   });
 });
 
@@ -52,6 +54,7 @@ describe("officePathForSource", () => {
     expect(decodeURIComponent(pdf!)).toContain("a.pdf");
     expect(officePathForSource("C:\\docs\\a.docx")).toMatch(/^\/office\?/);
     expect(officePathForSource("C:\\docs\\a.xlsx")).toMatch(/^\/office\?/);
+    expect(officePathForSource("C:\\docs\\a.doc")).toMatch(/^\/office\?/);
   });
 
   it("普通文本与空路径返回 null", () => {

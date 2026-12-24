@@ -38,13 +38,17 @@ impl DocExtractService {
         match ext.as_str() {
             "docx" | "docm" => Self::extract_docx_text(path),
             "doc" => {
-                let temp_dir =
-                    std::env::temp_dir().join(format!("kb_mount_doc_{}", std::process::id()));
+                // 每次转换用独立目录：并发抽取多个 .doc 时共用 pid 目录会互相覆盖/删除。
+                let temp_dir = std::env::temp_dir().join(format!(
+                    "kb_mount_doc_{}_{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ));
                 std::fs::create_dir_all(&temp_dir)?;
                 let docx = crate::services::converter::convert_doc_to_docx(path, &temp_dir)?;
                 let text = Self::extract_docx_text(&docx);
                 let _ = std::fs::remove_file(&docx);
-                let _ = std::fs::remove_dir(&temp_dir);
+                let _ = std::fs::remove_dir_all(&temp_dir);
                 text
             }
             _ => Err(AppError::InvalidInput(format!(
@@ -64,13 +68,16 @@ impl DocExtractService {
         match ext.as_str() {
             "docx" | "docm" => Self::extract_docx_images(path),
             "doc" => {
-                let temp_dir =
-                    std::env::temp_dir().join(format!("kb_mount_doc_img_{}", std::process::id()));
+                let temp_dir = std::env::temp_dir().join(format!(
+                    "kb_mount_doc_img_{}_{}",
+                    std::process::id(),
+                    uuid::Uuid::new_v4()
+                ));
                 std::fs::create_dir_all(&temp_dir)?;
                 let docx = crate::services::converter::convert_doc_to_docx(path, &temp_dir)?;
                 let result = Self::extract_docx_images(&docx);
                 let _ = std::fs::remove_file(&docx);
-                let _ = std::fs::remove_dir(&temp_dir);
+                let _ = std::fs::remove_dir_all(&temp_dir);
                 result
             }
             _ => Err(AppError::InvalidInput(format!(

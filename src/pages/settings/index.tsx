@@ -46,6 +46,7 @@ import { ExportSection } from "@/components/settings/ExportSection";
 import { AiModelsSection } from "@/components/settings/AiModelsSection";
 import { EmbeddingSection } from "@/components/settings/EmbeddingSection";
 import { WebSearchSection } from "@/components/settings/WebSearchSection";
+import { WebReachSection } from "@/components/settings/WebReachSection";
 import { AsrSection } from "@/components/settings/AsrSection";
 import { MCPServerSection } from "@/components/settings/MCPServerSection";
 import { OcrSection } from "@/components/settings/OcrSection";
@@ -674,6 +675,7 @@ function DesktopSettingsPage() {
           <AiModelsSection />
           <EmbeddingSection />
           <WebSearchSection />
+          <WebReachSection />
 
           {/* ─── 语音识别 ──────────────────────────────── */}
           <AsrSection />

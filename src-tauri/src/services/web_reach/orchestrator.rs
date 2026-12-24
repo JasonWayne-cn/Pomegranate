@@ -347,3 +347,40 @@ pub async fn execute(
         &chosen,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_error_prefers_final_then_non_setup() {
+        let final_err = ReachError::new(ErrorCode::RateLimited, "limited");
+        let broken = ReachError::new(ErrorCode::UpstreamBroken, "broken");
+        let setup = ReachError::new(ErrorCode::NeedSetup, "setup");
+        let chosen = choose_error(
+            vec![setup.clone(), broken.clone(), final_err.clone()],
+            Vec::new(),
+        );
+        assert_eq!(chosen.code, ErrorCode::RateLimited);
+        let chosen = choose_error(vec![setup.clone(), broken.clone()], Vec::new());
+        assert_eq!(chosen.code, ErrorCode::UpstreamBroken);
+        let chosen = choose_error(Vec::new(), vec![broken.clone()]);
+        assert_eq!(chosen.code, ErrorCode::UpstreamBroken);
+        let chosen = choose_error(vec![setup], Vec::new());
+        assert_eq!(chosen.code, ErrorCode::NeedSetup);
+    }
+
+    #[test]
+    fn cooldown_and_pause_state_roundtrip() {
+        let channel = "__web_reach_test_channel__";
+        assert!(cooldown_remaining(channel).is_none());
+        set_cooldown(channel, 60);
+        assert!(cooldown_remaining(channel).is_some());
+
+        let err = ReachError::new(ErrorCode::Timeout, "timeout");
+        pause_backend(channel, "search", "backend-a", &err);
+        assert!(paused_info(channel, "search", "backend-a").is_some());
+        mark_backend_healthy(channel, "search", "backend-a");
+        assert!(paused_info(channel, "search", "backend-a").is_none());
+    }
+}

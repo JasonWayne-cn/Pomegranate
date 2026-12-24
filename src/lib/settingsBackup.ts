@@ -68,6 +68,8 @@ export const PORTABLE_CONFIG_KEYS = [
   "mcp_tool_whitelist",
   // 网络检索（API Key 属于密钥，按 SECRET_CONFIG_KEYS 处理）
   "web_search_mode",
+  // 互联网渠道（Agent-Reach 零依赖原生版）总开关
+  "web_reach_enabled",
 ] as const;
 
 /** 模块设置中心统一键前缀（`module.<view>.<field>`） */

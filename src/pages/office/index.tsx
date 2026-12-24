@@ -25,10 +25,12 @@ import {
   Modal,
   Segmented,
   Select,
+  Space,
   Spin,
   Table,
   Tabs,
   message,
+  notification,
   theme as antdTheme,
 } from "antd";
 import type { InputRef } from "antd";
@@ -160,6 +162,12 @@ function normalizeFsPath(path: string): string {
   return path;
 }
 
+/** 交给系统默认应用打开前去掉 Windows 扩展路径前缀（`\\?\`，UNC 为 `\\?\UNC\`）。 */
+function shellOpenablePath(path: string): string {
+  if (path.startsWith("\\\\?\\UNC\\")) return "\\\\" + path.slice(8);
+  return path.replace(/^\\\\\?\\/, "");
+}
+
 export default function OfficeWorkspacePage() {
   const { token } = antdTheme.useToken();
   const sessions = useOfficeStore((state) => state.sessions);
@@ -182,6 +190,12 @@ export default function OfficeWorkspacePage() {
   const [pdfBaseWidth, setPdfBaseWidth] = useState(900);
   const [opening, setOpening] = useState(false);
   const [closing, setClosing] = useState<{ id: string; name: string } | null>(null);
+  /**
+   * 正在关闭最后一个会话并离开工作台。
+   * removeSession 是同步状态更新，navigate 走 React Router 的 transition，
+   * 中间会有一帧 activeMeta=null；没有这个标记就会闪现空工作台。
+   */
+  const [leaving, setLeaving] = useState(false);
   const [sheetIndex, setSheetIndex] = useState(0);
   const [docxBusy, setDocxBusy] = useState(false);
   const [xlsxBusy, setXlsxBusy] = useState(false);
@@ -223,6 +237,41 @@ export default function OfficeWorkspacePage() {
     [sessions, activeId],
   );
   const runtime = activeId ? runtimesRef.current.get(activeId) : undefined;
+
+  // 旧版 .doc：空白 Word 页 + 不支持提示（切走/卸载时收起对应通知）
+  const docNoticeId = activeSession?.format === "doc" ? activeSession.id : null;
+  const docNoticePath = activeSession?.format === "doc" ? activeSession.path : null;
+  useEffect(() => {
+    if (!docNoticeId || !docNoticePath) return;
+    const key = `office-doc-unsupported-${docNoticeId}`;
+    notification.warning({
+      key,
+      message: "不支持的文件格式",
+      description: "当前支持docx文件读取，不支持doc文件格式。",
+      duration: 0,
+      actions: (
+        <Space size={8}>
+          <Button
+            size="small"
+            style={{ background: "#1f2937", borderColor: "#1f2937", color: "#fff" }}
+            onClick={() => {
+              openPath(shellOpenablePath(docNoticePath)).catch((error) => {
+                message.error(error instanceof Error ? error.message : String(error));
+              });
+            }}
+          >
+            用系统程序打开原文件
+          </Button>
+          <Button size="small" onClick={() => notification.destroy(key)}>
+            取消
+          </Button>
+        </Space>
+      ),
+    });
+    return () => {
+      notification.destroy(key);
+    };
+  }, [docNoticeId, docNoticePath]);
 
   const handleThumbnail = useCallback(
     (slide: number, svg: string) => {
@@ -315,6 +364,7 @@ export default function OfficeWorkspacePage() {
     (id: string) => {
       setActive(id);
       activeIdRef.current = id;
+      setLeaving(false);
       const meta = useOfficeStore.getState().sessions.find((item) => item.id === id);
       const rt = runtimesRef.current.get(id);
       clientRef.current = rt?.client ?? null;
@@ -439,6 +489,22 @@ export default function OfficeWorkspacePage() {
     runtimesRef.current.set(id, rt);
     activateSession(id);
     setOpening(true);
+
+    // 旧版 .doc（OLE 二进制）不在工作台解析能力内：不读字节、不解析，
+    // 直接就绪并展示空白 Word 页；不支持提示由下方 doc 通知 effect 弹出。
+    if (format === "doc") {
+      updateSession(id, { status: "ready", readOnly: true });
+      addRecent({ path, name, format });
+      try {
+        const stat = await pptxSpikeApi.fileStat(path);
+        if (stat) saveFileFingerprint(path, stat);
+      } catch {
+        /* 指纹记录失败不影响打开 */
+      }
+      setOpening(false);
+      bump();
+      return;
+    }
 
     try {
       if (format === "pptx" || format === "docx") {
@@ -804,9 +870,10 @@ export default function OfficeWorkspacePage() {
 
   const closeSession = useCallback(
     (id: string) => {
-      const closingMeta = useOfficeStore
-        .getState()
-        .sessions.find((item) => item.id === id);
+      const stateBefore = useOfficeStore.getState();
+      const closingMeta = stateBefore.sessions.find((item) => item.id === id);
+      const wasActive = stateBefore.activeId === id;
+      const hasRemaining = stateBefore.sessions.some((item) => item.id !== id);
       const viewing =
         !!closingMeta &&
         normalizeFsPath(searchParams.get("path") ?? "") === closingMeta.path;
@@ -814,10 +881,16 @@ export default function OfficeWorkspacePage() {
       const rt = runtimesRef.current.get(id);
       rt?.client.terminate();
       runtimesRef.current.delete(id);
+
+      // 关闭当前唯一会话且要离开工作台：先立起 leaving，避免 removeSession 到
+      // navigate 提交之间的那一帧渲染出空工作台。
+      if (wasActive && !hasRemaining && viewing) setLeaving(true);
+
       removeSession(id);
       const nextId = useOfficeStore.getState().activeId;
       if (nextId) {
-        activateSession(nextId);
+        // 仅当关掉的是当前会话时才切换激活；关闭非活跃标签不应 reset 当前文档。
+        if (wasActive) activateSession(nextId);
       } else {
         activeIdRef.current = null;
         clientRef.current = null;
@@ -997,7 +1070,7 @@ export default function OfficeWorkspacePage() {
   }, [docxHistory, editor, requestClose, saveSession, xlsxHistory]);
 
   function externalOpen(meta: OfficeSessionMeta) {
-    openPath(meta.path).catch((error) => {
+    openPath(shellOpenablePath(meta.path)).catch((error) => {
       message.error(error instanceof Error ? error.message : String(error));
     });
   }
@@ -1213,7 +1286,7 @@ export default function OfficeWorkspacePage() {
                     重试
                   </Button>
                   <a onClick={() => externalOpen(activeMeta)}>用系统默认程序打开</a>
-                  <a onClick={() => removeSession(activeMeta.id)}>关闭标签</a>
+                  <a onClick={() => closeSession(activeMeta.id)}>关闭标签</a>
                 </div>
               </div>
             }
@@ -1285,6 +1358,26 @@ export default function OfficeWorkspacePage() {
             onTransform={(node, box) => void editor.commitTransform(node, box)}
             onRotation={(node, rotDeg) => void editor.commitRotation(node, rotDeg)}
           />
+        </div>
+      );
+    }
+
+    if (activeMeta.format === "doc") {
+      // 旧版 .doc 无法解析：展示一张空白 Word 页（纸张样式与 docx 预览一致）
+      return (
+        <div className="min-h-0 flex-1 overflow-auto bg-gray-100 p-4">
+          <div style={{ zoom: zoom / 100 }}>
+            <div
+              style={{
+                width: 820,
+                minHeight: 1120,
+                margin: "0 auto",
+                background: "#fff",
+                boxShadow: "0 1px 4px rgba(0,0,0,.1)",
+                boxSizing: "border-box",
+              }}
+            />
+          </div>
         </div>
       );
     }
@@ -1884,6 +1977,12 @@ export default function OfficeWorkspacePage() {
     );
   }
 
+  // 关闭最后一个会话、等待 navigate 提交期间不渲染空工作台（见 closeSession）
+  if (leaving && !activeMeta) return null;
+
+  const openPathParam = searchParams.get("path") ?? "";
+  const openingFromUrl = !activeMeta && !!formatOf(openPathParam);
+
   return (
     <div className="flex h-full min-h-0 flex-col" style={{ background: token.colorBgLayout }}>
       <OfficeTopBar
@@ -1954,25 +2053,32 @@ export default function OfficeWorkspacePage() {
       )}
 
       {!activeMeta ? (
-        <div className="min-h-0 flex-1">
-          <OfficeEmptyState
-            recent={recent}
-            busy={opening}
-            onOpen={() => void openDocument()}
-            onOpenRecent={(path) => void openDocument(path)}
-            onRemoveRecent={removeRecent}
-            onClearRecent={clearRecent}
-            restorable={
-              restorable
-                ? {
-                    count: restorable.paths.length,
-                    onRestore: () => void restoreLastSession(),
-                    onDismiss: () => setRestorable(null),
-                  }
-                : null
-            }
-          />
-        </div>
+        openingFromUrl ? (
+          // 带 path 进入的首帧：会话尚未创建，显示加载态而不是空工作台
+          <div className="flex min-h-0 flex-1 items-center justify-center">
+            <Spin tip="正在打开文档…" />
+          </div>
+        ) : (
+          <div className="min-h-0 flex-1">
+            <OfficeEmptyState
+              recent={recent}
+              busy={opening}
+              onOpen={() => void openDocument()}
+              onOpenRecent={(path) => void openDocument(path)}
+              onRemoveRecent={removeRecent}
+              onClearRecent={clearRecent}
+              restorable={
+                restorable
+                  ? {
+                      count: restorable.paths.length,
+                      onRestore: () => void restoreLastSession(),
+                      onDismiss: () => setRestorable(null),
+                    }
+                  : null
+              }
+            />
+          </div>
+        )
       ) : (
         <>
           <div className="flex min-h-0 flex-1 flex-col">{renderContent()}</div>

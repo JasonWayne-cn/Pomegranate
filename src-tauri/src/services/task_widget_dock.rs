@@ -2,11 +2,11 @@
 //! 开启时窗口层级会被强制置顶（见 task_widget::effective_layer），否则缩在边缘时会被前台应用盖住。
 //!
 //! 行为：
-//! - 把便签拖到屏幕 左 / 右 / 上 边缘（离边缘 ≤ `SNAP_LOGICAL`）松手 → 贴齐边缘，进入贴边状态
+//! - 选中的边由配置固定（`edge_side`）：窗口始终吸附在选中的那条边（另一方向夹在工作区内）
 //! - 鼠标离开便签超过 `HIDE_DELAY` → 缩进屏幕外，只露 `STRIP_LOGICAL` 宽的一条
-//! - 鼠标碰到露出的那条 → 立即滑出；拖离边缘 → 退出贴边状态
+//! - 鼠标碰到露在屏幕内的那条 → 立即滑出；窗口被外部逻辑（自动调整大小等）挪动时，
+//!   每一拍按当前尺寸/位置纠回收起状态，不会停在外面也不误触发滑出
 //! - 便签里正在输入 / 开着设置面板（前端报 busy）时不收起，免得打字打到一半窗口跑了
-//! - 边缘外侧还有别的显示器时不算「屏幕边缘」（否则会缩到相邻屏幕上），下边缘是任务栏也不做
 //!
 //! ## 为什么在 Rust 侧轮询而不是前端
 //! 便签缩进屏幕外后大半个窗口不可见，WebView2 / WKWebView 会按「被遮挡」节流定时器和鼠标事件，
@@ -153,6 +153,24 @@ fn grow(r: IRect, m: i32) -> IRect {
     (r.0 - m, r.1 - m, r.2 + 2 * m, r.3 + 2 * m)
 }
 
+fn strip_px(scale: f64) -> i32 {
+    ((STRIP_LOGICAL * scale).round() as i32).max(2)
+}
+
+/// 收起后真正露在屏幕（工作区）内的那一条（物理像素）。
+/// 只看这一条：窗口伸到任务栏 / 屏幕外 / 相邻显示器里的部分不算「碰到」，
+/// 否则鼠标在任务栏或别的屏上也会把窗口呼出来。
+pub fn strip_rect(edge: Edge, win: IRect, work: IRect, strip: i32) -> IRect {
+    let (wx, wy, ww, wh) = win;
+    let (ax, ay, aw, ah) = work;
+    match edge {
+        Edge::Left => (ax, wy, strip, wh),
+        Edge::Right => (ax + aw - strip, wy, strip, wh),
+        Edge::Top => (wx, ay, ww, strip),
+        Edge::Bottom => (wx, ay + ah - strip, ww, strip),
+    }
+}
+
 // ─── 状态 ───────────────────────────────────────
 
 #[derive(Debug)]
@@ -246,6 +264,23 @@ pub fn shown_pos_if_hidden(id: i64) -> Option<(f64, f64)> {
                 d.shown_at.1 as f64 / d.scale,
             )
         })
+    })
+}
+
+/// 窗口被外部逻辑（自动调整大小 / 满高）改了尺寸后调用：若当前正收起，
+/// 按新矩形重算展开 / 收起位置并返回应保持的收起位置（物理像素）；
+/// 返回 None 表示未启用贴边或处于展开状态，由调用方按普通窗口处理（夹回工作区）。
+pub fn reflow_hidden(id: i64, win: IRect) -> Option<(i32, i32)> {
+    with_docks(|m| {
+        let d = m.get_mut(&id)?;
+        let side = d.side?;
+        if !d.hidden {
+            return None;
+        }
+        d.shown_at = shown_pos(side, win, d.work);
+        d.outside_since = None;
+        d.ignore_until = Instant::now() + IGNORE_AFTER_SET;
+        Some(hidden_pos(side, win, d.work, strip_px(d.scale)))
     })
 }
 
@@ -368,14 +403,23 @@ fn tick(app: &AppHandle) -> bool {
             if now < d.ignore_until {
                 return None;
             }
+            let strip = strip_px(scale);
             if d.hidden {
-                // 碰到露出的那条（放宽 1px，屏幕最边上那列也算）→ 滑出
-                if contains(grow(s.rect, 1), cx, cy) {
-                    let to = d.shown_at;
+                // 按当前矩形重算展开 / 收起位置：尺寸可能变了（自动调整大小等），
+                // 或者窗口被外部逻辑挪回了屏幕内，统一在这里校正回收起状态
+                let shown = shown_pos(side, s.rect, work);
+                d.shown_at = shown;
+                let want = hidden_pos(side, s.rect, work, strip);
+                if want != (s.rect.0, s.rect.1) {
+                    d.ignore_until = now + IGNORE_AFTER_SET;
+                    return Some(Action::Move(s.win.clone(), want));
+                }
+                // 只认露在屏幕内的那一条 → 滑出
+                if contains(strip_rect(side, s.rect, work, strip), cx, cy) {
                     d.hidden = false;
                     d.outside_since = None;
                     d.ignore_until = now + IGNORE_AFTER_SET;
-                    return Some(Action::Move(s.win.clone(), to));
+                    return Some(Action::Move(s.win.clone(), shown));
                 }
                 return None;
             }
@@ -398,7 +442,6 @@ fn tick(app: &AppHandle) -> bool {
             if now - since < HIDE_DELAY {
                 return None;
             }
-            let strip = ((STRIP_LOGICAL * d.scale).round() as i32).max(2);
             let to = hidden_pos(side, s.rect, work, strip);
             d.shown_at = (s.rect.0, s.rect.1);
             d.hidden = true;
@@ -480,6 +523,29 @@ mod tests {
         let win = (1700, 500, 300, 380);
         assert_eq!(shown_pos(Edge::Bottom, win, WORK), (1620, 660));
         assert_eq!(hidden_pos(Edge::Bottom, win, WORK, 5), (1620, 1035));
+    }
+
+    #[test]
+    fn hidden_hover_only_matches_visible_strip() {
+        // 左侧收起：窗口伸到屏幕外，只有贴边 5px 算碰到
+        let hidden = (-295, 100, 300, 380);
+        let strip = strip_rect(Edge::Left, hidden, WORK, 5);
+        assert_eq!(strip, (0, 100, 5, 380));
+        assert!(contains(strip, 2, 200));
+        assert!(!contains(strip, 100, 200), "桌面中间不算");
+        // 右侧收起
+        let hidden = (1915, 100, 300, 380);
+        let strip = strip_rect(Edge::Right, hidden, WORK, 5);
+        assert_eq!(strip, (1915, 100, 5, 380));
+        assert!(contains(strip, 1916, 200));
+        assert!(!contains(strip, 1916 + 5, 200));
+        // 下侧收起：伸到任务栏 / 屏幕外的部分不算
+        let hidden = (700, 1035, 300, 380);
+        let strip = strip_rect(Edge::Bottom, hidden, WORK, 5);
+        assert_eq!(strip, (700, 1035, 300, 5));
+        assert!(!contains(strip, 800, 1050), "任务栏上不算");
+        assert!(!contains(strip, 800, 1100), "屏幕外不算");
+        assert!(contains(strip, 800, 1037));
     }
 
     #[test]

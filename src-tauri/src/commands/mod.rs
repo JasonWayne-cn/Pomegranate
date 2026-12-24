@@ -9,6 +9,7 @@ pub mod attachment;
 pub mod cards;
 pub mod claude_agent;
 pub mod config;
+pub mod web_reach;
 pub mod control;
 pub mod daily;
 pub mod data_dir;

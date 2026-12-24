@@ -243,6 +243,14 @@ pub async fn run_turn(
                 name != "web_search" && name != "web_fetch"
             });
         }
+        // 互联网渠道总开关未开启时不暴露 web_reach / list_web_channels，
+        // 避免模型反复调用只拿到"未启用"错误（dispatch 侧仍会二次校验）。
+        if !crate::services::web_reach::is_enabled(db) {
+            tool_schemas.retain(|schema| {
+                let name = schema["function"]["name"].as_str().unwrap_or("");
+                name != "web_reach" && name != "list_web_channels"
+            });
+        }
         // 计划模式未开启时不暴露 exit_plan_mode（update_plan 始终可用）
         if !conv.agent_plan_mode {
             tool_schemas.retain(|schema| {
@@ -468,7 +476,7 @@ pub async fn run_turn(
                 })
                 .to_string(),
             );
-            // 证据计数：检索/读取类工具调用
+            // 证据计数：检索/读取类工具调用（web_reach 在拿到成功结果后再计入）
             for tc in &tool_calls {
                 if matches!(
                     tc.name.as_str(),
@@ -528,7 +536,7 @@ pub async fn run_turn(
             let app_state = app
                 .try_state::<AppState>()
                 .ok_or_else(|| AppError::Custom("AppState 未就绪".into()))?;
-            let mut results: Vec<(String, String, u64)> = futures::future::join_all(
+            let mut results: Vec<(String, String, u64, bool)> = futures::future::join_all(
                 tool_calls.iter().map(|tc| async {
                     let started = std::time::Instant::now();
                     // 未知工具（不在注册表中）直接拒绝，不进入 dispatch
@@ -540,6 +548,7 @@ pub async fn run_turn(
                             ),
                             "error".to_string(),
                             started.elapsed().as_millis() as u64,
+                            false,
                         );
                     }
                     // 请用户确认导入本地文件夹：挂起等用户确认（不走 dispatch，需响应停止信号）
@@ -558,11 +567,13 @@ pub async fn run_turn(
                                 text,
                                 "ok".to_string(),
                                 started.elapsed().as_millis() as u64,
+                                false,
                             ),
                             Err(e) => (
                                 format!("导入请求未执行: {}。请向用户说明情况。", e),
                                 "error".to_string(),
                                 started.elapsed().as_millis() as u64,
+                                false,
                             ),
                         };
                     }
@@ -574,9 +585,10 @@ pub async fn run_turn(
                             .unwrap_or(false);
                         if has_done {
                             return (
-                                "退出计划模式被拒绝：计划中存在标记为 done 的步骤，但本轮没有任何检索/读取证据（search_notes / get_note / find_related / web_search / web_fetch）。请先实际执行并验证步骤，再退出计划模式。".to_string(),
+                                "退出计划模式被拒绝：计划中存在标记为 done 的步骤，但本轮没有任何检索/读取证据（search_notes / get_note / find_related / web_search / web_fetch / web_reach）。请先实际执行并验证步骤，再退出计划模式。".to_string(),
                                 "error".to_string(),
                                 started.elapsed().as_millis() as u64,
+                                false,
                             );
                         }
                     }
@@ -601,6 +613,7 @@ pub async fn run_turn(
                             ),
                             "error".to_string(),
                             started.elapsed().as_millis() as u64,
+                            false,
                         );
                     }
 
@@ -613,22 +626,29 @@ pub async fn run_turn(
                         dispatch_limit,
                         conversation_id,
                     );
-                    let (result, status) = match tokio::time::timeout(
+                    let (result, status, evidence_ok) = match tokio::time::timeout(
                         std::time::Duration::from_secs(tool_timeout_secs),
                         fut,
                     )
                     .await
                     {
-                        Ok(Ok(r)) => (
-                            crate::services::ai_tool_pipeline::post_execute(&ctx, &r).await,
-                            "ok".to_string(),
-                        ),
+                        Ok(Ok(r)) => {
+                            // web_reach 仅在实际拿到非空 items 时算作检索/读取证据
+                            let evidence =
+                                tc.name == "web_reach" && web_reach_result_has_items(&r);
+                            (
+                                crate::services::ai_tool_pipeline::post_execute(&ctx, &r).await,
+                                "ok".to_string(),
+                                evidence,
+                            )
+                        }
                         Ok(Err(e)) => (
                             format!(
                                 "工具 `{}` 调用失败: {}。请基于其他工具的结果或常识继续回答用户。",
                                 tc.name, e
                             ),
                             "error".to_string(),
+                            false,
                         ),
                         Err(_) => (
                             format!(
@@ -636,9 +656,15 @@ pub async fn run_turn(
                                 tc.name, tool_timeout_secs
                             ),
                             "error".to_string(),
+                            false,
                         ),
                     };
-                    (result, status, started.elapsed().as_millis() as u64)
+                    (
+                        result,
+                        status,
+                        started.elapsed().as_millis() as u64,
+                        evidence_ok,
+                    )
                 }),
             )
             .await;
@@ -646,18 +672,23 @@ pub async fn run_turn(
             // 多工具结果总预算：溢写后仍可能叠加超限，再按比例裁剪
             {
                 let mut texts: Vec<String> =
-                    results.iter().map(|(r, _, _)| r.clone()).collect();
+                    results.iter().map(|(r, _, _, _)| r.clone()).collect();
                 crate::services::ai_compaction::trim_results_for_total(
                     &mut texts,
                     tool_result_budget,
                 );
-                for ((result, _, _), trimmed) in results.iter_mut().zip(texts) {
+                for ((result, _, _, _), trimmed) in results.iter_mut().zip(texts) {
                     *result = trimmed;
                 }
             }
 
             // 按 tool_calls 原始顺序回注结果，保持 tool_call_id 顺序稳定
-            for (tc, (result_text, status, duration_ms)) in tool_calls.iter().zip(results) {
+            for (tc, (result_text, status, duration_ms, evidence_ok)) in
+                tool_calls.iter().zip(results)
+            {
+                if evidence_ok {
+                    evidence_calls += 1;
+                }
                 let sc = SkillCall {
                     id: tc.id.clone(),
                     name: tc.name.clone(),
@@ -814,4 +845,22 @@ pub async fn run_turn(
         .await;
         let _ = app.emit("ai:done", conversation_id);
         Ok(())
+}
+
+/// web_reach 工具结果是否成功且拿到了非空 items（用于交付证据门计数）。
+fn web_reach_result_has_items(result: &str) -> bool {
+    match serde_json::from_str::<Value>(result) {
+        Ok(value) => {
+            value.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                && value
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|items| !items.is_empty())
+                    .unwrap_or(false)
+        }
+        // 结果过长被截断时 JSON 可能不完整；信封字段顺序固定，用前缀特征兜底
+        Err(_) => {
+            result.contains("\"ok\":true") && result.contains("\"items\":[{")
+        }
+    }
 }

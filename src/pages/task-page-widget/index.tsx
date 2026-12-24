@@ -172,10 +172,15 @@ export default function TaskPageWidget() {
           project: null,
           archive: null,
           keyword: "",
-          viewMode: "list",
+          viewMode: "quadrant",
         };
         setWidget(w);
-        setViewMode(page.viewMode ?? "list");
+        // 标题栏只提供 四象限 / 日历 / 甘特图；旧的「列表 / 看板」配置回退到四象限
+        setViewMode(
+          page.viewMode === "calendar" || page.viewMode === "gantt"
+            ? page.viewMode
+            : "quadrant",
+        );
         setKeyword(page.keyword ?? "");
         const hasTaskParams = [
           "taskFilter",
@@ -251,17 +256,55 @@ export default function TaskPageWidget() {
     };
   }, [id]);
 
-  // 正在输入 / 操作表单时告诉 Rust：贴边状态下先别自动收起
+  // 正在输入 / 开着设置面板时告诉 Rust：贴边状态下先别自动收起。
+  // 只把「文本类输入」算作 busy（勾选框 / 按钮不算）；WebView2 里窗口失去系统焦点时
+  // 不会给已聚焦元素派发 focusout，所以窗口 blur 时必须主动清除，
+  // 否则点过一次输入框后 busy 会卡在 true，窗口从此不再自动隐藏。
+  const [editingFocused, setEditingFocused] = useState(false);
   useEffect(() => {
     if (!Number.isFinite(id)) return;
-    const onFocus = () => taskWidgetApi.setDockBusy(id, true).catch(() => {});
-    const onBlur = () => taskWidgetApi.setDockBusy(id, false).catch(() => {});
-    document.addEventListener("focusin", onFocus);
-    document.addEventListener("focusout", onBlur);
+    const TEXT_INPUT_TYPES = new Set([
+      "text",
+      "search",
+      "email",
+      "url",
+      "tel",
+      "password",
+      "number",
+      "date",
+      "datetime-local",
+      "month",
+      "time",
+      "week",
+    ]);
+    const isTextEditing = (el: Element | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      if (el.isContentEditable) return true;
+      if (el.tagName === "TEXTAREA") return true;
+      if (el.tagName === "INPUT") {
+        const type = (el as HTMLInputElement).type;
+        return type === "" || TEXT_INPUT_TYPES.has(type);
+      }
+      return false;
+    };
+    let timer: number | undefined;
+    const sync = () => setEditingFocused(isTextEditing(document.activeElement));
+    const deferSync = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(sync, 0);
+    };
+    const clear = () => setEditingFocused(false);
+    document.addEventListener("focusin", sync);
+    document.addEventListener("focusout", deferSync);
+    window.addEventListener("focus", sync);
+    window.addEventListener("blur", clear);
     return () => {
-      document.removeEventListener("focusin", onFocus);
-      document.removeEventListener("focusout", onBlur);
-      taskWidgetApi.setDockBusy(id, false).catch(() => {});
+      window.clearTimeout(timer);
+      document.removeEventListener("focusin", sync);
+      document.removeEventListener("focusout", deferSync);
+      window.removeEventListener("focus", sync);
+      window.removeEventListener("blur", clear);
+      setEditingFocused(false);
     };
   }, [id]);
 
@@ -439,11 +482,11 @@ export default function TaskPageWidget() {
     };
   }, [widget?.fullHeight, urlReady, id]);
 
-  // 设置面板打开时不让贴边隐藏把窗口收起
+  // 设置面板打开 / 正在输入时不让贴边隐藏把窗口收起（统一由一处上报，避免两处互相覆盖）
   useEffect(() => {
     if (!Number.isFinite(id)) return;
-    taskWidgetApi.setDockBusy(id, settingsOpen).catch(() => {});
-  }, [id, settingsOpen]);
+    taskWidgetApi.setDockBusy(id, settingsOpen || editingFocused).catch(() => {});
+  }, [id, settingsOpen, editingFocused]);
 
   /** 乐观更新窗口设置（层级 / 贴边隐藏 / 透明度），失败回滚 */
   async function patchWidget(p: TaskWidgetPatch) {
@@ -641,7 +684,16 @@ export default function TaskPageWidget() {
           userSelect: "none",
         }}
       >
-        <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center" }}>
+        <div
+          style={{
+            flex: 1,
+            minWidth: 0,
+            display: "flex",
+            alignItems: "center",
+            // 与右侧视图切换栏保持至少 0.5cm 间距（标题栏本身还有 gap: 4）
+            marginRight: "0.5cm",
+          }}
+        >
           <Input
             size="small"
             variant="borderless"
@@ -658,8 +710,6 @@ export default function TaskPageWidget() {
           value={viewMode}
           onChange={(v) => setViewMode(v as TaskWidgetViewMode)}
           options={[
-            { label: "列表", value: "list" },
-            { label: "看板", value: "kanban" },
             { label: "四象限", value: "quadrant" },
             { label: "日历", value: "calendar" },
             { label: "甘特图", value: "gantt" },

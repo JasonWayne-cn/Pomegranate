@@ -16,7 +16,7 @@ use super::super::model::{
 };
 use super::super::util::{extract_balanced_json, field_str, truncate_chars};
 
-const SITE_HOSTS: [&str; 1] = ["youtube.com"];
+const SITE_HOSTS: [&str; 2] = ["youtube.com", "youtu.be"];
 const PAGE_HOSTS: [&str; 2] = ["www.youtube.com", "youtube.com"];
 const CAPTION_HOSTS: [&str; 3] = ["youtube.com", "video.google.com", "googlevideo.com"];
 const MAX_HTML_BYTES: usize = 10 * 1024 * 1024;

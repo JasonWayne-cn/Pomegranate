@@ -78,16 +78,20 @@ fn bv_regex() -> &'static Regex {
 /// 从 BV 号 / 视频链接得到规范视频页 URL（同步；短链由调用方直接走网页抓取）。
 pub(crate) fn video_url(target: &str) -> Result<String, ReachError> {
     let t = target.trim();
+    let is_url = t.starts_with("http://") || t.starts_with("https://");
+    if is_url {
+        if !host_matches_url(t, &ALL_HOSTS) {
+            return Err(ReachError::bad_input(
+                "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
+            ));
+        }
+        if let Some(m) = bv_regex().find(t) {
+            return Ok(format!("https://www.bilibili.com/video/{}", m.as_str()));
+        }
+        return Ok(t.to_string());
+    }
     if let Some(m) = bv_regex().find(t) {
         return Ok(format!("https://www.bilibili.com/video/{}", m.as_str()));
-    }
-    if t.starts_with("http://") || t.starts_with("https://") {
-        if host_matches_url(t, &ALL_HOSTS) {
-            return Ok(t.to_string());
-        }
-        return Err(ReachError::bad_input(
-            "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
-        ));
     }
     Err(ReachError::bad_input(
         "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
@@ -96,10 +100,13 @@ pub(crate) fn video_url(target: &str) -> Result<String, ReachError> {
 
 async fn resolve_bvid(target: &str, timeout: Duration) -> Result<String, ReachError> {
     let t = target.trim();
-    if let Some(m) = bv_regex().find(t) {
-        return Ok(m.as_str().to_string());
-    }
-    if host_matches_url(t, &ALL_HOSTS) {
+    let is_url = t.starts_with("http://") || t.starts_with("https://");
+    if is_url {
+        if !host_matches_url(t, &ALL_HOSTS) {
+            return Err(ReachError::bad_input(
+                "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
+            ));
+        }
         let final_url = if host_matches_url(t, &["b23.tv"]) {
             http::resolve_url(t, timeout, &ALL_HOSTS).await?
         } else {
@@ -108,6 +115,12 @@ async fn resolve_bvid(target: &str, timeout: Duration) -> Result<String, ReachEr
         if let Some(m) = bv_regex().find(&final_url) {
             return Ok(m.as_str().to_string());
         }
+        return Err(ReachError::bad_input(
+            "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
+        ));
+    }
+    if let Some(m) = bv_regex().find(t) {
+        return Ok(m.as_str().to_string());
     }
     Err(ReachError::bad_input(
         "target 必须是 BV 号或 bilibili.com / b23.tv 视频链接",
@@ -205,9 +218,6 @@ async fn fetch_session(timeout: Duration) -> Result<BiliSession, ReachError> {
     )
     .await
     {
-        if let Value::Object(data) = &spi {
-            let _ = data; // 结构为 {code,data:{b_3,b_4}}
-        }
         let b3 = spi.pointer("/data/b_3").and_then(Value::as_str).unwrap_or("");
         let b4 = spi.pointer("/data/b_4").and_then(Value::as_str).unwrap_or("");
         if !b3.is_empty() {
@@ -455,7 +465,7 @@ mod tests {
         );
         assert_eq!(
             video_url("https://www.bilibili.com/video/BV1GJ411x7h7?p=1").unwrap(),
-            "https://www.bilibili.com/video/BV1GJ411x7h7?p=1"
+            "https://www.bilibili.com/video/BV1GJ411x7h7"
         );
         assert!(video_url("https://evil.com/BV1GJ411x7h7").is_err());
     }

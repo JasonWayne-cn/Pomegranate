@@ -166,6 +166,7 @@ pub(crate) fn parse_target(raw: &str) -> Result<(String, String, Option<u64>), R
     let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
     let valid = |s: &str| {
         !s.is_empty()
+            && s.chars().any(|c| c.is_ascii_alphanumeric())
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     };

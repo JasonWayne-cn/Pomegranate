@@ -67,10 +67,6 @@ pub fn decode_gbk(bytes: &[u8]) -> String {
     encoding_rs::GBK.decode(bytes).0.into_owned()
 }
 
-pub fn decode_utf8_lossy(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 /// 截断到最多 `max_chars` 个字符（按 Unicode 标量，避免切坏中文）。
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {

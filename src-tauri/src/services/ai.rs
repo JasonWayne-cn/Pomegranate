@@ -1960,10 +1960,13 @@ impl AiService {
         // 未完成任务；按需过滤出"昨日未完成 + 过期"
         let unfinished = db.list_tasks(TaskQuery {
             status: Some(0),
+            statuses: None,
             keyword: None,
             priority: None,
             tag_id: None,
+            tag_ids: None,
             project_id: None,
+            project_ids: None,
             untagged: None,
             day: None,
             include_overdue: None,

@@ -539,7 +539,9 @@ export function DesktopTasksPage({
   }, [searchParams]);
 
   const loadTasks = useCallback(async () => {
-    setLoading(true);
+    // 嵌入 / 桌面窗模式用静默刷新：保留当前列表，避免窗口获焦 / 轮询 / tasks:changed
+    // 重拉数据时整个内容被 Spin（忙等待图标）替换闪一下
+    if (!embedded) setLoading(true);
     try {
       // 数据范围策略：
       //   · 日历视图：拉全部（含已完成），让用户回顾历史完成情况；CalendarView 内部把
@@ -918,6 +920,7 @@ export function DesktopTasksPage({
       ) : viewMode === "quadrant" ? (
         <QuadrantView
           tasks={tasks}
+          fillHeight={inWidget}
           tagMap={categoryMap}
           onRefresh={loadTasks}
           onEdit={setDetailViewing}

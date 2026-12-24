@@ -735,6 +735,46 @@ pub fn save_bounds(
     })
 }
 
+/// 调整尺寸后重新摆放窗口并回写位置（物理像素口径的 work + scale）：
+/// - 贴边收起中：保持收起位置（按新尺寸重算，展开位置同步更新），不能把窗口拉回屏幕内；
+/// - 否则把超出工作区的部分夹回工作区内。
+fn settle_after_resize(
+    win: &tauri::WebviewWindow,
+    id: i64,
+    work: (i32, i32, i32, i32),
+    scale: f64,
+    data_dir: &Path,
+) -> Result<(), AppError> {
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return Ok(());
+    };
+    let rect = (pos.x, pos.y, size.width as i32, size.height as i32);
+    let target = match super::task_widget_dock::reflow_hidden(id, rect) {
+        Some(hidden) => hidden,
+        None => {
+            let (wx, wy, ww, wh) = work;
+            (
+                pos.x.min(wx + ww - rect.2).max(wx),
+                pos.y.min(wy + wh - rect.3).max(wy),
+            )
+        }
+    };
+    if target != (pos.x, pos.y) {
+        let _ = win.set_position(tauri::PhysicalPosition::new(target.0, target.1));
+    }
+    // 收起中存展开位置（reflow_hidden 已刷新），否则存实际位置
+    let (x, y) = super::task_widget_dock::shown_pos_if_hidden(id)
+        .unwrap_or((target.0 as f64 / scale, target.1 as f64 / scale));
+    save_bounds(
+        data_dir,
+        id,
+        x,
+        y,
+        size.width as f64 / scale,
+        size.height as f64 / scale,
+    )
+}
+
 /// 按内容所需逻辑尺寸自动调整窗口大小：限制在当前显示器工作区内，并尽量保持窗口可见。
 /// 返回实际应用的逻辑宽高。
 pub fn auto_size_window(
@@ -764,35 +804,18 @@ pub fn auto_size_window(
     let h = height.clamp(220.0, max_h);
     win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)))
         .map_err(|e| AppError::Custom(format!("设置窗口大小失败: {}", e)))?;
-
-    // 调整后若超出工作区边界，就贴回工作区边缘
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
-        let right = work.position.x + work.size.width as i32;
-        let bottom = work.position.y + work.size.height as i32;
-        let mut x = pos.x;
-        let mut y = pos.y;
-        if x + size.width as i32 > right {
-            x = right - size.width as i32;
-        }
-        if y + size.height as i32 > bottom {
-            y = bottom - size.height as i32;
-        }
-        x = x.max(work.position.x);
-        y = y.max(work.position.y);
-        if x != pos.x || y != pos.y {
-            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-        }
-    }
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
-        save_bounds(
-            data_dir,
-            id,
-            pos.x as f64 / scale,
-            pos.y as f64 / scale,
-            size.width as f64 / scale,
-            size.height as f64 / scale,
-        )?;
-    }
+    settle_after_resize(
+        &win,
+        id,
+        (
+            work.position.x,
+            work.position.y,
+            work.size.width as i32,
+            work.size.height as i32,
+        ),
+        scale,
+        data_dir,
+    )?;
     Ok((w, h))
 }
 
@@ -817,26 +840,18 @@ pub fn full_height_window(app: &AppHandle, data_dir: &Path, id: i64) -> Result<(
     let h = (work.size.height as f64 / scale).max(220.0);
     win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(w, h)))
         .map_err(|e| AppError::Custom(format!("设置窗口大小失败: {}", e)))?;
-
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
-        let right = work.position.x + work.size.width as i32;
-        let x = (pos.x).min(right - size.width as i32).max(work.position.x);
-        let y = work.position.y;
-        if x != pos.x || y != pos.y {
-            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
-        }
-    }
-    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
-        save_bounds(
-            data_dir,
-            id,
-            pos.x as f64 / scale,
-            pos.y as f64 / scale,
-            size.width as f64 / scale,
-            size.height as f64 / scale,
-        )?;
-    }
-    Ok(())
+    settle_after_resize(
+        &win,
+        id,
+        (
+            work.position.x,
+            work.position.y,
+            work.size.width as i32,
+            work.size.height as i32,
+        ),
+        scale,
+        data_dir,
+    )
 }
 
 /// ✕：关窗口、记下不再显示；配置保留，下次贴同一个列表时复用位置和颜色
