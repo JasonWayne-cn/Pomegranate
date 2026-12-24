@@ -69,7 +69,7 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
     },
     {
       key: 3,
-      title: "委派 / 赶做",
+      title: "委派",
       hint: "不重要 · 紧急",
       bg: token.colorPrimaryBg,
       border: token.colorPrimaryBorder,
@@ -79,7 +79,7 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
     },
     {
       key: 4,
-      title: "可删 / 延后",
+      title: "延后",
       hint: "不重要 · 不紧急",
       bg: token.colorFillSecondary,
       border: token.colorBorderSecondary,
@@ -167,9 +167,9 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
               className="flex items-center justify-between px-3 py-2 flex-shrink-0"
               style={{ borderBottom: `1px solid ${q.border}` }}
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold">
+              <div className="flex items-center gap-1.5 text-xs font-semibold min-w-0 whitespace-nowrap">
                 <span
-                  className="inline-flex items-center justify-center rounded-full text-[10px] font-bold"
+                  className="inline-flex shrink-0 items-center justify-center rounded-full text-[10px] font-bold"
                   style={{
                     width: 16,
                     height: 16,
@@ -179,15 +179,17 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
                 >
                   {q.key}
                 </span>
-                <span style={{ color: q.color }}>{q.title}</span>
+                <span className="shrink-0" style={{ color: q.color }}>
+                  {q.title}
+                </span>
                 <span
-                  className="text-[10px]"
+                  className="text-[10px] truncate min-w-0"
                   style={{ color: token.colorTextTertiary, fontWeight: 400 }}
                 >
                   · {q.hint}
                 </span>
                 <span
-                  className="text-[10px] px-1.5 py-0.5 rounded"
+                  className="shrink-0 text-[10px] px-1.5 py-0.5 rounded"
                   style={{
                     background: token.colorBgContainer,
                     color: token.colorTextSecondary,
@@ -203,9 +205,9 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
                     important: q.presetImportant,
                   })
                 }
-                className="cursor-pointer transition hover:opacity-80"
+                className="shrink-0 cursor-pointer transition hover:opacity-80"
                 style={{ color: q.color }}
-                title={`新建「${q.title}」任务`}
+                title={`新建「${q.title}」待办`}
               >
                 <Plus size={14} />
               </button>
@@ -220,8 +222,8 @@ export function QuadrantView({ tasks, tagMap, onRefresh, onEdit, onNew, fillHeig
                   }}
                 >
                   {isHover
-                    ? `松开把任务移到「${q.title}」`
-                    : "拖任务到此，或点 + 新建"}
+                    ? `松开把待办移到「${q.title}」`
+                    : "拖待办到此，或点 + 新建"}
                 </div>
               ) : (
                 colTasks.map((t) => (

@@ -95,15 +95,6 @@ export function ModuleActions() {
           flexShrink: 0,
         }}
       >
-        <span
-          aria-hidden
-          style={{
-            width: 1,
-            height: 20,
-            background: token.colorBorderSecondary,
-            margin: "0 8px",
-          }}
-        />
         <Icon size={16} style={{ color: token.colorTextSecondary }} />
         <span
           style={{

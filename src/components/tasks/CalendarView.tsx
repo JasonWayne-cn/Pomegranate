@@ -82,8 +82,8 @@ const QUADRANT_META: Record<
 > = {
   1: { label: "立即做", hint: "重要 · 紧急", colorKey: "colorError" },
   2: { label: "计划做", hint: "重要 · 不紧急", colorKey: "colorWarning" },
-  3: { label: "委派 / 赶做", hint: "不重要 · 紧急", colorKey: "colorPrimary" },
-  4: { label: "可删 / 延后", hint: "不重要 · 不紧急", colorKey: "colorTextTertiary" },
+  3: { label: "委派", hint: "不重要 · 紧急", colorKey: "colorPrimary" },
+  4: { label: "延后", hint: "不重要 · 不紧急", colorKey: "colorTextTertiary" },
 };
 
 function quadrantColor(
@@ -108,7 +108,7 @@ function withAlpha(color: string, alphaHex: string) {
 
 /**
  * 按当前配色依据解析任务的展示色。
- * - priority：四象限划分（立即做 / 计划做 / 委派·赶做 / 可删·延后）
+ * - priority：四象限划分（立即做 / 计划做 / 委派 / 延后）
  * - category：标签自定义色；无标签 / 标签表缺失时退回灰色
  */
 function resolveTaskColor(
@@ -362,7 +362,7 @@ export function CalendarView({
           </div>
         )}
         <div
-          className="flex items-center gap-3 text-[11px] flex-wrap justify-end"
+          className="flex items-center gap-2 text-[11px] flex-nowrap justify-end min-w-0 overflow-x-auto whitespace-nowrap"
           style={{ color: token.colorTextSecondary }}
         >
           <Segmented

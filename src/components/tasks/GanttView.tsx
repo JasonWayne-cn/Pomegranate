@@ -149,7 +149,7 @@ export function GanttView({ tasks, onEdit }: Props) {
         ctx.font = font;
         return ctx.measureText(text).width;
       };
-      let max = textWidth(`任务 / ${filteredTasks.length} 条`, `600 12px ${family}`) + 20;
+      let max = textWidth(`待办 / ${filteredTasks.length} 条`, `600 12px ${family}`) + 20;
       for (const t of scheduled) {
         max = Math.max(max, textWidth(t.title, `12px ${family}`) + 20);
       }
@@ -254,7 +254,7 @@ export function GanttView({ tasks, onEdit }: Props) {
                   borderRight: `1px solid ${token.colorBorderSecondary}`,
                 }}
               >
-                任务 / {filteredTasks.length} 条
+                待办 / {filteredTasks.length} 条
               </div>
               <div className="flex" style={{ minWidth: totalWidth }}>
                 {ticks.map((t, i) => (

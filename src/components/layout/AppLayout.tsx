@@ -528,9 +528,8 @@ export function AppLayout() {
           width={siderWidth}
           style={{
             borderRight: `1px solid ${token.colorBorderSecondary}`,
-            // Mac 上 titleBarStyle: "Overlay" 使系统红黄绿按钮悬浮在窗口左上角，
-            // 给 Sider 顶部留出高度避免按钮压住菜单项
-            paddingTop: IS_MAC ? 28 : 0,
+            // 顶部 Header 横跨窗口最左侧（对齐知识库 App 布局），侧栏从 Header 下方开始
+            paddingTop: 48,
           }}
         >
           <ActivityBar />
@@ -547,7 +546,7 @@ export function AppLayout() {
           className="side-panel-enter"
           style={{
             position: "absolute",
-            top: IS_MAC ? 28 : 0,
+            top: 48,
             left: ACTIVITY_BAR_WIDTH,
             width: sidePanelWidth,
             bottom: 0,
@@ -576,10 +575,10 @@ export function AppLayout() {
           title="拖动调整宽度（双击恢复默认）"
           style={{
             position: "absolute",
-            top: 0,
+            top: 48,
             left: ACTIVITY_BAR_WIDTH + sidePanelWidth - 2,
             width: 5,
-            height: "100%",
+            height: "calc(100% - 48px)",
             cursor: "col-resize",
             zIndex: 50,
             background: "transparent",
@@ -596,21 +595,46 @@ export function AppLayout() {
           // 专注模式下 SidePanel 浮层本身被隐藏，但若仍套用旧 margin 会在主区
           // 左侧留出 ~280px 空白，所以这里用 focusMode 一并清掉
           marginLeft: !focusMode && panelShown ? sidePanelWidth : 0,
+          // Header 固定横跨整个窗口，主内容列让出 48px 标题栏高度
+          paddingTop: focusMode ? 0 : 48,
           transition: "margin-left 180ms cubic-bezier(0.2, 0.8, 0.2, 1)",
         }}
       >
         {!focusMode && (
         <Header
           style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            zIndex: 60,
             padding: 0,
             height: 48,
             lineHeight: "48px",
             display: "flex",
             alignItems: "center",
             borderBottom: `1px solid ${token.colorBorderSecondary}`,
+            boxSizing: "border-box",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 4, paddingLeft: HEADER_LEFT_PADDING }}>
+          {/* 左段：品牌 + 折叠面板 + 后退/前进 + 当前模块（对齐参考 KB 标题栏布局）。
+              宽度在面板展开时跟随「活动栏 + 侧栏」，面板收起时按内容自适应（最小 250px 留拖拽空白），
+              全部走正常文档流，避免绝对定位压住品牌文字。 */}
+          <div
+            style={{
+              flex: "none",
+              display: "flex",
+              alignItems: "center",
+              gap: 4,
+              height: "100%",
+              width: panelShown ? ACTIVITY_BAR_WIDTH + sidePanelWidth : undefined,
+              minWidth: 250,
+              paddingLeft: HEADER_LEFT_PADDING,
+              paddingRight: 6,
+              boxSizing: "border-box",
+              transition: "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1)",
+            }}
+          >
             <Tooltip title="石榴 Pom">
               <button
                 type="button"
@@ -620,13 +644,15 @@ export function AppLayout() {
                   alignItems: "center",
                   gap: 6,
                   padding: "4px 8px",
-                  marginRight: 4,
+                  marginRight: "auto",
                   border: "none",
                   background: "transparent",
                   cursor: "pointer",
                   color: token.colorText,
                   borderRadius: 6,
                   lineHeight: 1,
+                  flexShrink: 0,
+                  whiteSpace: "nowrap",
                 }}
               >
                 <img
@@ -687,6 +713,7 @@ export function AppLayout() {
               />
             </Tooltip>
           </div>
+          {/* 模块名 + 帮助入口：放在左段之后，位于主文档区上方（左段宽度对齐侧栏右边界） */}
           <ModuleActions />
           <DragRegion />
           <InstanceBadge />
