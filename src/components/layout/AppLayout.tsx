@@ -611,6 +611,50 @@ export function AppLayout() {
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 4, paddingLeft: HEADER_LEFT_PADDING }}>
+            <Tooltip title="石榴 Pom">
+              <button
+                type="button"
+                onClick={() => navigate("/")}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "4px 8px",
+                  marginRight: 4,
+                  border: "none",
+                  background: "transparent",
+                  cursor: "pointer",
+                  color: token.colorText,
+                  borderRadius: 6,
+                  lineHeight: 1,
+                }}
+              >
+                <img
+                  src="/icon.png"
+                  alt="石榴 Pom"
+                  style={{
+                    width: 22,
+                    height: 22,
+                    borderRadius: 5,
+                    objectFit: "cover",
+                    display: "block",
+                  }}
+                />
+                <span style={{ fontSize: 14, fontWeight: 600, letterSpacing: 0.2 }}>
+                  石榴
+                </span>
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 500,
+                    color: token.colorTextTertiary,
+                    letterSpacing: 0.2,
+                  }}
+                >
+                  Pom
+                </span>
+              </button>
+            </Tooltip>
             {canTogglePanel && (
               <Tooltip title={sidePanelVisible ? "折叠面板" : "展开面板"}>
                 <Button

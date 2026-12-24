@@ -765,12 +765,23 @@ export function Sidebar() {
       <div className="flex flex-col h-full">
         <div
           className="h-12 flex items-center justify-center font-bold text-base"
+          title="石榴 Pom"
           style={{
             borderBottom: `1px solid ${token.colorBorderSecondary}`,
             color: token.colorText,
           }}
         >
-          知{import.meta.env.DEV ? "·D" : ""}
+          <img
+            src="/icon.png"
+            alt="石榴 Pom"
+            style={{
+              width: 24,
+              height: 24,
+              borderRadius: 6,
+              objectFit: "cover",
+              display: "block",
+            }}
+          />
         </div>
         <Menu
           mode="inline"
@@ -796,13 +807,41 @@ export function Sidebar() {
     >
       {/* Logo */}
       <div
-        className="h-12 flex items-center justify-center font-bold text-base shrink-0"
+        className="h-12 flex items-center justify-center gap-2 font-bold text-base shrink-0"
+        title="石榴 Pom"
         style={{
           borderBottom: `1px solid ${token.colorBorderSecondary}`,
           color: token.colorText,
         }}
       >
-        Pomegranate{import.meta.env.DEV ? " [DEV]" : ""}
+        <img
+          src="/icon.png"
+          alt="石榴 Pom"
+          style={{
+            width: 24,
+            height: 24,
+            borderRadius: 6,
+            objectFit: "cover",
+            display: "block",
+            flexShrink: 0,
+          }}
+        />
+        <span>石榴</span>
+        <span
+          style={{
+            fontSize: 10,
+            fontWeight: 500,
+            opacity: 0.55,
+            letterSpacing: 0.3,
+          }}
+        >
+          Pom
+        </span>
+        {import.meta.env.DEV ? (
+          <span style={{ fontSize: 10, fontWeight: 500, opacity: 0.55 }}>
+            [DEV]
+          </span>
+        ) : null}
       </div>
 
       {/* 全局"新建文档"+ "打开 md 文件"按钮 */}
