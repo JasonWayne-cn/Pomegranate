@@ -23,6 +23,7 @@ import type {
   DashboardStats,
   Note,
   NoteContentItem,
+  NotePreviewItem,
   NoteImageRef,
   NoteInput,
   NotePresence,
@@ -154,6 +155,8 @@ import type {
   SyncConflictResolution,
   ResolvedDataDir,
   DataDirInspect,
+  ResolvedDbFile,
+  DbFileInspect,
   DbRecoveryNotice,
   MigrationMarker,
   WordExportResult,
@@ -518,9 +521,15 @@ export const noteApi = {
     invoke<NoteImageRef[]>("get_notes_images", { noteIds }),
   list: (query: NoteQuery = {}) =>
     invoke<PageResult<Note>>("list_notes", { query }),
-  /** 按 id 批量取文档正文（列表接口不返回 content，卡片/移动端预览按需调用） */
+  /** 按 id 批量取文档正文（列表接口不返回 content，移动端预览按需调用） */
   getContents: (noteIds: number[]) =>
     invoke<NoteContentItem[]>("get_notes_contents", { noteIds }),
+  /** 按 id 批量取卡片预览摘要（后端截断，不返回整篇正文） */
+  getPreviews: (noteIds: number[], maxChars?: number) =>
+    invoke<NotePreviewItem[]>("get_notes_previews", {
+      noteIds,
+      maxChars: maxChars ?? null,
+    }),
   /** 批量查询文档是否存在 LLM 图谱 / 框图（列表仅判断有无，不读正文） */
   presence: (noteIds: number[]) =>
     invoke<NotePresence[]>("get_notes_presence", { noteIds }),
@@ -563,12 +572,6 @@ export const noteApi = {
   /** T-003: 切换"隐藏"状态；返回切换后的新状态 */
   setHidden: (id: number, hidden: boolean) =>
     invoke<boolean>("set_note_hidden", { id, hidden }),
-  /** 列出「临时编辑」文档（以临时方式打开的外部 .md），分页 */
-  listScratch: (page = 1, pageSize = 20) =>
-    invoke<PageResult<Note>>("list_scratch_notes", { page, pageSize }),
-  /** 设置 / 取消「临时编辑」标记；false = 转为正式文档，回到主列表与搜索 */
-  setScratch: (id: number, scratch: boolean) =>
-    invoke<void>("set_note_scratch", { id, scratch }),
   /** T-014: 网页剪藏 — 把 URL 抓成 markdown 文档；返回新建文档 */
   clipUrl: (url: string, folderId?: number | null) =>
     invoke<Note>("clip_url_to_note", { url, folderId: folderId ?? null }),
@@ -1418,15 +1421,8 @@ export const importApi = {
       policy: policy ?? "skip",
       dailyMode: dailyMode ?? false,
     }),
-  /**
-   * 打开单个 md 文件；返回 note id、是否已同步、以及是否为临时编辑。
-   *
-   * `asScratch=true`：按「临时编辑」打开 —— 照常入库、照常写回原文件，
-   * 但不进主列表 / 搜索 / 双链。用于"只是拿本应用改一份外部 .md"的场景。
-   * 复用一条已有的正式文档时不会被降级，返回值里的 isScratch 才是真实状态。
-   */
-  openMarkdownFile: (filePath: string, asScratch = false) =>
-    invoke<OpenMarkdownResult>("open_markdown_file", { filePath, asScratch }),
+  openMarkdownFile: (filePath: string) =>
+    invoke<OpenMarkdownResult>("open_markdown_file", { filePath }),
   /**
    * 只读读取外部 md 文件，用于「仅浏览」预览。
    * 不创建文档、不写数据库、不修改原文件。
@@ -1454,8 +1450,7 @@ export const mountApi = {
     invoke<ExternalMount>("mount_add", { input }),
   update: (id: number, input: ExternalMountUpdate) =>
     invoke<ExternalMount>("mount_update", { id, input }),
-  remove: (id: number, detach = false) =>
-    invoke<void>("mount_remove", { id, detach }),
+  remove: (id: number) => invoke<void>("mount_remove", { id }),
   scan: (mountId: number) =>
     invoke<MountScanResult>("mount_scan", { mountId }),
   /** 导入前预检：返回待导入文件中已在挂载目录建过影子文档的项 */
@@ -2061,6 +2056,16 @@ export const syncV1Api = {
  */
 export const dataDirApi = {
   getInfo: () => invoke<ResolvedDataDir>("get_data_dir_info"),
+  /** 数据库中当前 / 默认 / 待生效文件信息（可选自定义 app.db 文件） */
+  getDbFileInfo: () => invoke<ResolvedDbFile>("get_db_file_info"),
+  /** 只读探查候选数据库文件（是否 SQLite / 大小 / 修改时间） */
+  inspectDbFile: (path: string) =>
+    invoke<DbFileInspect>("inspect_db_file", { path }),
+  /** 选择自定义数据库文件（只写指针，重启生效） */
+  setPendingDbFile: (newPath: string) =>
+    invoke<void>("set_pending_db_file", { newPath }),
+  /** 清除自定义数据库文件指针，恢复默认数据库文件（重启生效） */
+  clearPendingDbFile: () => invoke<void>("clear_pending_db_file"),
   /** 切换前只读探查目标目录：有没有库、笔记数、大小、修改时间 */
   inspect: (path: string) =>
     invoke<DataDirInspect>("inspect_data_dir", { path }),
@@ -2217,6 +2222,13 @@ export const noteTaskApi = {
     invoke<NoteTask[]>("list_daily_note_tasks", {
       includeDone,
       date: date ?? null,
+    }),
+  /** 按日期区间列日记任务（月历可见范围，避免扫全部历史日记） */
+  listDailyRange: (includeDone: boolean, startDate: string, endDate: string) =>
+    invoke<NoteTask[]>("list_daily_note_tasks_range", {
+      includeDone,
+      startDate,
+      endDate,
     }),
   /** line + text 双重定位；笔记在别处改过导致对不上时会报错，刷新后重试 */
   toggle: (t: Pick<NoteTask, "note_id" | "line" | "text">, checked: boolean) =>

@@ -211,7 +211,7 @@ const TableWithMarkdown = Table.extend({
 });
 import { common, createLowlight } from "lowlight";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useRef, useCallback, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useCallback, useState } from "react";
 import { createPortal } from "react-dom";
 import { message } from "antd";
 import { theme as antdTheme } from "antd";
@@ -762,6 +762,8 @@ export function TiptapEditor({
 }: TiptapEditorProps) {
   const effectiveReadOnly = readOnly || readingMode;
   const isExternalUpdate = useRef(false);
+  const noteIdRef = useRef<number | undefined>(noteId);
+  noteIdRef.current = noteId;
 
   // 用 ref 保持 onWikiLinkClick 最新引用，避免 Tiptap 扩展闭包过期
   const wikiClickRef = useRef(onWikiLinkClick);
@@ -1284,14 +1286,18 @@ export function TiptapEditor({
       WikiLinkSuggestion,
       // 标题折叠（H1–H3 左侧 chevron 折叠到下一同级标题；走 noteId 维度持久化）
       HeadingFold.configure({
+        // 用 ref 读最新 noteId：日记页跨日期复用同一个编辑器实例时，
+        // 扩展配置只在创建时执行一次，直接闭包旧 noteId 会把折叠状态串到别的日期。
         getFolded: () => {
-          if (noteId == null) return new Set<string>();
-          const arr = useAppStore.getState().notesHeadingFolded[noteId] ?? [];
+          const id = noteIdRef.current;
+          if (id == null) return new Set<string>();
+          const arr = useAppStore.getState().notesHeadingFolded[id] ?? [];
           return new Set(arr);
         },
         onToggle: (anchor) => {
-          if (noteId == null) return;
-          useAppStore.getState().toggleNoteHeadingFold(noteId, anchor);
+          const id = noteIdRef.current;
+          if (id == null) return;
+          useAppStore.getState().toggleNoteHeadingFold(id, anchor);
         },
         maxLevel: 3,
       }),
@@ -1714,8 +1720,9 @@ export function TiptapEditor({
     if (editor) editor.setEditable(!(readOnly || readingMode));
   }, [editor, readOnly, readingMode]);
 
-  // 外部 content 变化时同步（如初次加载）
-  useEffect(() => {
+  // 外部 content 变化时同步（如初次加载 / 日记切换日期）。
+  // 用 layout effect：在浏览器绘制前完成 setContent，避免切日期时闪现上一天的正文。
+  useLayoutEffect(() => {
     if (!editor) return;
     // 传进来的正是我们最后上报出去的那份 → 只是自己 onChange 的回声，跳过
     if (content === lastEmittedRef.current) return;

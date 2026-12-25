@@ -97,7 +97,6 @@ import { CSS } from "@dnd-kit/utilities";
 import { useTabsStore } from "@/store/tabs";
 import { useAppStore } from "@/store";
 import { relativeTime } from "@/lib/utils";
-import { notePreviewText } from "@/lib/notePreview";
 import {
   isReadonlySourceNote,
   isReadonlySourcePath,
@@ -806,7 +805,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     Record<number, { has_llm_graph: boolean; has_archify: boolean }>
   >({});
   /** 卡片视图按需拉取的当前页文档正文（note_id -> content） */
-  const [cardContents, setCardContents] = useState<Record<number, string>>({});
+  const [cardPreviews, setCardPreviews] = useState<Record<number, string>>({});
   /** 列表存在性请求序号：丢弃过期响应，避免快速翻页时旧结果覆盖新结果 */
   const presenceReqRef = useRef(0);
   const [keyword, setKeyword] = useState(searchParams.get("keyword") || "");
@@ -2209,37 +2208,25 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   // 时间线分组（缓存）
   const dateGroups = useMemo(() => groupByDate(data.items), [data.items]);
 
-  // 文档纯文本预览（仅卡片视图需要；基于按需拉取的 cardContents 计算）
-  // 用 notePreviewText 而非 stripHtml：剥掉 Markdown / 双链 / 白板 JSON 等语法噪声
-  const notePreviews = useMemo(() => {
-    const map = new Map<number, string>();
-    for (const n of data.items) {
-      const content = cardContents[n.id];
-      if (content === undefined) continue;
-      map.set(n.id, notePreviewText(content, { title: n.title, noteType: n.note_type }));
-    }
-    return map;
-  }, [data.items, cardContents]);
-
-  // 卡片视图单独查询当前页正文（列表接口不再返回 content）
+  // 卡片视图单独查询当前页预览摘要（后端已截断，不再传整篇正文回前端解析）
   useEffect(() => {
     if (!active || viewMode !== "card") return;
     const ids = data.items.map((n) => n.id);
     if (ids.length === 0) {
-      setCardContents({});
+      setCardPreviews({});
       return;
     }
     let cancelled = false;
     noteApi
-      .getContents(ids)
+      .getPreviews(ids, CARD_PREVIEW_ROWS * 60)
       .then((items) => {
         if (cancelled) return;
         const map: Record<number, string> = {};
-        for (const it of items) map[it.id] = it.content;
-        setCardContents(map);
+        for (const it of items) map[it.id] = it.preview;
+        setCardPreviews(map);
       })
       .catch(() => {
-        if (!cancelled) setCardContents({});
+        if (cancelled) setCardPreviews({});
       });
     return () => {
       cancelled = true;
@@ -3174,12 +3161,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
                                       marginBottom: 6,
                                     }}
                                   >
-                                    {cardContents[note.id] === undefined
+                                    {cardPreviews[note.id] === undefined
                                       ? "加载中…"
-                                      : notePreviews.get(note.id)?.slice(
-                                          0,
-                                          CARD_PREVIEW_ROWS * 60,
-                                        ) || "暂无内容"}
+                                      : cardPreviews[note.id] || "暂无内容"}
                                   </Paragraph>
                                 )}
                                 <div className="flex items-center justify-between">

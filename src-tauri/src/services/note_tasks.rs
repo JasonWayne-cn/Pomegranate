@@ -322,6 +322,20 @@ pub fn list_daily(
     Ok(out)
 }
 
+/// 汇总日记任务，日期限定在 [start_date, end_date]（月历可见范围最多 6 周）。
+pub fn list_daily_range(
+    db: &Database,
+    start_date: &str,
+    end_date: &str,
+    include_done: bool,
+) -> Result<Vec<NoteTask>, AppError> {
+    let mut out = Vec::new();
+    for n in db.list_daily_task_note_candidates_range(start_date, end_date)? {
+        collect_tasks(&mut out, &n, include_done);
+    }
+    Ok(out)
+}
+
 /// 在待办里勾选 / 取消勾选一条笔记任务：改笔记正文 → 保存（留快照）→ 写回外部 .md。
 pub fn toggle(
     db: &Database,

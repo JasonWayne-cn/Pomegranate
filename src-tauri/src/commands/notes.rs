@@ -87,6 +87,16 @@ pub fn get_notes_contents(
     NoteService::contents(&state.db, &note_ids).map_err(|e| e.to_string())
 }
 
+/// 批量取卡片预览摘要（后端截断，不把整篇正文传回前端）
+#[tauri::command(async)]
+pub fn get_notes_previews(
+    state: tauri::State<'_, AppState>,
+    note_ids: Vec<i64>,
+    max_chars: Option<usize>,
+) -> Result<Vec<crate::models::NotePreviewItem>, String> {
+    NoteService::previews(&state.db, &note_ids, max_chars).map_err(|e| e.to_string())
+}
+
 /// 批量查询文档是否存在 LLM 图谱 / 框图（只读索引表，不读正文）
 #[tauri::command(async)]
 pub fn get_notes_presence(
@@ -224,28 +234,6 @@ pub fn list_hidden_folder_counts(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<crate::models::HiddenFolderCount>, String> {
     NoteService::list_hidden_folder_counts(&state.db).map_err(|e| e.to_string())
-}
-
-/// 列出「临时编辑」文档（分页）—— 用于侧栏「临时文件」面板
-#[tauri::command(async)]
-pub fn list_scratch_notes(
-    state: tauri::State<'_, AppState>,
-    page: Option<usize>,
-    page_size: Option<usize>,
-) -> Result<PageResult<Note>, String> {
-    NoteService::list_scratch(&state.db, page, page_size).map_err(|e| e.to_string())
-}
-
-/// 设置 / 取消文档的「临时编辑」标记
-///
-/// `scratch=false` = 转为正式文档：立刻回到主列表 / 搜索 / 双链。
-#[tauri::command]
-pub fn set_note_scratch(
-    state: tauri::State<'_, AppState>,
-    id: i64,
-    scratch: bool,
-) -> Result<(), String> {
-    NoteService::set_scratch(&state.db, id, scratch).map_err(|e| e.to_string())
 }
 
 // ─── T-014 网页剪藏 ────────────────────────────

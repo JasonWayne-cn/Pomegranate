@@ -94,12 +94,20 @@ pub struct McpRuntimeInfo {
     pub entry_name: String,
 }
 
+/// 当前实例实际使用的数据库文件路径（优先 AppState 中已打开的库，兼容自定义 app.db 文件）
+fn effective_db_path(state: &AppState) -> std::path::PathBuf {
+    if let Some(p) = state.db.file_path() {
+        return std::path::PathBuf::from(p);
+    }
+    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
+    state.data_dir.join(format!("{}app.db", prefix))
+}
+
 /// 设置页用：拿 sidecar 路径 + db 路径，生成客户端配置 JSON
 #[tauri::command]
 pub fn mcp_runtime_info(state: tauri::State<'_, AppState>) -> Result<McpRuntimeInfo, String> {
-    // db 路径：与 lib.rs setup 里 Database::init 用的同一逻辑
-    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-    let db_path = state.data_dir.join(format!("{}app.db", prefix));
+    // db 路径：以当前进程实际打开的数据库文件为准（支持自定义 app.db 文件）
+    let db_path = effective_db_path(&state);
 
     Ok(McpRuntimeInfo {
         internal_ready: state.mcp_internal.is_some(),
@@ -128,8 +136,7 @@ pub struct ClaudeCodeTemplate {
 pub fn mcp_get_claude_md_template(
     state: tauri::State<'_, AppState>,
 ) -> Result<ClaudeCodeTemplate, String> {
-    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-    let db_path = state.data_dir.join(format!("{}app.db", prefix));
+    let db_path = effective_db_path(&state);
     let db_path_str = db_path.to_string_lossy().to_string();
     let sidecar = locate_sidecar_binary()
         .map(|p| p.to_string_lossy().into_owned())
@@ -746,8 +753,7 @@ pub fn mcp_install_to_client(
     target: InstallTarget,
     writable: bool,
 ) -> Result<InstallResult, String> {
-    let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-    let db_path = state.data_dir.join(format!("{}app.db", prefix));
+    let db_path = effective_db_path(&state);
     let db_path_str = db_path.to_string_lossy().to_string();
     let sidecar = locate_sidecar_binary()
         .ok_or_else(|| "找不到 pom-mcp binary，请先 pnpm build:mcp".to_string())?;
@@ -1383,7 +1389,7 @@ pub async fn start_mcp_http(
     set(h::KEY_BIND_LAN, if bind_lan { "1" } else { "0" })?;
     set(h::KEY_ENABLED, "1")?;
 
-    let db_path = state.data_dir.join(crate::db_file_name());
+    let db_path = effective_db_path(&state);
     let params = h::StartParams {
         db_path,
         port,

@@ -143,7 +143,7 @@ impl Database {
                     t.kind, t.description, t.start_date, t.end_date, t.archived
              FROM tags t
              LEFT JOIN note_tags nt ON t.id = nt.tag_id
-             LEFT JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             LEFT JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0
              WHERE t.is_deleted = 0{}
              GROUP BY t.id
              ORDER BY COALESCE(t.parent_id, -1), t.sort_order, t.name COLLATE NOCASE",
@@ -726,7 +726,7 @@ impl Database {
              FROM tags t
              INNER JOIN note_tags nt ON t.id = nt.tag_id AND nt.note_id = ?1
              LEFT JOIN note_tags nt2 ON t.id = nt2.tag_id
-             LEFT JOIN notes n ON nt2.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             LEFT JOIN notes n ON nt2.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0
              WHERE t.is_deleted = 0
              GROUP BY t.id
              ORDER BY t.name",
@@ -817,7 +817,7 @@ impl Database {
         // 查询总数（T-003: 排除隐藏文档）
         let total: usize = conn.query_row(
             "SELECT COUNT(*) FROM note_tags nt
-             INNER JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             INNER JOIN notes n ON nt.note_id = n.id AND n.is_deleted = 0 AND n.is_hidden = 0
              WHERE nt.tag_id = ?1",
             params![tag_id],
             |row| row.get(0),
@@ -828,10 +828,10 @@ impl Database {
 
         let mut stmt = conn.prepare(
             "SELECT n.id, n.title, n.content, n.folder_id, n.is_daily, n.daily_date,
-                    n.is_pinned, n.is_hidden, n.is_encrypted, n.word_count, n.created_at, n.updated_at, n.source_file_path, n.source_file_type, n.sort_order, n.note_type, n.is_scratch
+                    n.is_pinned, n.is_hidden, n.is_encrypted, n.word_count, n.created_at, n.updated_at, n.source_file_path, n.source_file_type, n.sort_order, n.note_type
              FROM notes n
              INNER JOIN note_tags nt ON n.id = nt.note_id
-             WHERE nt.tag_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0
+             WHERE nt.tag_id = ?1 AND n.is_deleted = 0 AND n.is_hidden = 0
              ORDER BY n.updated_at DESC
              LIMIT ?2 OFFSET ?3",
         )?;
@@ -855,7 +855,6 @@ impl Database {
                     source_file_type: row.get(13)?,
                     sort_order: row.get(14)?,
                     note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

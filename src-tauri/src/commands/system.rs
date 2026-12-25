@@ -46,13 +46,13 @@ pub fn get_system_info(
 }
 
 /// 获取首页统计数据
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_dashboard_stats(state: State<'_, AppState>) -> Result<DashboardStats, String> {
     state.db.get_dashboard_stats().map_err(|e| e.to_string())
 }
 
 /// 获取写作趋势（最近 N 天）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_writing_trend(
     state: State<'_, AppState>,
     days: Option<i32>,
@@ -64,7 +64,7 @@ pub fn get_writing_trend(
 }
 
 /// 某天编辑过的笔记（首页热力图点格子）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_notes_written_on(
     state: State<'_, AppState>,
     date: String,

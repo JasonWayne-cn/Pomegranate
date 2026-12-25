@@ -9,8 +9,8 @@
 //! 保证 dev 模式走 `-dev` 隔离目录、不污染 prod 的指针/迁移 marker。
 
 use crate::services::data_dir::{
-    needs_first_run_hint, DataDirInspect, DataDirResolver, MigrationMarker, ResolvedDataDir,
-    KEY_FIRST_RUN_HINT_DISMISSED,
+    needs_first_run_hint, DataDirInspect, DataDirResolver, DbFileInspect, DbFileSource,
+    MigrationMarker, ResolvedDataDir, ResolvedDbFile, KEY_FIRST_RUN_HINT_DISMISSED,
 };
 use crate::services::db_recovery::{self, DbRecoveryNotice};
 use crate::state::AppState;
@@ -19,6 +19,52 @@ use crate::state::AppState;
 pub fn get_data_dir_info(app: tauri::AppHandle) -> Result<ResolvedDataDir, String> {
     let app_data_dir = crate::framework_app_data_dir(&app).map_err(|e| e.to_string())?;
     DataDirResolver::resolve(&app_data_dir).map_err(|e| e.to_string())
+}
+
+/// 当前数据库文件信息（可选自定义 app.db 文件；附件目录仍跟随数据目录）
+#[tauri::command]
+pub fn get_db_file_info(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<ResolvedDbFile, String> {
+    let app_data_dir = crate::framework_app_data_dir(&app).map_err(|e| e.to_string())?;
+    let default_file = state.data_dir.join(crate::db_file_name());
+    let mut resolved = DataDirResolver::resolve_db_file(
+        &default_file,
+        &app_data_dir,
+        state.instance_id.is_none(),
+    )
+    .map_err(|e| e.to_string())?;
+    // 当前生效的以进程实际打开的文件为准（可能与本轮刚写入、尚未重启生效的指针不同）
+    if let Some(current) = state.db.file_path() {
+        resolved.source = if resolved.pending_file.as_deref() == Some(current.as_str()) {
+            DbFileSource::Pointer
+        } else {
+            DbFileSource::Default
+        };
+        resolved.current_file = current;
+    }
+    Ok(resolved)
+}
+
+/// 只读探查候选数据库文件（是否存在 / 是否 SQLite / 大小 / 修改时间）
+#[tauri::command]
+pub fn inspect_db_file(path: String) -> Result<DbFileInspect, String> {
+    Ok(DataDirResolver::inspect_db_file(&path))
+}
+
+/// 选择自定义数据库文件（写指针文件，重启生效）
+#[tauri::command]
+pub fn set_pending_db_file(app: tauri::AppHandle, new_path: String) -> Result<(), String> {
+    let app_data_dir = crate::framework_app_data_dir(&app).map_err(|e| e.to_string())?;
+    DataDirResolver::set_pending_db_file(&app_data_dir, &new_path).map_err(|e| e.to_string())
+}
+
+/// 清除自定义数据库文件指针 → 重启后恢复默认数据库文件
+#[tauri::command]
+pub fn clear_pending_db_file(app: tauri::AppHandle) -> Result<(), String> {
+    let app_data_dir = crate::framework_app_data_dir(&app).map_err(|e| e.to_string())?;
+    DataDirResolver::clear_pending_db_file(&app_data_dir).map_err(|e| e.to_string())
 }
 
 /// 切换前只读探查目标目录：有没有库、笔记数、库大小与修改时间。

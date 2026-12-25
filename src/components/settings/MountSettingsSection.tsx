@@ -241,13 +241,13 @@ export function MountSettingsSection({ compact }: Props) {
     Modal.confirm({
       title: "移除挂载点？",
       content:
-        "只删除索引和影子文档，磁盘上的原始文件不受影响。如需保留影子文档，请到完整管理页选择「转为本地文档」。",
+        "只删除索引和影子文档，磁盘上的原始文件不受影响。",
       okText: "移除索引",
       okButtonProps: { danger: true },
       cancelText: "取消",
       async onOk() {
         try {
-          await mountApi.remove(mount.id, false);
+          await mountApi.remove(mount.id);
           message.success("已移除挂载点");
           await loadMounts(true);
         } catch (e) {

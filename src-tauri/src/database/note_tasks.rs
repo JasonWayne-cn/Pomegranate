@@ -46,7 +46,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
              FROM notes
-             WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+             WHERE is_deleted = 0 AND is_hidden = 0 AND is_encrypted = 0
                AND note_type = 'markdown'
                AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
              ORDER BY updated_at DESC, id DESC",
@@ -67,7 +67,7 @@ impl Database {
             "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
              FROM notes
              WHERE id = ?1
-               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+               AND is_deleted = 0 AND is_hidden = 0 AND is_encrypted = 0
                AND note_type = 'markdown'",
         )?;
         let mut rows = stmt.query_map([note_id], map_task_note_row)?;
@@ -87,10 +87,11 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let sql = if date.is_some() {
+            // 强制走 (daily_date, updated_at) 部分索引，避免误选低选择性布尔索引全表扫描。
             "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
-             FROM notes
-             WHERE is_daily = 1 AND daily_date = ?1
-               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+             FROM notes INDEXED BY idx_notes_daily_active
+             WHERE is_daily = 1 AND daily_date = ?1 AND is_deleted = 0
+               AND is_hidden = 0 AND is_encrypted = 0
                AND note_type = 'markdown'
                AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
              ORDER BY updated_at DESC, id DESC"
@@ -98,7 +99,7 @@ impl Database {
             "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
              FROM notes
              WHERE is_daily = 1
-               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+               AND is_deleted = 0 AND is_hidden = 0 AND is_encrypted = 0
                AND note_type = 'markdown'
                AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
              ORDER BY updated_at DESC, id DESC"
@@ -112,6 +113,32 @@ impl Database {
                 .query_map([], map_task_note_row)?
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        Ok(rows)
+    }
+
+    /// 只查 `daily_date` 落在 [start, end] 的日记任务候选（月历可见范围最多 6 周）。
+    /// 走 idx_notes_daily_active，避免把全部历史日记正文扫一遍。
+    pub fn list_daily_task_note_candidates_range(
+        &self,
+        start_date: &str,
+        end_date: &str,
+    ) -> Result<Vec<TaskNoteRow>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
+             FROM notes INDEXED BY idx_notes_daily_active
+             WHERE is_daily = 1 AND daily_date >= ?1 AND daily_date <= ?2
+               AND is_deleted = 0 AND is_hidden = 0 AND is_encrypted = 0
+               AND note_type = 'markdown'
+               AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = stmt
+            .query_map([start_date, end_date], map_task_note_row)?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 }

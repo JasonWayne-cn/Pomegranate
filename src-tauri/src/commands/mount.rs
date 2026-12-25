@@ -60,15 +60,10 @@ pub fn mount_list_subdirs_at(
     MountService::list_subdirs_at(&root_path, rel_path.as_deref()).map_err(|e| e.to_string())
 }
 
-/// 删除挂载点。`detach=true` 保留影子文档并转为本地文档
+/// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）
 #[tauri::command]
-pub fn mount_remove(
-    state: State<'_, AppState>,
-    id: i64,
-    detach: Option<bool>,
-) -> Result<(), String> {
-    MountService::remove_mount(&state.db, id, detach.unwrap_or(false))
-        .map_err(|e| e.to_string())
+pub fn mount_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    MountService::remove_mount(&state.db, id).map_err(|e| e.to_string())
 }
 
 /// 增量扫描一个挂载点，过程中推送 `mount:scan-progress`

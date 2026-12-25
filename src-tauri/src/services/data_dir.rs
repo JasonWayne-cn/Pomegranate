@@ -31,6 +31,50 @@ use crate::error::AppError;
 /// 指针文件名（位于 framework app_data_dir 内）
 pub const POINTER_FILE: &str = "data_dir.txt";
 
+/// 自定义数据库文件指针（位于 framework app_data_dir 内；内容为 app.db 绝对路径）
+pub const DB_FILE_POINTER: &str = "db_file.txt";
+
+/// 数据库文件来源
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DbFileSource {
+    /// 指针文件 db_file.txt 指向的自定义 .db/.sqlite 文件
+    Pointer,
+    /// 默认：<数据目录>/app.db（开发版 dev-app.db）
+    Default,
+}
+
+/// 数据库文件解析结果（仅数据库文件路径；附件目录仍跟随数据目录）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedDbFile {
+    /// 默认数据库文件路径（当前数据目录下的 app.db / dev-app.db）
+    pub default_file: String,
+    /// 当前实际打开的数据库文件
+    pub current_file: String,
+    pub source: DbFileSource,
+    /// 指针文件里写的待生效路径（有效且存在时才有值）
+    pub pending_file: Option<String>,
+    /// 指针指向的文件不存在 / 不是有效 SQLite 时回落默认，并在此返回该路径
+    pub missing_file: Option<String>,
+    /// 多开实例下不允许自定义数据库文件
+    pub custom_supported: bool,
+}
+
+/// 选择数据库文件前的只读探查结果（不复制整库，只看元信息）
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DbFileInspect {
+    pub path: String,
+    pub exists: bool,
+    pub is_file: bool,
+    /// 文件头是否为 SQLite 3 魔数
+    pub is_sqlite: bool,
+    /// 主文件 + WAL + SHM 的总字节数
+    pub size: u64,
+    pub modified_at: Option<String>,
+}
+
 /// 判断一个绝对路径字符串是否属于**当前**操作系统的路径形态。
 ///
 /// ## 为什么需要（修跨平台数据搬迁的裂图 Bug）
@@ -797,6 +841,137 @@ impl DataDirResolver {
         });
         Ok(())
     }
+
+    // ─── 自定义数据库文件（可选） ─────────────────────────
+
+    /// 解析当前生效的数据库文件。
+    ///
+    /// 优先级：`<framework>/db_file.txt` 指针（有效 SQLite 文件）> 默认 `<数据目录>/app.db`。
+    /// 多开实例（`allow_custom = false`）忽略自定义指针，避免多实例共享同一个库文件。
+    pub fn resolve_db_file(
+        default_db_file: &Path,
+        framework_app_data_dir: &Path,
+        allow_custom: bool,
+    ) -> Result<ResolvedDbFile, AppError> {
+        let default_str = default_db_file.to_string_lossy().to_string();
+        let base = ResolvedDbFile {
+            default_file: default_str.clone(),
+            current_file: default_str.clone(),
+            source: DbFileSource::Default,
+            pending_file: None,
+            missing_file: None,
+            custom_supported: allow_custom,
+        };
+        if !allow_custom {
+            return Ok(base);
+        }
+        let Some(target) = read_pointer_in(framework_app_data_dir, DB_FILE_POINTER)? else {
+            return Ok(base);
+        };
+        if !is_native_absolute(&target) {
+            log::warn!(
+                "[db_file] 指针文件里的路径 {:?} 不是本系统的绝对路径形态，已忽略，回落默认数据库文件",
+                target
+            );
+            return Ok(base);
+        }
+        let path = PathBuf::from(&target);
+        if !path.is_file() {
+            log::warn!("[db_file] 指针指向的数据库文件不存在: {} —— 本次启动回落默认", target);
+            return Ok(ResolvedDbFile {
+                missing_file: Some(target),
+                ..base
+            });
+        }
+        if !is_sqlite_file(&path) {
+            log::warn!(
+                "[db_file] 指针指向的文件不是有效的 SQLite 数据库: {} —— 本次启动回落默认",
+                target
+            );
+            return Ok(ResolvedDbFile {
+                missing_file: Some(target),
+                ..base
+            });
+        }
+        Ok(ResolvedDbFile {
+            current_file: target.clone(),
+            source: DbFileSource::Pointer,
+            pending_file: Some(target),
+            ..base
+        })
+    }
+
+    /// 设置待生效数据库文件（只写指针文件，重启生效）
+    pub fn set_pending_db_file(
+        framework_app_data_dir: &Path,
+        new_path: &str,
+    ) -> Result<(), AppError> {
+        let trimmed = new_path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("数据库文件路径不能为空".into()));
+        }
+        if !is_native_absolute(trimmed) {
+            return Err(AppError::InvalidInput("请选择绝对路径的数据库文件".into()));
+        }
+        let p = Path::new(trimmed);
+        if !p.is_file() {
+            return Err(AppError::InvalidInput(format!("文件不存在: {trimmed}")));
+        }
+        if !is_sqlite_file(p) {
+            return Err(AppError::InvalidInput(
+                "所选文件不是有效的 SQLite 数据库（app.db）".into(),
+            ));
+        }
+        write_pointer_in(framework_app_data_dir, DB_FILE_POINTER, trimmed)?;
+        log::info!("[db_file] 已写入数据库文件指针: {}（重启生效）", trimmed);
+        Ok(())
+    }
+
+    /// 清除数据库文件指针 → 下次启动恢复默认 `<数据目录>/app.db`
+    pub fn clear_pending_db_file(framework_app_data_dir: &Path) -> Result<(), AppError> {
+        let pointer = framework_app_data_dir.join(DB_FILE_POINTER);
+        if pointer.exists() {
+            std::fs::remove_file(&pointer)?;
+            log::info!("[db_file] 已清除数据库文件指针，重启后恢复默认数据库文件");
+        }
+        Ok(())
+    }
+
+    /// 只读探查候选数据库文件（不复制整库，只看魔数 / 大小 / 修改时间）
+    pub fn inspect_db_file(path: &str) -> DbFileInspect {
+        let p = Path::new(path.trim());
+        let exists = p.exists();
+        let is_file = p.is_file();
+        let is_sqlite = is_file && is_sqlite_file(p);
+        let mut size = 0u64;
+        let mut modified: Option<std::time::SystemTime> = None;
+        if is_file {
+            for cand in [
+                p.to_path_buf(),
+                with_suffix(p, "-wal"),
+                with_suffix(p, "-shm"),
+            ] {
+                if let Ok(meta) = std::fs::metadata(&cand) {
+                    size += meta.len();
+                    if let Ok(m) = meta.modified() {
+                        modified = Some(modified.map_or(m, |cur| cur.max(m)));
+                    }
+                }
+            }
+        }
+        let modified_at = modified.map(|t| {
+            let dt: chrono::DateTime<chrono::Local> = t.into();
+            dt.format("%Y-%m-%d %H:%M:%S").to_string()
+        });
+        DbFileInspect {
+            path: p.to_string_lossy().to_string(),
+            exists,
+            is_file,
+            is_sqlite,
+            size,
+            modified_at,
+        }
+    }
 }
 
 /// 单个迁移项（文件或目录）的扫描结果
@@ -1204,6 +1379,42 @@ fn write_marker(framework_app_data_dir: &Path, marker: &MigrationMarker) -> Resu
     }
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// 读 framework 目录下指定名称的指针文件（空白视为不存在）
+fn read_pointer_in(dir: &Path, file_name: &str) -> Result<Option<String>, AppError> {
+    let pointer = dir.join(file_name);
+    if !pointer.exists() {
+        return Ok(None);
+    }
+    let s = std::fs::read_to_string(&pointer)?.trim().to_string();
+    if s.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(s))
+    }
+}
+
+/// 原子写指针文件（tmp + rename）
+fn write_pointer_in(dir: &Path, file_name: &str, content: &str) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir)?;
+    let pointer = dir.join(file_name);
+    let tmp = dir.join(format!("{}.tmp", file_name));
+    std::fs::write(&tmp, content.as_bytes())?;
+    if pointer.exists() {
+        let _ = std::fs::remove_file(&pointer);
+    }
+    std::fs::rename(&tmp, &pointer)?;
+    Ok(())
+}
+
+/// 是否 SQLite 3 数据库文件（文件头前 16 字节 = "SQLite format 3\0"）
+fn is_sqlite_file(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
 }
 
 fn read_pointer(default_app_data_dir: &Path) -> Result<Option<String>, AppError> {
@@ -2116,5 +2327,95 @@ mod first_run_hint_tests {
             !needs_first_run_hint(&resolved(DataDirSource::Default, Some("x")), 0, 0, false),
             "目录丢失有专门的提示"
         );
+    }
+}
+
+#[cfg(test)]
+mod db_file_pointer_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("kb_db_file_{}_{}_{}", tag, std::process::id(), n));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn make_sqlite(path: &Path) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x INTEGER);").unwrap();
+    }
+
+    #[test]
+    fn resolve_default_without_pointer() {
+        let app_data = temp_dir("app");
+        let default_db = temp_dir("data").join("app.db");
+        let r = DataDirResolver::resolve_db_file(&default_db, &app_data, true).unwrap();
+        assert_eq!(r.source, DbFileSource::Default);
+        assert_eq!(r.current_file, default_db.to_string_lossy());
+        assert!(r.pending_file.is_none());
+        assert!(r.custom_supported);
+    }
+
+    #[test]
+    fn set_pending_db_file_then_resolve_uses_pointer() {
+        let app_data = temp_dir("app");
+        let default_db = temp_dir("data").join("app.db");
+        let custom = temp_dir("custom").join("my-kb.db");
+        make_sqlite(&custom);
+
+        DataDirResolver::set_pending_db_file(&app_data, custom.to_str().unwrap()).unwrap();
+        let r = DataDirResolver::resolve_db_file(&default_db, &app_data, true).unwrap();
+        assert_eq!(r.source, DbFileSource::Pointer);
+        assert_eq!(r.current_file, custom.to_string_lossy());
+        assert_eq!(r.pending_file.as_deref(), Some(custom.to_str().unwrap()));
+
+        DataDirResolver::clear_pending_db_file(&app_data).unwrap();
+        let r = DataDirResolver::resolve_db_file(&default_db, &app_data, true).unwrap();
+        assert_eq!(r.source, DbFileSource::Default);
+    }
+
+    #[test]
+    fn set_pending_db_file_rejects_non_sqlite_and_missing() {
+        let app_data = temp_dir("app");
+        let not_db = temp_dir("bad").join("fake.db");
+        std::fs::write(&not_db, b"not a database").unwrap();
+        assert!(DataDirResolver::set_pending_db_file(&app_data, not_db.to_str().unwrap()).is_err());
+        assert!(DataDirResolver::set_pending_db_file(&app_data, "relative/app.db").is_err());
+        assert!(DataDirResolver::set_pending_db_file(&app_data, "").is_err());
+        assert!(!app_data.join(DB_FILE_POINTER).exists());
+    }
+
+    #[test]
+    fn missing_pointer_file_falls_back_with_missing_file_and_multi_instance_ignores_pointer() {
+        let app_data = temp_dir("app");
+        let default_db = temp_dir("data").join("app.db");
+        let custom = temp_dir("custom").join("later.db");
+        make_sqlite(&custom);
+        DataDirResolver::set_pending_db_file(&app_data, custom.to_str().unwrap()).unwrap();
+
+        // 多开实例：忽略自定义指针
+        let r = DataDirResolver::resolve_db_file(&default_db, &app_data, false).unwrap();
+        assert_eq!(r.source, DbFileSource::Default);
+        assert!(!r.custom_supported);
+
+        // 文件被删：回落默认并回报 missing
+        std::fs::remove_file(&custom).unwrap();
+        let r = DataDirResolver::resolve_db_file(&default_db, &app_data, true).unwrap();
+        assert_eq!(r.source, DbFileSource::Default);
+        assert_eq!(r.missing_file.as_deref(), Some(custom.to_str().unwrap()));
+    }
+
+    #[test]
+    fn inspect_db_file_reports_sqlite() {
+        let custom = temp_dir("inspect").join("x.db");
+        make_sqlite(&custom);
+        let ins = DataDirResolver::inspect_db_file(custom.to_str().unwrap());
+        assert!(ins.exists && ins.is_file && ins.is_sqlite);
+        let bad = temp_dir("inspect-bad").join("x.db");
+        std::fs::write(&bad, b"nope").unwrap();
+        assert!(!DataDirResolver::inspect_db_file(bad.to_str().unwrap()).is_sqlite);
     }
 }

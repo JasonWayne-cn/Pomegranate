@@ -390,6 +390,8 @@ impl Database {
         // total_notes / today_updated 与笔记列表（list_notes）同口径：排除隐藏 / 临时 / 日记 /
         // 外部索引文档，否则只点过「今日日记」的新用户首页显示「总数 1」而列表里一篇都没有。
         // 今日字数仍计入日记（属手写内容），只排除回收站 / 外部索引文档。
+        // 四个聚合都要求 is_deleted=0 且 ext_index_only=0，把公共条件下推到 WHERE，
+        // 才能命中部分覆盖索引 idx_notes_stats（index-only scan，不再全表回表）。
         let (total_notes, today_updated, total_words, last_written_at): (
             usize,
             usize,
@@ -397,12 +399,13 @@ impl Database {
             Option<String>,
         ) = conn.query_row(
             "SELECT
-                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0 AND ext_missing = 0),
-                COUNT(*) FILTER (WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_daily = 0 AND ext_index_only = 0 AND ext_missing = 0
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0),
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0
                                  AND substr(updated_at, 1, 10) = ?1),
-                COALESCE(SUM(word_count) FILTER (WHERE is_deleted = 0 AND ext_index_only = 0), 0),
-                MAX(updated_at) FILTER (WHERE is_deleted = 0 AND ext_index_only = 0)
-             FROM notes",
+                COALESCE(SUM(word_count), 0),
+                MAX(updated_at)
+             FROM notes INDEXED BY idx_notes_stats
+             WHERE is_deleted = 0 AND ext_index_only = 0",
             [&today],
             |row| {
                 Ok((
@@ -444,16 +447,25 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        // 不用 DATE(updated_at)=?（列上套函数导致索引失效、全表扫描）；
+        // 改为对原始 updated_at 的半开区间，命中 idx_notes_written。
+        let start = format!("{} 00:00:00", date);
+        let end = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.succ_opt())
+            .map(|d| format!("{} 00:00:00", d.format("%Y-%m-%d")))
+            .unwrap_or_else(|| format!("{} 23:59:59", date));
         let mut stmt = conn.prepare(
             "SELECT id, title, word_count, is_daily, note_type, updated_at, is_hidden
-             FROM notes
+             FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
                AND ext_index_only = 0
-               AND DATE(updated_at) = ?1
+               AND updated_at >= ?1
+               AND updated_at < ?2
              ORDER BY updated_at DESC",
         )?;
         let rows = stmt
-            .query_map([date], |row| {
+            .query_map([&start, &end], |row| {
                 Ok((
                     crate::models::DayNoteItem {
                         id: row.get(0)?,
@@ -488,9 +500,11 @@ impl Database {
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
+        // 覆盖索引 idx_notes_written 让范围过滤 + SUM(word_count) 走 index-only；
+        // GROUP BY 只对过滤后的少量行做临时排序。
         let mut stmt = conn.prepare(
             "SELECT DATE(updated_at) as d, COUNT(*) as cnt, COALESCE(SUM(word_count), 0) as wc
-             FROM notes
+             FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
                AND ext_index_only = 0
                AND updated_at >= DATE('now', 'localtime', ?1)

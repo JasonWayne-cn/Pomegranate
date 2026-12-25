@@ -150,6 +150,8 @@ export function CalendarView({
   const setColorBy = useAppStore((s) => s.setTasksCalendarColorBy);
 
   const grid = useMemo(() => buildGrid(anchor, compactMonth), [anchor, compactMonth]);
+  const gridStartYmd = grid[0].format("YYYY-MM-DD");
+  const gridEndYmd = grid[grid.length - 1].format("YYYY-MM-DD");
   const todayYmd = dayjs().format("YYYY-MM-DD");
 
   // 6 周 × 7 天：条带按"周"布局，跨天任务在周内连成一条、跨周则在边界截断
@@ -174,7 +176,7 @@ export function CalendarView({
     const load = async () => {
       try {
         const [all, entries] = await Promise.all([
-          noteTaskApi.listDaily(true),
+          noteTaskApi.listDailyRange(true, gridStartYmd, gridEndYmd),
           dailyApi.listAll(),
         ]);
         if (cancelled) return;
@@ -200,7 +202,7 @@ export function CalendarView({
       window.clearTimeout(timer);
       unlisten?.();
     };
-  }, [notesRefreshTick]);
+  }, [notesRefreshTick, gridStartYmd, gridEndYmd]);
 
   /** 每天日记中的任务完成情况（完成数 / 总数） */
   const dayStats = useMemo(() => {

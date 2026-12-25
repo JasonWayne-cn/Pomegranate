@@ -634,13 +634,9 @@ impl MountService {
             .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", id)))
     }
 
-    /// 删除挂载点。`detach=true` 时保留影子文档，转成普通本地文档。
-    pub fn remove_mount(db: &Database, id: i64, detach: bool) -> Result<(), AppError> {
-        if detach {
-            db.detach_external_mount(id)
-        } else {
-            db.delete_external_mount(id)
-        }
+    /// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）。
+    pub fn remove_mount(db: &Database, id: i64) -> Result<(), AppError> {
+        db.delete_external_mount(id)
     }
 
     pub fn list_entries(db: &Database, mount_id: i64) -> Result<Vec<ExternalEntry>, AppError> {
@@ -1946,18 +1942,23 @@ pub async fn run_mount_watch_loop(app: tauri::AppHandle) {
             last_scan.insert(mount.id, std::time::Instant::now());
 
             match MountService::scan_mount(&state.db, &mount, &app, false) {
-                Ok(r) if r.added + r.updated + r.missing > 0 => {
-                    log::info!(
-                        "[mount-watch] {}: +{} ~{} -{}",
-                        mount.name,
-                        r.added,
-                        r.updated,
-                        r.missing
-                    );
-                    let _ = app.emit("external:changed", r.mount_id);
-                    let _ = app.emit("db:external-changed", ());
+                Ok(r) => {
+                    // 单文件失败只会进 result.errors，不打印的话日志里完全看不到原因
+                    for err in &r.errors {
+                        log::warn!("[mount-watch] {}: {}", mount.name, err);
+                    }
+                    if r.added + r.updated + r.missing > 0 {
+                        log::info!(
+                            "[mount-watch] {}: +{} ~{} -{}",
+                            mount.name,
+                            r.added,
+                            r.updated,
+                            r.missing
+                        );
+                        let _ = app.emit("external:changed", r.mount_id);
+                        let _ = app.emit("db:external-changed", ());
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => log::warn!("[mount-watch] 扫描 {} 失败: {}", mount.name, e),
             }
         }

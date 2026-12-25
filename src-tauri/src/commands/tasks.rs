@@ -11,7 +11,7 @@ fn notify_reminder(state: &State<'_, AppState>) {
     state.reminder_notify.notify_one();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_tasks(
     state: State<'_, AppState>,
     query: Option<TaskQuery>,
@@ -195,7 +195,7 @@ pub fn remove_task_link(state: State<'_, AppState>, link_id: i64) -> Result<bool
     TaskService::remove_link(&state.db, link_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_task_stats(state: State<'_, AppState>) -> Result<TaskStats, String> {
     TaskService::stats(&state.db).map_err(|e| e.to_string())
 }

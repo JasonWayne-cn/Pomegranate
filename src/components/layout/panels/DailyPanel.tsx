@@ -4,6 +4,7 @@ import { Button, Modal, Segmented, message, theme as antdTheme } from "antd";
 import { Calendar, CalendarCheck, ChevronLeft, ChevronRight, Copy, Trash2 } from "lucide-react";
 import { dailyApi, taskApi, trashApi } from "@/lib/api";
 import { todayYmd } from "@/lib/utils";
+import { prefetchDaily } from "@/lib/dailyPrefetch";
 import { HOME_TODO_PAGE, isHomeTodoPageShape } from "@/lib/taskWidget";
 import { PinToDesktopSwitch } from "@/components/tasks/PinToDesktopSwitch";
 import type { DailyEntry } from "@/types";
@@ -371,6 +372,7 @@ export function DailyPanel() {
                 datesWithEntry={datesWithEntry}
                 taskCountsByDate={taskCountsByDate}
                 onSelectDate={goToDate}
+                onHoverDate={prefetchDaily}
                 onContextMenuDate={(e, date, hasEntry) => {
                   e.preventDefault();
                   ctx.open(e.nativeEvent, { date, hasEntry });

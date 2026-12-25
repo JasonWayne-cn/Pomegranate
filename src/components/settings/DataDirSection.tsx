@@ -26,6 +26,7 @@ import {
 import { QuestionCircleOutlined } from "@ant-design/icons";
 import {
   HardDrive,
+  Database,
   FolderOpen,
   RotateCcw,
   AlertTriangle,
@@ -35,7 +36,14 @@ import {
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { dataDirApi } from "@/lib/api";
 import { DataMigrationSection } from "./DataMigrationSection";
-import type { DataDirInspect, DataDirSource, ResolvedDataDir } from "@/types";
+import type {
+  DataDirInspect,
+  DataDirSource,
+  DbFileInspect,
+  DbFileSource,
+  ResolvedDataDir,
+  ResolvedDbFile,
+} from "@/types";
 
 const { Text } = Typography;
 
@@ -46,6 +54,11 @@ const SOURCE_LABEL: Record<DataDirSource, { label: string; color: string }> = {
   default: { label: "默认", color: "default" },
 };
 
+const DB_SOURCE_LABEL: Record<DbFileSource, { label: string; color: string }> = {
+  pointer: { label: "自定义文件", color: "geekblue" },
+  default: { label: "默认", color: "default" },
+};
+
 export function DataDirSection() {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
@@ -53,6 +66,10 @@ export function DataDirSection() {
   const [loading, setLoading] = useState(false);
   const [restartHint, setRestartHint] = useState<string | null>(null);
   const [pickedPath, setPickedPath] = useState<string | null>(null);
+  // 自定义数据库文件（可选）：只改 app.db 文件路径，附件目录仍跟随数据目录
+  const [dbInfo, setDbInfo] = useState<ResolvedDbFile | null>(null);
+  const [dbPicked, setDbPicked] = useState<string | null>(null);
+  const [dbInspect, setDbInspect] = useState<DbFileInspect | null>(null);
   const [inspectInfo, setInspectInfo] = useState<DataDirInspect | null>(null);
   const [migrateChoice, setMigrateChoice] = useState<
     "auto" | "manual" | "use-existing"
@@ -67,11 +84,68 @@ export function DataDirSection() {
   async function load() {
     setLoading(true);
     try {
-      setInfo(await dataDirApi.getInfo());
+      const [dirInfo, dbFileInfo] = await Promise.all([
+        dataDirApi.getInfo(),
+        dataDirApi.getDbFileInfo(),
+      ]);
+      setInfo(dirInfo);
+      setDbInfo(dbFileInfo);
     } catch (e) {
       message.error(`读取数据目录信息失败: ${e}`);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handlePickDbFile() {
+    try {
+      const cur = dbInfo?.currentFile ?? dbInfo?.defaultFile;
+      const defaultPath = cur ? cur.replace(/[\\/][^\\/]*$/, "") : undefined;
+      const picked = await openDialog({
+        multiple: false,
+        title: "选择数据库文件（app.db）",
+        defaultPath,
+        filters: [
+          { name: "SQLite 数据库", extensions: ["db", "sqlite", "sqlite3"] },
+        ],
+      });
+      if (typeof picked !== "string") return;
+      const ins = await dataDirApi.inspectDbFile(picked);
+      if (!ins.exists || !ins.isFile) {
+        message.error("所选文件不存在");
+        return;
+      }
+      if (!ins.isSqlite) {
+        message.error("所选文件不是有效的 SQLite 数据库（app.db）");
+        return;
+      }
+      setDbInspect(ins);
+      setDbPicked(picked);
+    } catch (e) {
+      message.error(`选择数据库文件失败: ${e}`);
+    }
+  }
+
+  async function handleConfirmDbFile() {
+    if (!dbPicked) return;
+    try {
+      await dataDirApi.setPendingDbFile(dbPicked);
+      message.success("已写入数据库文件指针；重启后使用该数据库文件");
+      setDbPicked(null);
+      setDbInspect(null);
+      await load();
+    } catch (e) {
+      message.error(String(e));
+    }
+  }
+
+  async function handleClearDbFile() {
+    try {
+      await dataDirApi.clearPendingDbFile();
+      message.success("已清除自定义数据库文件，重启后恢复默认数据库文件");
+      await load();
+    } catch (e) {
+      message.error(String(e));
     }
   }
 
@@ -296,6 +370,100 @@ export function DataDirSection() {
               }
             />
           )}
+
+          {/* ── 数据库文件（可选）：单独指定 app.db，附件仍用上方数据目录 ── */}
+          {dbInfo && (
+            <div
+              style={{
+                marginTop: 14,
+                paddingTop: 12,
+                borderTop: `1px solid ${token.colorBorderSecondary}`,
+              }}
+            >
+              <div className="flex items-center gap-2 mb-2">
+                <Database size={14} style={{ color: token.colorPrimary }} />
+                <Text strong style={{ fontSize: 13 }}>
+                  数据库文件（可选）
+                </Text>
+              </div>
+              <div className="mb-2" style={{ fontSize: 12 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  可单独指定 <Text code style={{ fontSize: 11 }}>app.db</Text>{" "}
+                  文件（放在任意磁盘），图片 / 附件 / PDF 仍使用上方的数据目录；修改后
+                  <Text strong style={{ fontSize: 12 }}>重启生效</Text>。
+                </Text>
+              </div>
+              <div className="space-y-2">
+                <PathRow
+                  label="当前数据库文件"
+                  path={dbInfo.currentFile}
+                  tag={DB_SOURCE_LABEL[dbInfo.source]}
+                  onCopy={copyPath}
+                  trailing={
+                    dbInfo.customSupported && (
+                      <Space size={4}>
+                        {dbInfo.pendingFile && dbInfo.source === "pointer" && (
+                          <Popconfirm
+                            title="恢复默认数据库文件?"
+                            description="清除自定义数据库文件指针，重启后使用数据目录下的默认 app.db。当前数据库文件不会被删除。"
+                            onConfirm={handleClearDbFile}
+                            okText="恢复默认"
+                            cancelText="取消"
+                          >
+                            <Button size="small" icon={<RotateCcw size={12} />}>
+                              恢复默认
+                            </Button>
+                          </Popconfirm>
+                        )}
+                        <Button
+                          type="primary"
+                          size="small"
+                          icon={<FolderOpen size={12} />}
+                          onClick={handlePickDbFile}
+                        >
+                          选择数据库文件…
+                        </Button>
+                      </Space>
+                    )
+                  }
+                />
+                {dbInfo.source !== "default" && (
+                  <PathRow
+                    label="默认数据库文件"
+                    path={dbInfo.defaultFile}
+                    dim
+                    onCopy={copyPath}
+                  />
+                )}
+                {dbInfo.pendingFile && dbInfo.pendingFile !== dbInfo.currentFile && (
+                  <PathRow
+                    label="待生效数据库文件"
+                    path={dbInfo.pendingFile}
+                    tag={{ label: "重启后生效", color: "orange" }}
+                    onCopy={copyPath}
+                  />
+                )}
+                {dbInfo.missingFile && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message="自定义数据库文件不可用，已回落默认数据库文件"
+                    description={
+                      <span style={{ fontSize: 12 }}>
+                        <Text code>{dbInfo.missingFile}</Text>{" "}
+                        不存在或不是有效的 SQLite 数据库（app.db）。请重新选择或恢复默认。
+                      </span>
+                    }
+                  />
+                )}
+                {!dbInfo.customSupported && (
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    当前为多开实例模式，不支持自定义数据库文件；每个实例使用各自数据目录下的默认库。
+                  </Text>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -447,6 +615,50 @@ export function DataDirSection() {
                 }
               />
             )}
+          </div>
+        )}
+      </Modal>
+
+      {/* 选择数据库文件确认 Modal */}
+      <Modal
+        title={
+          <span className="flex items-center gap-2">
+            <Database size={18} style={{ color: token.colorPrimary }} />
+            选择数据库文件
+          </span>
+        }
+        open={dbPicked != null}
+        onOk={handleConfirmDbFile}
+        onCancel={() => {
+          setDbPicked(null);
+          setDbInspect(null);
+        }}
+        okText="保存（重启生效）"
+        cancelText="取消"
+        width={560}
+        destroyOnHidden
+      >
+        {dbPicked && dbInspect && (
+          <div className="text-sm leading-6">
+            <div className="mb-2">
+              <Text type="secondary">数据库文件：</Text>
+              <Text code>{dbPicked}</Text>
+            </div>
+            <div className="mb-2">
+              <Text type="secondary">大小：</Text>
+              {formatBytes(dbInspect.size)}
+              {dbInspect.modifiedAt && ` · 最后修改：${dbInspect.modifiedAt}`}
+            </div>
+            <Alert
+              type="info"
+              showIcon
+              message="重启后生效"
+              description={
+                <span style={{ fontSize: 12 }}>
+                  仅切换数据库文件；图片、附件等仍保存在当前数据目录。原数据库文件不会被移动或删除。
+                </span>
+              }
+            />
           </div>
         )}
       </Modal>

@@ -172,7 +172,7 @@ impl Database {
              WHERE notes_fts MATCH ?1
                AND n.is_deleted = 0
                AND n.is_hidden = 0
-               AND n.is_scratch = 0
+              
                AND n.ext_missing = 0{}
              ORDER BY bm25(notes_fts, 5.0, 1.0)
                     + (julianday('now') - julianday(n.updated_at)) * 0.005
@@ -283,7 +283,7 @@ impl Database {
                     n.ext_index_only, n.ext_rel_path, m.root_path, m.read_only
              FROM notes n
              LEFT JOIN external_mounts m ON m.id = n.mount_id
-             WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_scratch = 0 AND n.ext_missing = 0 AND ({}){}
+             WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND n.ext_missing = 0 AND ({}){}
              ORDER BY _title_score ASC, n.updated_at DESC
              LIMIT ?{}",
             title_hit_expr,

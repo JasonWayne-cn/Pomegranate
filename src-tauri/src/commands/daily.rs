@@ -3,7 +3,7 @@ use crate::services::daily::DailyService;
 use crate::state::AppState;
 
 /// 列出全部日记（轻量元数据，前端按年月分组）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_all_dailies(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<DailyEntry>, String> {
@@ -11,13 +11,13 @@ pub fn list_all_dailies(
 }
 
 /// 查询每日笔记（不创建）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_daily(state: tauri::State<'_, AppState>, date: String) -> Result<Option<Note>, String> {
     DailyService::get(&state.db, &date).map_err(|e| e.to_string())
 }
 
 /// 获取或创建每日笔记
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_or_create_daily(
     state: tauri::State<'_, AppState>,
     date: String,
@@ -26,7 +26,7 @@ pub fn get_or_create_daily(
 }
 
 /// 获取某月有日记的日期列表
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_daily_dates(
     state: tauri::State<'_, AppState>,
     year: i32,
@@ -37,7 +37,7 @@ pub fn list_daily_dates(
 
 /// 找当前日期相邻的"真实存在"的日记日期，返回 (prev, next)。
 /// 用于 ← / → 跳转：跳过没写的日子，直接到上一篇/下一篇真实日记。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_daily_neighbors(
     state: tauri::State<'_, AppState>,
     date: String,
@@ -48,7 +48,7 @@ pub fn get_daily_neighbors(
 /// 快速记一笔：带 `[HH:MM]` 时间戳追加到今天的日记末尾。
 /// `images` 可选：已用 save_note_image 存进今天日记的图片相对路径。
 /// 返回当天日记的 id（前端可决定是否跳转）。
-#[tauri::command]
+#[tauri::command(async)]
 pub fn append_quick_capture(
     state: tauri::State<'_, AppState>,
     text: String,

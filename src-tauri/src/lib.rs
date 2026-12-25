@@ -640,7 +640,32 @@ pub fn run() {
             std::fs::create_dir_all(&instance_dir)?;
 
             let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-            let db_path = instance_dir.join(format!("{}app.db", prefix));
+            let default_db_path = instance_dir.join(format!("{}app.db", prefix));
+            // 自定义数据库文件（可选）：<framework>/db_file.txt 指向有效 SQLite 文件时优先；
+            // 仅默认实例生效（多开实例各用各自目录的默认库，避免共享同一库文件）。
+            let resolved_db = services::data_dir::DataDirResolver::resolve_db_file(
+                &default_db_path,
+                &framework_app_data_dir,
+                instance_id.is_none(),
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            if let Some(missing) = &resolved_db.missing_file {
+                log::warn!(
+                    "[db_file] 自定义数据库文件不可用（{}），本次启动使用默认数据库文件 {}",
+                    missing,
+                    default_db_path.display()
+                );
+            }
+            if resolved_db.source == services::data_dir::DbFileSource::Pointer {
+                log::info!(
+                    "[db_file] 使用自定义数据库文件: {}",
+                    resolved_db.current_file
+                );
+            }
+            let db_path = std::path::PathBuf::from(&resolved_db.current_file);
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             let db_path_str = db_path.to_string_lossy().to_string();
 
             let db = match database::Database::init(&db_path_str) {
@@ -1351,10 +1376,9 @@ pub fn run() {
             commands::notes::get_notes_images,
             // 卡片视图 / 移动端预览按需取正文；列表存在性（LLM / 框图）轻量查询
             commands::notes::get_notes_contents,
+            commands::notes::get_notes_previews,
             commands::notes::get_notes_presence,
             commands::notes::list_note_ids_for_reorder,
-            commands::notes::list_scratch_notes,
-            commands::notes::set_note_scratch,
             // 隐藏文档 PIN（UX 门禁，非真加密）
             commands::hidden_pin::is_hidden_pin_set,
             commands::hidden_pin::set_hidden_pin,
@@ -1381,6 +1405,10 @@ pub fn run() {
             commands::vault::decrypt_folder,
             // T-013 自定义数据目录
             commands::data_dir::get_data_dir_info,
+            commands::data_dir::get_db_file_info,
+            commands::data_dir::inspect_db_file,
+            commands::data_dir::set_pending_db_file,
+            commands::data_dir::clear_pending_db_file,
             commands::data_dir::inspect_data_dir,
             commands::data_dir::set_pending_data_dir,
             commands::data_dir::clear_pending_data_dir,
@@ -1746,6 +1774,7 @@ pub fn run() {
             commands::note_tasks::list_note_tasks,
             commands::note_tasks::list_note_tasks_for_note,
             commands::note_tasks::list_daily_note_tasks,
+            commands::note_tasks::list_daily_note_tasks_range,
             commands::note_tasks::toggle_note_task,
             commands::note_tasks::append_note_task,
             // 待办桌面便签（仅桌面端）

@@ -442,8 +442,8 @@ export function AboutDetails({
             <Image
               src="/donate-qr.png"
               alt="赞赏码"
-              width={280}
-              height={280}
+              width={140}
+              height={140}
               style={{
                 objectFit: "contain",
                 borderRadius: 8,

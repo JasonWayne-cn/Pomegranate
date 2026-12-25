@@ -17,6 +17,8 @@ interface Props {
   taskCountsByDate?: Map<string, number>;
   /** 点击格子（含未来日：支持提前规划 / 预写日记） */
   onSelectDate: (date: string) => void;
+  /** 鼠标悬停日期格（用于预取日记内容） */
+  onHoverDate?: (date: string) => void;
   /** 右键格子；hasEntry 用于决定外部菜单要不要显示「删除日记」 */
   onContextMenuDate?: (
     e: React.MouseEvent,
@@ -60,6 +62,7 @@ export function DailyMonthCalendar({
   datesWithEntry,
   taskCountsByDate,
   onSelectDate,
+  onHoverDate,
   onContextMenuDate,
 }: Props) {
   const { token } = antdTheme.useToken();
@@ -124,6 +127,7 @@ export function DailyMonthCalendar({
               key={ymd}
               type="button"
               onClick={() => onSelectDate(ymd)}
+              onMouseEnter={() => onHoverDate?.(ymd)}
               onContextMenu={(e) => onContextMenuDate?.(e, ymd, hasEntry)}
               title={
                 taskCount > 0

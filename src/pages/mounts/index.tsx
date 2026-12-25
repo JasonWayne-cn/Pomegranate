@@ -21,7 +21,6 @@ import {
   theme as antdTheme,
 } from "antd";
 import {
-  FolderInput,
   FolderOpen,
   HardDrive,
   MoreHorizontal,
@@ -301,19 +300,17 @@ export default function MountsPage() {
     }
   }
 
-  async function removeMount(mount: ExternalMount, detach: boolean) {
+  async function removeMount(mount: ExternalMount) {
     Modal.confirm({
-      title: detach ? "转为本地文档？" : "移除挂载点？",
-      content: detach
-        ? "影子文档会转换成本地文档保留在数据库中，原磁盘文件不会被删除。"
-        : "只删除索引和影子文档，磁盘上的原始文件不受影响。",
-      okText: detach ? "转为本地" : "移除索引",
-      okButtonProps: { danger: !detach },
+      title: "移除挂载点？",
+      content: "只删除索引和影子文档，磁盘上的原始文件不受影响。",
+      okText: "移除索引",
+      okButtonProps: { danger: true },
       cancelText: "取消",
       async onOk() {
         try {
-          await mountApi.remove(mount.id, detach);
-          message.success(detach ? "已转为本地文档" : "已移除挂载点");
+          await mountApi.remove(mount.id);
+          message.success("已移除挂载点");
           await loadMounts();
         } catch (e) {
           message.error(`操作失败: ${e}`);
@@ -540,29 +537,14 @@ export default function MountsPage() {
                       >
                         设置
                       </Button>
-                      <Dropdown
-                        menu={{
-                          items: [
-                            {
-                              key: "detach",
-                              icon: <FolderInput size={13} />,
-                              label: "转为本地文档",
-                              onClick: () => removeMount(m, true),
-                            },
-                            {
-                              key: "remove",
-                              icon: <Trash2 size={13} />,
-                              label: "移除索引",
-                              danger: true,
-                              onClick: () => removeMount(m, false),
-                            },
-                          ],
-                        }}
+                      <Button
+                        size="small"
+                        danger
+                        icon={<Trash2 size={13} />}
+                        onClick={() => removeMount(m)}
                       >
-                        <Button size="small" danger>
-                          移除
-                        </Button>
-                      </Dropdown>
+                        移除索引
+                      </Button>
                     </Space>
                   </div>
                 </div>

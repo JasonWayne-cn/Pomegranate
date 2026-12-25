@@ -6,6 +6,18 @@ use tauri::Emitter;
 use crate::services::note_tasks::{self, NoteTask, NoteTaskToggleResult};
 use crate::state::AppState;
 
+/// 只汇总指定日期区间内的日记任务（月历可见范围，避免扫全部历史日记）
+#[tauri::command(async)]
+pub fn list_daily_note_tasks_range(
+    state: tauri::State<'_, AppState>,
+    include_done: bool,
+    start_date: String,
+    end_date: String,
+) -> Result<Vec<NoteTask>, String> {
+    note_tasks::list_daily_range(&state.db, &start_date, &end_date, include_done)
+        .map_err(|e| e.to_string())
+}
+
 /// 汇总笔记里的任务；`include_done = false` 只要未完成的
 #[tauri::command(async)]
 pub fn list_note_tasks(

@@ -291,6 +291,44 @@ impl NoteService {
         db.list_note_presence(note_ids)
     }
 
+    /// 批量生成卡片预览摘要：后端把 Markdown/HTML 转纯文本并截断到 `max_chars`，
+    /// 前端不再拉整篇正文做解析（`notePreviewText` 的语义在 Rust 侧保持简化版）。
+    pub fn previews(
+        db: &Database,
+        note_ids: &[i64],
+        max_chars: Option<usize>,
+    ) -> Result<Vec<crate::models::NotePreviewItem>, AppError> {
+        let max = max_chars.unwrap_or(360).clamp(1, 2000);
+        let rows = db.get_note_preview_sources(note_ids)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, title, content, note_type)| {
+                let preview = if note_type == "whiteboard" {
+                    "白板".to_string()
+                } else {
+                    // 保留换行先剥标记：第一行恰好是标题时跳过，避免卡片标题重复出现
+                    let plain = kb_core::plain_text::markdown_to_plain(&content, true);
+                    let title = title.trim();
+                    let lines: Vec<&str> = plain.lines().collect();
+                    let body = if !title.is_empty()
+                        && lines.first().map(|l| l.trim()) == Some(title)
+                    {
+                        lines[1..].join(" ")
+                    } else {
+                        lines.join(" ")
+                    };
+                    body.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(max)
+                        .collect::<String>()
+                };
+                crate::models::NotePreviewItem { id, preview }
+            })
+            .collect())
+    }
+
     // ─── T-003 隐藏文档 ────────────────────────────
 
     /// 切换文档"隐藏"状态
@@ -330,28 +368,6 @@ impl NoteService {
     /// 按文件夹统计隐藏文档数量（None=未分类）
     pub fn list_hidden_folder_counts(db: &Database) -> Result<Vec<HiddenFolderCount>, AppError> {
         db.list_hidden_folder_counts()
-    }
-
-    /// 列出"临时编辑"文档（以临时方式打开的外部 .md）—— 用于「临时文件」面板
-    pub fn list_scratch(
-        db: &Database,
-        page: Option<usize>,
-        page_size: Option<usize>,
-    ) -> Result<PageResult<Note>, AppError> {
-        let page = page.unwrap_or(1).max(1);
-        let page_size = page_size.unwrap_or(20).clamp(1, 100);
-        let (items, total) = db.list_scratch_notes(page, page_size)?;
-        Ok(PageResult {
-            items,
-            total,
-            page,
-            page_size,
-        })
-    }
-
-    /// 设置 / 取消"临时编辑"标记（取消 = 转为正式文档，回到主列表与搜索）
-    pub fn set_scratch(db: &Database, id: i64, scratch: bool) -> Result<(), AppError> {
-        db.set_note_scratch(id, scratch)
     }
 
     // ─── T-007 文档加密 ────────────────────────────
@@ -570,5 +586,93 @@ impl NoteService {
         }
 
         Ok(crate::services::markdown::markdown_to_html(&body))
+    }
+}
+
+#[cfg(test)]
+mod preview_and_daily_range_tests {
+    use super::*;
+    use crate::database::Database;
+    use crate::models::{NoteInput, NotePreviewItem};
+    use crate::services::note_tasks;
+
+    fn make_note(db: &Database, title: &str, content: &str) -> i64 {
+        db.create_note(&NoteInput {
+            title: title.into(),
+            content: content.into(),
+            folder_id: None,
+        })
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn previews_strip_markdown_and_skip_duplicate_title() {
+        let db = Database::init(":memory:").unwrap();
+        let id = make_note(
+            &db,
+            "标题甲",
+            "# 标题甲\n\n**加粗** 与 [[双链]] 和 [链接](https://x.com)，后面很长很长的一段文字",
+        );
+        let items: Vec<NotePreviewItem> = NoteService::previews(&db, &[id], Some(10)).unwrap();
+        assert_eq!(items.len(), 1);
+        let p = &items[0].preview;
+        assert!(p.starts_with("加粗"), "应剥掉 markdown 并跳过重复标题: {p}");
+        assert!(p.chars().count() <= 10, "应按字符截断: {p}");
+    }
+
+    #[test]
+    fn migration_removes_is_scratch_and_rebuilds_indexes() {
+        let db = Database::init(":memory:").unwrap();
+        let conn = db.conn_lock().unwrap();
+        let cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(notes)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!cols.iter().any(|c| c == "is_scratch"), "is_scratch 列应已删除");
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_notes_active_pinned','idx_notes_stats')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 2, "重建的两个性能索引应存在");
+        let scratch_idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_notes_scratch'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(scratch_idx, 0, "idx_notes_scratch 应已删除");
+    }
+
+    #[test]
+    fn daily_task_range_only_returns_notes_inside_range() {
+        let db = Database::init(":memory:").unwrap();
+        // 15 号、20 号各一篇日记，查询 16~19 号应返回空
+        for date in ["2026-12-15", "2026-12-20"] {
+            db.create_note_with_uuid(
+                &NoteInput {
+                    title: format!("{date} 的日记"),
+                    content: "- [ ] 任务".into(),
+                    folder_id: None,
+                },
+                &format!("uuid-{date}"),
+                true,
+                Some(date),
+                false,
+            )
+            .unwrap();
+        }
+        let none = note_tasks::list_daily_range(&db, "2026-12-16", "2026-12-19", true).unwrap();
+        assert!(none.is_empty(), "区间外不应返回: {none:?}");
+        let hit = note_tasks::list_daily_range(&db, "2026-12-14", "2026-12-16", true).unwrap();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].text, "任务");
     }
 }

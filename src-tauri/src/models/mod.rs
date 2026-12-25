@@ -284,9 +284,6 @@ pub struct Note {
     pub is_hidden: bool,
     /// T-007: 是否加密。前端据此决定是否显示"已加密"/"解锁查看"按钮
     pub is_encrypted: bool,
-    /// 临时编辑（外部 .md 临时打开，不入主列表/搜索/双链）
-    #[serde(default)]
-    pub is_scratch: bool,
     pub word_count: i64,
     pub created_at: String,
     pub updated_at: String,
@@ -335,6 +332,13 @@ pub struct NoteInput {
 pub struct NoteContentItem {
     pub id: i64,
     pub content: String,
+}
+
+/// 文档卡片预览摘要（后端纯文本提取 + 截断，避免前端拉整篇正文再解析）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotePreviewItem {
+    pub id: i64,
+    pub preview: String,
 }
 
 /// 文档在列表中的轻量存在性标识（不读正文）
@@ -893,8 +897,6 @@ pub struct OpenMarkdownResult {
     pub note_id: i64,
     /// true = 检测到源文件内容有变化，已覆盖回文档（前端可据此提示）
     pub was_synced: bool,
-    /// 这条文档当前是否为「临时编辑」状态
-    pub is_scratch: bool,
 }
 
 /// 外部 Markdown「仅浏览」预览结果：只读读取磁盘文件，不写入数据库

@@ -28,6 +28,7 @@ import { CloseCircleFilled } from "@ant-design/icons";
 import { dailyApi, linkApi, noteApi, templateApi } from "@/lib/api";
 import { useModuleConfig } from "@/hooks/useModuleConfig";
 import { todayYmd } from "@/lib/utils";
+import { prefetchDaily, takePrefetchedDaily, clearDailyPrefetch } from "@/lib/dailyPrefetch";
 import { MicButton } from "@/components/MicButton";
 import { TiptapEditor } from "@/components/editor";
 import { EditorOutline } from "@/components/editor/EditorOutline";
@@ -171,7 +172,9 @@ function DesktopDailyPage() {
     loadedDateRef.current = null;
     setLoading(true);
     try {
-      const n = await dailyApi.get(d);
+      // 悬停预取过的日期直接用缓存 Promise，点击后无需再等一次 IPC
+      const prefetched = takePrefetchedDaily(d);
+      const n = prefetched ? await prefetched : await dailyApi.get(d);
       if (seq !== loadSeqRef.current) return;
       if (n) {
         setNote(n);
@@ -316,6 +319,7 @@ function DesktopDailyPage() {
   const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
   useEffect(() => {
     if (notesRefreshTick === 0) return; // 初始化跳过
+    clearDailyPrefetch();
     setDatesByMonth(new Map());
     loadingMonthsRef.current.clear();
     const d = dayjs(date);
@@ -512,10 +516,19 @@ function DesktopDailyPage() {
               const dateStr = d.format("YYYY-MM-DD");
               const hasDaily =
                 datesByMonth.get(monthKey)?.has(dateStr) ?? false;
-              if (!hasDaily) return info.originNode;
+              if (!hasDaily) {
+                return (
+                  <div onMouseEnter={() => prefetchDaily(dateStr)}>
+                    {info.originNode}
+                  </div>
+                );
+              }
               return (
                 // paddingBottom 撑开外层给圆点专属空间；不依赖负 bottom（被 cell 容器裁切风险）
-                <div style={{ position: "relative", paddingBottom: 8 }}>
+                <div
+                  style={{ position: "relative", paddingBottom: 8 }}
+                  onMouseEnter={() => prefetchDaily(dateStr)}
+                >
                   {info.originNode}
                   <span
                     aria-hidden
@@ -650,13 +663,27 @@ function DesktopDailyPage() {
             />
           </div>
         ) : (
-        <div className="editor-content-area" data-tour="daily-editor">
-          {loading ? (
-            <div className="flex items-center justify-center flex-1">
+        <div
+          className="editor-content-area"
+          data-tour="daily-editor"
+          style={{ position: "relative" }}
+        >
+          {loading && (
+            <div
+              style={{
+                position: "absolute",
+                inset: 0,
+                zIndex: 10,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                background: token.colorBgContainer,
+              }}
+            >
               <Spin size="large" />
             </div>
-          ) : (
-            <>
+          )}
+          <>
               {/* 标题：用 position:relative 父级 + 绝对定位 mic / clear 模拟 suffix。
                   不直接用 antd Input.suffix / allowClear——两者都会包一层
                   .ant-input-affix-wrapper 把 borderless 大标题撑成白底大框。 */}
@@ -739,7 +766,6 @@ function DesktopDailyPage() {
                 onEditorReady={setEditorInstance}
               />
             </>
-          )}
         </div>
         )}
 

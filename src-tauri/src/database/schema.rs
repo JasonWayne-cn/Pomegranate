@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 109;
+pub const SCHEMA_VERSION: i32 = 111;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -146,6 +146,8 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             106 => migrate_v106_to_v107(conn)?,
             107 => migrate_v107_to_v108(conn)?,
             108 => migrate_v108_to_v109(conn)?,
+            109 => migrate_v109_to_v110(conn)?,
+            110 => migrate_v110_to_v111(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4521,6 +4523,88 @@ fn looks_absolute_path(s: &str) -> bool {
     let has_drive =
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\');
     has_drive || s.starts_with('/') || s.starts_with(r"\\")
+}
+
+/// v109 -> v110：性能优化索引 + ANALYZE。
+///
+/// 背景（见 docs/plans/2026-12-25-performance-optimization.md）：
+/// - notes 从未在导入后重新 ANALYZE，优化器误选布尔列低选择性索引（如 idx_notes_scratch），
+///   导致「今日任务」「文档列表」全表扫描；
+/// - 写作活力按 DATE(updated_at)=? 过滤，列上套函数索引失效；
+/// - 首页统计/趋势缺少可用的覆盖/范围索引。
+///
+/// 索引均带精确 WHERE 谓词，查询侧需复用同一组谓词（is_deleted / ext_index_only 等）。
+fn migrate_v109_to_v110(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v109 -> v110 (性能优化索引 + ANALYZE)");
+
+    conn.execute_batch(
+        "
+        -- 写作活力 / 写作趋势：按 updated_at 范围扫描 + word_count 覆盖
+        CREATE INDEX IF NOT EXISTS idx_notes_written
+            ON notes(updated_at, word_count)
+            WHERE is_deleted = 0 AND ext_index_only = 0;
+
+        -- 日记任务：按 daily_date 定位当天/月历可见范围，保留 updated_at 排序
+        CREATE INDEX IF NOT EXISTS idx_notes_daily_active
+            ON notes(daily_date, updated_at DESC)
+            WHERE is_daily = 1 AND is_deleted = 0;
+
+        -- 文档列表：活跃正式文档按「置顶 + 更新时间」有序，避免临时 B-Tree 排序
+        CREATE INDEX IF NOT EXISTS idx_notes_active_pinned
+            ON notes(is_pinned DESC, updated_at DESC, id DESC)
+            WHERE is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0
+              AND is_daily = 0 AND ext_missing = 0;
+
+        -- 首页 Dashboard 统计：覆盖索引（index-only scan）
+        CREATE INDEX IF NOT EXISTS idx_notes_stats
+            ON notes(is_hidden, is_scratch, is_daily, ext_missing, word_count, updated_at)
+            WHERE is_deleted = 0 AND ext_index_only = 0;
+
+        -- 补统计信息：修复优化器在 notes 上误选低选择性索引的问题
+        ANALYZE notes;
+        ",
+    )?;
+
+    set_version(conn, 110)?;
+    Ok(())
+}
+
+/// v110 -> v111：移除已废弃的「临时编辑」字段 `is_scratch` 及相关索引。
+///
+/// SQLite `DROP COLUMN` 要求该列不被任何索引 / 触发器 / 视图引用：
+/// 1) 先删引用 is_scratch 的三个索引（idx_notes_scratch / active_pinned / stats）
+/// 2) DROP COLUMN is_scratch
+/// 3) 按去掉 is_scratch 后的列集重建 v110 的两个性能索引，并刷新统计信息
+fn migrate_v110_to_v111(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v110 -> v111 (移除 is_scratch 临时编辑字段)");
+
+    let cols = list_columns(conn, "notes")?;
+    conn.execute_batch(
+        "
+        DROP INDEX IF EXISTS idx_notes_scratch;
+        DROP INDEX IF EXISTS idx_notes_active_pinned;
+        DROP INDEX IF EXISTS idx_notes_stats;
+        ",
+    )?;
+    if cols.iter().any(|c| c == "is_scratch") {
+        conn.execute_batch("ALTER TABLE notes DROP COLUMN is_scratch;")?;
+    }
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_notes_active_pinned
+            ON notes(is_pinned DESC, updated_at DESC, id DESC)
+            WHERE is_deleted = 0 AND is_hidden = 0 AND is_daily = 0 AND ext_missing = 0;
+
+        CREATE INDEX IF NOT EXISTS idx_notes_stats
+            ON notes(is_hidden, is_daily, ext_missing, word_count, updated_at)
+            WHERE is_deleted = 0 AND ext_index_only = 0;
+
+        ANALYZE notes;
+        ",
+    )?;
+
+    set_version(conn, 111)?;
+    Ok(())
 }
 
 #[cfg(test)]

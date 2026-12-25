@@ -566,7 +566,7 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes WHERE id = ?1",
         )?;
 
@@ -589,7 +589,6 @@ impl Database {
                     source_file_type: row.get(13)?,
                     sort_order: row.get(14)?,
                     note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
                 })
             })
             .ok();
@@ -670,8 +669,6 @@ impl Database {
 
         // 构建 WHERE 条件（始终过滤已删除 + 隐藏 + 临时 + 日记）
         // T-003: is_hidden=0 在所有主列表入口强制过滤；隐藏文档只能从 /hidden 专用页访问
-        // is_scratch=0 同理：以"临时编辑"方式打开的外部 .md 不进主列表，走专用面板
-        //（用户拿本应用改一份外部 README 时，不希望它混进自己的知识库列表）
         // 日记 is_daily=1 也无条件过滤：所有用户视角的「文档列表」（主列表 / 未分类 / 文件夹）
         // 都不显示日记，日记只走 📅 每日笔记专用面板。
         // 不影响 FTS 全文搜索 / MCP / AI RAG —— 那些走独立查询路径。
@@ -682,7 +679,6 @@ impl Database {
         let mut conditions = vec![
             "is_deleted = 0".to_string(),
             "is_hidden = 0".to_string(),
-            "is_scratch = 0".to_string(),
             "is_daily = 0".to_string(),
             "ext_missing = 0".to_string(),
         ];
@@ -786,7 +782,6 @@ impl Database {
                 source_file_type: row.get(12)?,
                 sort_order: row.get(13)?,
                 note_type: row.get(14)?,
-                is_scratch: row.get::<_, i32>(15)? != 0,
             })
         };
         // 按「任务」排序（tasks）。任务不落库，只能在 Rust 侧扫正文解析：
@@ -796,7 +791,7 @@ impl Database {
         if mode == "tasks" {
             let desc = sort_desc.unwrap_or(true);
             let list_sql = format!(
-                "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+                "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
                  FROM notes {} ORDER BY is_pinned DESC, updated_at DESC",
                 where_clause,
             );
@@ -820,7 +815,6 @@ impl Database {
                         source_file_type: row.get(13)?,
                         sort_order: row.get(14)?,
                         note_type: row.get(15)?,
-                        is_scratch: row.get::<_, i32>(16)? != 0,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -879,7 +873,7 @@ impl Database {
             _ => format!("is_pinned DESC, updated_at {dir}"),
         };
         let data_sql = format!(
-            "SELECT id, title, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes {} ORDER BY {} LIMIT ?{} OFFSET ?{}",
             where_clause,
             order_clause,
@@ -935,6 +929,51 @@ impl Database {
         let rows = stmt
             .query_map(params_from_iter(unique.iter()), |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 按 id 批量取卡片预览所需的轻量源数据（id, 标题, 正文, 类型）。
+    /// 只用于后端生成截断摘要；不把整篇正文回传前端。
+    pub fn get_note_preview_sources(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<(i64, String, String, String)>, AppError> {
+        let mut unique: Vec<i64> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            if seen.insert(*id) {
+                unique.push(*id);
+                if unique.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let placeholders = (1..=unique.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, title, content, note_type FROM notes WHERE id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(unique.iter()), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -1189,7 +1228,7 @@ impl Database {
         let offset = (page.saturating_sub(1)) * page_size;
         let select_sql = format!(
             "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted,
-                    word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+                    word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes
              WHERE is_deleted = 0 AND is_hidden = 1{}
              ORDER BY updated_at DESC
@@ -1215,7 +1254,6 @@ impl Database {
                 source_file_type: row.get(13)?,
                 sort_order: row.get(14)?,
                 note_type: row.get(15)?,
-                is_scratch: row.get::<_, i32>(16)? != 0,
             })
         };
         let notes = if has_folder_param {
@@ -1274,102 +1312,6 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
-    }
-
-    // ─── 临时编辑（scratch）DAO ───────────────────
-
-    /// 列出"临时编辑"文档（以临时方式打开的外部 .md）
-    ///
-    /// 与 list_notes 相反：只取 is_scratch=1。不做目录过滤 —— 临时文件本就不归属
-    /// 用户的文件夹体系，按最近改动倒序平铺即可。
-    pub fn list_scratch_notes(
-        &self,
-        page: usize,
-        page_size: usize,
-    ) -> Result<(Vec<Note>, usize), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-
-        let total: usize = conn.query_row(
-            "SELECT COUNT(*) FROM notes WHERE is_deleted = 0 AND is_scratch = 1",
-            [],
-            |row| row.get(0),
-        )?;
-
-        let offset = (page.saturating_sub(1)) * page_size;
-        let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted,
-                    word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
-             FROM notes
-             WHERE is_deleted = 0 AND is_scratch = 1
-             ORDER BY updated_at DESC
-             LIMIT ?1 OFFSET ?2",
-        )?;
-        let notes = stmt
-            .query_map(params![page_size as i64, offset as i64], |row| {
-                Ok(Note {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    content: row.get(2)?,
-                    folder_id: row.get(3)?,
-                    is_daily: row.get::<_, i32>(4)? != 0,
-                    daily_date: row.get(5)?,
-                    is_pinned: row.get::<_, i32>(6)? != 0,
-                    is_hidden: row.get::<_, i32>(7)? != 0,
-                    is_encrypted: row.get::<_, i32>(8)? != 0,
-                    word_count: row.get(9)?,
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
-                    source_file_path: row.get(12)?,
-                    source_file_type: row.get(13)?,
-                    sort_order: row.get(14)?,
-                    note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok((notes, total))
-    }
-
-    /// 读取文档的"临时编辑"标记（文档不存在按 false 处理）
-    ///
-    /// 单独开一个轻查询而不是走 get_note：调用方（打开 .md 的去重分支）只关心这一位，
-    /// 没必要把整篇 content 拉进内存。
-    pub fn get_note_scratch(&self, id: i64) -> Result<bool, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let v: Option<i32> = conn
-            .query_row(
-                "SELECT is_scratch FROM notes WHERE id = ?1 AND is_deleted = 0",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(v.unwrap_or(0) != 0)
-    }
-
-    /// 设置文档的"临时编辑"标记
-    ///
-    /// `false` = 转为正式文档：立刻回到主列表 / 搜索 / 双链。
-    /// 只动这一列，不碰 updated_at —— 归档动作不该让同步误判"本端改过内容"。
-    pub fn set_note_scratch(&self, id: i64, scratch: bool) -> Result<(), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let affected = conn.execute(
-            "UPDATE notes SET is_scratch = ?1 WHERE id = ?2 AND is_deleted = 0",
-            params![if scratch { 1 } else { 0 }, id],
-        )?;
-        if affected == 0 {
-            return Err(AppError::NotFound(format!("文档 {} 不存在", id)));
-        }
-        Ok(())
     }
 
     // ─── 置顶 & 移动 DAO ─────────────────────────
@@ -1437,7 +1379,6 @@ impl Database {
         let mut conditions = vec![
             "is_deleted = 0".to_string(),
             "is_hidden = 0".to_string(),
-            "is_scratch = 0".to_string(),
             "is_daily = 0".to_string(),
             "ext_missing = 0".to_string(),
         ];
@@ -1660,7 +1601,7 @@ impl Database {
         // 查询分页数据
         let offset = (page.saturating_sub(1)) * page_size;
         let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes WHERE is_deleted = 1
              ORDER BY deleted_at DESC
              LIMIT ?1 OFFSET ?2",
@@ -1685,7 +1626,6 @@ impl Database {
                     source_file_type: row.get(13)?,
                     sort_order: row.get(14)?,
                     note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1839,7 +1779,7 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes WHERE is_daily = 1 AND daily_date = ?1 AND is_deleted = 0",
         )?;
 
@@ -1862,7 +1802,6 @@ impl Database {
                     source_file_type: row.get(13)?,
                     sort_order: row.get(14)?,
                     note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
                 })
             })
             .ok();
@@ -1879,7 +1818,7 @@ impl Database {
 
         // 先查询是否已存在
         let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes WHERE is_daily = 1 AND daily_date = ?1 AND is_deleted = 0",
         )?;
 
@@ -1902,7 +1841,6 @@ impl Database {
                     source_file_type: row.get(13)?,
                     sort_order: row.get(14)?,
                     note_type: row.get(15)?,
-                    is_scratch: row.get::<_, i32>(16)? != 0,
                 })
             })
             .ok();
@@ -2111,7 +2049,7 @@ impl Database {
         id: i64,
     ) -> Result<Note, AppError> {
         let mut stmt = conn.prepare(
-            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type, is_scratch
+            "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
              FROM notes WHERE id = ?1",
         )?;
 
@@ -2133,7 +2071,6 @@ impl Database {
                 source_file_type: row.get(13)?,
                 sort_order: row.get(14)?,
                 note_type: row.get(15)?,
-                is_scratch: row.get::<_, i32>(16)? != 0,
             })
         })?;
 

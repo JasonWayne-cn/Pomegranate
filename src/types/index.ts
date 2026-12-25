@@ -607,12 +607,6 @@ export interface Note {
   is_hidden: boolean;
   /** T-007: 是否加密。content 字段会是占位符，真实内容需调 decryptNote */
   is_encrypted: boolean;
-  /**
-   * 是否"临时编辑"。以临时方式打开的外部 .md：照常写回原文件，
-   * 但不进主列表 / 搜索 / 双链 / RAG，只在「临时文件」面板可见。
-   * 与 is_hidden 的区别：那个是隐私（配 PIN），这个只是"不想污染知识库"。
-   */
-  is_scratch: boolean;
   word_count: number;
   created_at: string;
   updated_at: string;
@@ -630,6 +624,12 @@ export interface Note {
 export interface NoteContentItem {
   id: number;
   content: string;
+}
+
+/** 文档卡片预览摘要（后端纯文本提取 + 截断） */
+export interface NotePreviewItem {
+  id: number;
+  preview: string;
 }
 
 /** 文档在列表中的轻量存在性标识（不读正文） */
@@ -1886,11 +1886,6 @@ export interface OpenMarkdownResult {
   noteId: number;
   /** 检测到源文件有变化并已同步回文档 */
   wasSynced: boolean;
-  /**
-   * 这条文档当前是否为"临时编辑"状态。
-   * 不等于打开时传的 asScratch —— 复用一条已有正式文档时不会被降级成临时。
-   */
-  isScratch: boolean;
 }
 
 /** 外部 Markdown「仅浏览」预览结果（只读，不写入数据库） */
@@ -2846,6 +2841,35 @@ export interface ResolvedDataDir {
   pendingDir: string | null;
   /** 指针指向的目录不存在时回落默认目录，并在此返回丢失的路径 */
   missingDir?: string | null;
+}
+
+/** 数据库文件来源：pointer = 用户在设置中选择的 app.db 文件；default = <数据目录>/app.db */
+export type DbFileSource = "pointer" | "default";
+
+/** 当前数据库文件解析结果（可选自定义 app.db 文件） */
+export interface ResolvedDbFile {
+  /** 默认数据库文件路径（当前数据目录下） */
+  defaultFile: string;
+  /** 当前实际打开的数据库文件 */
+  currentFile: string;
+  source: DbFileSource;
+  /** 待生效（已写入指针、重启后使用）的自定义文件路径 */
+  pendingFile: string | null;
+  /** 指针指向但不可用（不存在/无效）的文件路径 */
+  missingFile?: string | null;
+  /** 多开实例下不支持自定义数据库文件 */
+  customSupported: boolean;
+}
+
+/** 选择数据库文件前的只读探查结果 */
+export interface DbFileInspect {
+  path: string;
+  exists: boolean;
+  isFile: boolean;
+  isSqlite: boolean;
+  /** 主文件 + WAL + SHM 总字节数 */
+  size: number;
+  modifiedAt: string | null;
 }
 
 /** 启动期数据库恢复提示 */

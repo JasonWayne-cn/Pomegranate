@@ -49,7 +49,7 @@ pub async fn sync_import_from_file(
     // T-S050: 若导入文件是加密快照需提供密码；明文文件传 None
     backup_password: Option<String>,
 ) -> Result<SyncManifest, String> {
-    let db_path = resolve_db_path(&state.data_dir);
+    let db_path = resolve_db_path(state.inner());
     let db_path_str = db_path.to_string_lossy().into_owned();
     // 开始时间先记着 —— 历史记录要等 db 替换 + reopen 之后才能写进**新库**
     // （否则写在旧库里，随替换一起消失，见 sync_history_record_done 的说明）
@@ -171,7 +171,7 @@ pub async fn sync_webdav_pull(
     backup_password: Option<String>,
 ) -> Result<SyncManifest, String> {
     let password = resolve_password(&state.db, &config)?;
-    let db_path = resolve_db_path(&state.data_dir);
+    let db_path = resolve_db_path(state.inner());
     let db_path_str = db_path.to_string_lossy().into_owned();
 
     // 同 sync_import_from_file：历史记录延后到 reopen 之后写新库
@@ -364,10 +364,13 @@ fn resolve_password(
     }
 }
 
-/// 返回当前 DB 文件的实际路径（dev 模式带 dev- 前缀）
-fn resolve_db_path(data_dir: &std::path::Path) -> PathBuf {
+/// 返回当前实例实际打开的 DB 文件路径（兼容自定义 app.db 文件；回落默认数据目录路径）
+fn resolve_db_path(state: &AppState) -> PathBuf {
+    if let Some(p) = state.db.file_path() {
+        return PathBuf::from(p);
+    }
     let prefix = if cfg!(debug_assertions) { "dev-" } else { "" };
-    data_dir.join(format!("{}app.db", prefix))
+    state.data_dir.join(format!("{}app.db", prefix))
 }
 
 fn record_history(

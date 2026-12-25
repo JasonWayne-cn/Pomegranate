@@ -393,28 +393,6 @@ impl Database {
         Ok(())
     }
 
-    /// 卸载但保留内容：影子文档转成普通本地文档，文件夹树丢弃
-    pub fn detach_external_mount(&self, id: i64) -> Result<(), AppError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let tx = conn.transaction()?;
-        // 先把文档移出外部文件夹，避免 folder 删除后 folder_id 指向不存在的行
-        tx.execute("UPDATE notes SET folder_id = NULL WHERE mount_id = ?1", params![id])?;
-        tx.execute("DELETE FROM folders WHERE mount_id = ?1", params![id])?;
-        tx.execute(
-            "UPDATE notes
-             SET storage_kind = 'db', mount_id = NULL, ext_rel_path = NULL,
-                 ext_missing = 0, ext_mtime = NULL, ext_size = NULL, ext_hash = NULL
-             WHERE mount_id = ?1",
-            params![id],
-        )?;
-        tx.execute("DELETE FROM external_mounts WHERE id = ?1", params![id])?;
-        tx.commit()?;
-        Ok(())
-    }
-
     // ─── 文件夹镜像 ─────────────────────────────
 
     /// 确保 mount 内某个相对目录存在，返回最深一层的 folder_id
@@ -947,13 +925,13 @@ impl Database {
                      storage_kind, mount_id, ext_rel_path, ext_mtime, ext_size, ext_hash,
                      ext_indexed_hash, ext_indexed_at, ext_stale,
                      ext_index_status, ext_index_error,
-                     ext_missing, is_scratch, source_file_path, source_file_type,
+                     ext_missing, source_file_path, source_file_type,
                      ext_index_only, sort_order)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6,
                          'external', ?7, ?8, ?9, ?10, ?11,
                          ?12, datetime('now', 'localtime'), 0,
                          ?13, ?14,
-                         0, 0, ?15, ?16, ?17,
+                         0, ?15, ?16, ?17,
                          COALESCE(
                              (SELECT MAX(sort_order) FROM notes
                               WHERE COALESCE(folder_id, -1) = COALESCE(?3, -1) AND is_deleted = 0),
@@ -1568,36 +1546,6 @@ mod tests {
         assert!(meta.stale);
     }
 
-    #[test]
-    fn detach_keeps_note_as_local() {
-        let db = Database::init(":memory:").unwrap();
-        let mount = db.create_external_mount(&test_input()).unwrap();
-        let (note_id, _) = db
-            .upsert_external_note(
-                mount.id,
-                "a.md",
-                mount.root_folder_id,
-                "A",
-                "content",
-                "hash",
-                "hash",
-                "hash",
-                1,
-                7,
-                Some("C:\\tmp\\kb-mount-test\\a.md"),
-                Some("md"),
-                Some("ok"),
-                None,
-                false,
-            )
-            .unwrap();
-
-        db.detach_external_mount(mount.id).unwrap();
-        assert!(db.get_external_mount_by_id(mount.id).unwrap().is_none());
-        let note = db.get_note(note_id).unwrap().unwrap();
-        assert_eq!(note.title, "A");
-        assert!(db.get_external_note_meta(note_id).unwrap().is_none());
-    }
 
     #[test]
     fn relocate_note_and_prune_old_mirror_folders() {
