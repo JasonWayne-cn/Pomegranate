@@ -63,19 +63,18 @@ function clamp(n: number, min: number, max: number): number {
 }
 
 /**
- * 默认布局（当前使用布局，重置布局时恢复到此）：
- *   ① 今日任务 16 列 + 随手记 32 列（均为 4 行高 ≈ 原 1 档）
- *   ② 最近编辑 24 列 + AI 助手 24 列（8 行高 ≈ 原 2 档）
- *   ③ 写作活力 32 列 + 待办 16 列（8 行高 ≈ 原 2 档）
- * （数值均为 48 列 / 4 倍细网格单位）
+ * 默认布局（当前使用布局，重置布局时恢复到此；数值为 48 列 / 4 倍细网格单位）：
+ *   ① 今日任务 12 列 + 随手记 36 列（4 行高）
+ *   ② 最近编辑 23 列 + AI 助手 25 列（8 行高）
+ *   ③ 写作活力 31 列（7 行高）+ 待办 17 列（7 行高）
  */
 export const DEFAULT_LAYOUT: WidgetLayout[] = [
-  { id: "daily-tasks", colSpan: 16, rowSpan: 4 },
-  { id: "quick-note", colSpan: 32, rowSpan: 4 },
-  { id: "recent", colSpan: 24, rowSpan: 8 },
-  { id: "ai", colSpan: 24, rowSpan: 8 },
-  { id: "writing-stat", colSpan: 32, rowSpan: 8 },
-  { id: "todo", colSpan: 16, rowSpan: 8 },
+  { id: "daily-tasks", colSpan: 12, rowSpan: 4 },
+  { id: "quick-note", colSpan: 36, rowSpan: 4 },
+  { id: "recent", colSpan: 23, rowSpan: 8 },
+  { id: "ai", colSpan: 25, rowSpan: 8 },
+  { id: "writing-stat", colSpan: 31, rowSpan: 7 },
+  { id: "todo", colSpan: 17, rowSpan: 7 },
 ];
 
 const STORE_FILE = "home-layout.json";

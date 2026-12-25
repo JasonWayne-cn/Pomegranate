@@ -119,7 +119,7 @@ function NotesListSection() {
   return (
     <Card
       id="settings-notes-list"
-      title={<span className="flex items-center gap-2"><Layers size={16} />笔记列表</span>}
+      title={<span className="flex items-center gap-2"><Layers size={16} />文档列表</span>}
     >
       <div className="flex items-center justify-between py-1">
         <div>
@@ -142,7 +142,7 @@ function NotesListSection() {
       <div className="flex items-center justify-between py-1" style={{ marginTop: 8 }}>
         <div>
           <div>每页条数</div>
-          <Text type="secondary" style={{ fontSize: 12 }}>文档列表默认每页 30 条，最大 100 条。</Text>
+          <Text type="secondary" style={{ fontSize: 12 }}>文档列表默认每页 20 条，最大 100 条。</Text>
         </div>
         <Select
           size="small"

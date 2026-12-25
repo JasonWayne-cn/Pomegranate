@@ -89,7 +89,7 @@ export const SETTINGS_GROUPS: SettingsGroup[] = [
     label: "文档设置",
     icon: FileText,
     sections: [
-      { id: "settings-notes-list", label: "笔记列表", icon: List, keywords: "行距 每页条数 列表 密度" },
+      { id: "settings-notes-list", label: "文档列表", icon: List, keywords: "行距 每页条数 列表 密度" },
       { id: "settings-templates", label: "文档模板", icon: LayoutTemplate, keywords: "模板 新建 编辑" },
       { id: "settings-editor", label: "编辑器排版", icon: Type, keywords: "字体 字号 行高 标题编号 大纲 阅读模式 纸张 编辑器外观 排版" },
     ],

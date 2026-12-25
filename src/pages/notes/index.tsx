@@ -811,7 +811,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   const presenceReqRef = useRef(0);
   const [keyword, setKeyword] = useState(searchParams.get("keyword") || "");
   const [viewMode, setViewMode] = useState<ViewMode>("list");
-  /** 列表视图每页条数：持久化在 store（默认 30，上限 100） */
+  /** 列表视图每页条数：持久化在 store（默认 20，上限 100） */
   const listPageSize = useAppStore((s) => s.notesPageSize);
   const setListPageSize = useAppStore((s) => s.setNotesPageSize);
   /** 列表排序模式（仅 list 视图生效）。"custom" 才启用拖拽排序；默认按修改时间倒序 */

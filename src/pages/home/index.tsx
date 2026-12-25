@@ -27,6 +27,7 @@ import {
   Trash2,
   ExternalLink,
   ChevronRight,
+  ChevronLeft,
   CornerDownRight,
   PenTool,
   Eye,
@@ -40,6 +41,8 @@ import {
 } from "lucide-react";
 import { Tooltip as AntTooltip } from "antd";
 import { listen } from "@tauri-apps/api/event";
+import rehypeRaw from "rehype-raw";
+import { MarkdownContent } from "@/components/ai/MarkdownContent";
 import {
   noteApi,
   dailyApi,
@@ -137,6 +140,16 @@ interface ResizeSession {
   stepY: number;
 }
 
+/** 日记正文是否有实际内容（忽略编辑器空文档占位 `<p></p>`、纯空白） */
+function diaryHasContent(content: string | null | undefined): boolean {
+  if (!content) return false;
+  const plain = content
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .trim();
+  return plain.length > 0;
+}
+
 /** 按小时给问候语 */
 function greetingFor(hour: number): string {
   if (hour < 5) return "夜深了";
@@ -228,6 +241,8 @@ function DesktopHomePage() {
   /** 今日日记里的任务（解析日记正文 - [ ] / - [x]）；null = 加载中 */
   const [diaryTasks, setDiaryTasks] = useState<NoteTask[] | null>(null);
   const [hasTodayDiary, setHasTodayDiary] = useState(false);
+  /** 今天日记是否有实际内容（决定「好记性不如烂笔头」颜色） */
+  const [hasTodayDiaryContent, setHasTodayDiaryContent] = useState(false);
   const [pendingDiaryTaskKeys, setPendingDiaryTaskKeys] = useState<Set<string>>(new Set());
   const todayDailyIdRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -281,8 +296,8 @@ function DesktopHomePage() {
   const [searchKeyword, setSearchKeyword] = useState("");
   const [quickNote, setQuickNote] = useState("");
   const [quickNoteSaving, setQuickNoteSaving] = useState(false);
-  /** 随手记写入今天日记的方式：task = `- [ ]` 任务 / note = 带时间戳的随笔 */
-  const [quickMode, setQuickMode] = useState<"task" | "note">("task");
+  /** 随手记写入今天日记的方式：task = `- [ ]` 任务 / note = 带时间戳的随笔（默认随笔） */
+  const [quickMode, setQuickMode] = useState<"task" | "note">("note");
   const [aiQuestion, setAiQuestion] = useState("");
   const [aiPromptsOpen, setAiPromptsOpen] = useState(false);
   /** 随手记里粘贴的图片（保存时才存进对应笔记的素材目录）；url 是预览用的 blob 地址 */
@@ -299,6 +314,18 @@ function DesktopHomePage() {
   /** 热力图点开的那天 */
   const [dayPick, setDayPick] = useState<{ date: string; rect: DOMRect } | null>(null);
   const [dayNotes, setDayNotes] = useState<NotesOnDay | null>(null);
+  /** 写作活力热力图视图：按年 / 按月（切换在卡片标题栏右上角） */
+  const [heatmapMode, setHeatmapMode] = useState<"year" | "month">("year");
+  /** 按月视图的月份偏移：0 = 本月，-1 = 上个月（切换控件在统计信息行） */
+  const [heatmapMonthOffset, setHeatmapMonthOffset] = useState(0);
+  /** 按年视图的年份偏移：0 = 今年，-1 = 去年（切换控件在统计信息行） */
+  const [heatmapYearOffset, setHeatmapYearOffset] = useState(0);
+  /** 已按需加载过的写作品份，避免重复请求 */
+  const trendLoadedYearsRef = useRef<Set<number>>(new Set());
+  /** 「好记性不如烂笔头」点击弹出的今日日记预览 */
+  const [diaryPopOpen, setDiaryPopOpen] = useState(false);
+  const [diaryPopContent, setDiaryPopContent] = useState<string | null>(null);
+  const [diaryPopLoading, setDiaryPopLoading] = useState(false);
   /** 待办统一弹窗（详情/编辑同窗） */
   const [taskDetail, setTaskDetail] = useState<Task | null>(null);
   const [expandedTodoIds, setExpandedTodoIds] = useState<Set<number>>(new Set());
@@ -324,7 +351,7 @@ function DesktopHomePage() {
           // 拉 24 条：要拆成「最近」和「置顶」两组，窗口高时每组最多能放十几条
           noteApi.list({ page: 1, page_size: 24 }),
           systemApi.getDashboardStats(),
-          // 364 天 = 52 周：写作活力的年度热力图固定 52 周
+          // 初始只拉最近 364 天（覆盖当前自然年）；切换年份时再按需加载对应年份
           systemApi.getWritingTrend(364),
           taskApi.list({ status: 0 }).catch(() => [] as Task[]),
           aiChatApi.listConversations().catch(() => [] as AiConversation[]),
@@ -335,6 +362,8 @@ function DesktopHomePage() {
       setPinnedNotes(notesResult.items.filter((n) => n.is_pinned));
       setStats(dashStats);
       setTrend(trendData);
+      // 初始 364 天已覆盖当前自然年
+      trendLoadedYearsRef.current.add(new Date().getFullYear());
       // 四段筛：逾期+今日 / 今天之后（不卡 7 天）/ 无截止日期
       const todayEnd = new Date();
       todayEnd.setHours(23, 59, 59, 999);
@@ -371,6 +400,27 @@ function DesktopHomePage() {
     void hydrateAiPrompts();
   }, [loadDashboard, hydrateLayout, hydrateAiPrompts]);
 
+  /** 按需加载指定年份的写作趋势（切换年份时调用，合并进现有 trend 缓存） */
+  const ensureTrendYear = useCallback(async (year: number) => {
+    if (trendLoadedYearsRef.current.has(year)) return;
+    trendLoadedYearsRef.current.add(year);
+    const now = new Date();
+    const start = new Date(year, 0, 1);
+    if (start.getTime() > now.getTime()) return;
+    const days = Math.ceil((now.getTime() - start.getTime()) / 86400000) + 1;
+    try {
+      const data = await systemApi.getWritingTrend(days);
+      setTrend((prev) => {
+        const map = new Map(prev.map((d) => [d.date, d]));
+        for (const d of data) map.set(d.date, d);
+        return [...map.values()].sort((a, b) => a.date.localeCompare(b.date));
+      });
+    } catch (e) {
+      trendLoadedYearsRef.current.delete(year);
+      console.warn("加载年份写作趋势失败:", e);
+    }
+  }, []);
+
   // ─── 今日任务卡：读取今天日记正文里的 - [ ] / - [x] ───────────
   const loadDiaryTasks = useCallback(async () => {
     const today = todayYmd();
@@ -381,6 +431,7 @@ function DesktopHomePage() {
       ]);
       todayDailyIdRef.current = note?.id ?? null;
       setHasTodayDiary(!!note);
+      setHasTodayDiaryContent(diaryHasContent(note?.content));
       setDiaryTasks(all);
     } catch (e) {
       console.warn("加载今日任务失败:", e);
@@ -600,6 +651,21 @@ function DesktopHomePage() {
       message.error(`打开今天的日记失败: ${e}`);
     }
   }, [navigate, message]);
+
+  /** 读取今天的日记内容（「好记性不如烂笔头」点击预览用） */
+  const loadDiaryPreview = useCallback(async () => {
+    setDiaryPopLoading(true);
+    try {
+      const note = await dailyApi.get(todayYmd());
+      setDiaryPopContent(note?.content ?? "");
+      setHasTodayDiaryContent(diaryHasContent(note?.content));
+    } catch (e) {
+      setDiaryPopContent("");
+      message.error(`读取今天的日记失败：${e}`);
+    } finally {
+      setDiaryPopLoading(false);
+    }
+  }, [message]);
 
   // ─── 随手记的图片：粘贴进来先只做预览，保存时才存进目标笔记 ───────────
   const addQuickImages = useCallback((files: File[]) => {
@@ -1418,10 +1484,154 @@ function DesktopHomePage() {
     );
   };
 
-  const renderWriting = () => (
-    <div style={{ height: "100%", overflowY: "auto" }}>
-      {/* 统计指标已移到卡片标题栏，正文只留年度热力图 */}
-      <WritingHeatmap trend={trend} onSelectDay={handleSelectDay} />
+  const renderWriting = () => {
+    const wordsShort =
+      vitalityMetrics.totalWords >= 10000
+        ? (vitalityMetrics.totalWords / 10000).toFixed(1)
+        : vitalityMetrics.totalWords.toLocaleString();
+    const wordsSuffix = vitalityMetrics.totalWords >= 10000 ? "万字" : "字";
+    const now = new Date();
+    const targetMonth = new Date(
+      now.getFullYear(),
+      now.getMonth() + heatmapMonthOffset,
+      1,
+    );
+    const targetMonthKey = `${targetMonth.getFullYear()}-${String(
+      targetMonth.getMonth() + 1,
+    ).padStart(2, "0")}`;
+    const currentYear = now.getFullYear();
+    const targetYear = currentYear + heatmapYearOffset;
+    const earliestMonth = trend.length
+      ? trend.reduce((min, d) => (d.date.slice(0, 7) < min ? d.date.slice(0, 7) : min), trend[0].date.slice(0, 7))
+      : null;
+    const canPrevMonth = !!earliestMonth && targetMonthKey > earliestMonth;
+    const canNextMonth = heatmapMonthOffset < 0;
+    /** 与旧「预取 10 年」保持同一可回看范围，但改为切换年份时按需加载 */
+    const canPrevYear = targetYear > currentYear - 9;
+    const canNextYear = heatmapYearOffset < 0;
+    const goYear = (offset: number) => {
+      setHeatmapYearOffset(offset);
+      if (offset !== 0) void ensureTrendYear(currentYear + offset);
+    };
+    return (
+    <div
+      style={{
+        height: "100%",
+        overflowY: "auto",
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
+      {/* 统计指标（参考 KB：大号数字 + 小字说明，5 列）；固定占 70% 宽，切换年月时位置不变 */}
+      <div className="flex items-center" style={{ flexShrink: 0 }}>
+        <div
+          className="grid grid-cols-5 gap-3 min-w-0"
+          style={{ flex: "0 0 70%", width: "70%" }}
+        >
+          <MetricItem value={vitalityMetrics.totalNotes} label="文档总数" />
+          <MetricItem
+            value={wordsShort}
+            suffix={wordsSuffix}
+            label="总字数"
+            title={`${vitalityMetrics.totalWords.toLocaleString()} 字`}
+          />
+          <MetricItem value={vitalityMetrics.streak} suffix="天" label="连续写作" />
+          <MetricItem value={vitalityMetrics.lastSinceLabel} label="距上次写作" />
+          <MetricItem
+            value={vitalityMetrics.thisWeekWords.toLocaleString()}
+            suffix="字"
+            label="本周字数"
+            extra={
+              vitalityMetrics.weekDelta != null && (
+                <span
+                  className="text-[11px]"
+                  style={{
+                    color:
+                      vitalityMetrics.weekDelta >= 0
+                        ? token.colorSuccess
+                        : token.colorError,
+                  }}
+                >
+                  {vitalityMetrics.weekDelta >= 0 ? "▲" : "▼"} {Math.abs(vitalityMetrics.weekDelta)}%
+                </span>
+              )
+            }
+          />
+        </div>
+        {/* 统计值与年月切换条之间留空格，右侧控件宽度变化不影响统计值位置 */}
+        <span className="flex-1" style={{ minWidth: 12 }} />
+        {heatmapMode === "year" ? (
+          <div className="kb-write-monthnav">
+            <button
+              type="button"
+              aria-label="上一年"
+              disabled={!canPrevYear}
+              onClick={() => goYear(heatmapYearOffset - 1)}
+            >
+              <ChevronLeft size={12} />
+            </button>
+            <b>{targetYear} 年</b>
+            <button
+              type="button"
+              aria-label="下一年"
+              disabled={!canNextYear}
+              onClick={() => goYear(heatmapYearOffset + 1)}
+            >
+              <ChevronRight size={12} />
+            </button>
+            {heatmapYearOffset !== 0 && (
+              <button
+                type="button"
+                className="kb-heat-back"
+                onClick={() => setHeatmapYearOffset(0)}
+              >
+                今年
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="kb-write-monthnav">
+            <button
+              type="button"
+              aria-label="上个月"
+              disabled={!canPrevMonth}
+              onClick={() => setHeatmapMonthOffset((n) => n - 1)}
+            >
+              <ChevronLeft size={12} />
+            </button>
+            <b>{targetMonth.getFullYear()} 年 {targetMonth.getMonth() + 1} 月</b>
+            <button
+              type="button"
+              aria-label="下个月"
+              disabled={!canNextMonth}
+              onClick={() => setHeatmapMonthOffset((n) => n + 1)}
+            >
+              <ChevronRight size={12} />
+            </button>
+            {heatmapMonthOffset !== 0 && (
+              <button
+                type="button"
+                className="kb-heat-back"
+                onClick={() => setHeatmapMonthOffset(0)}
+              >
+                本月
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      <div
+        className="mt-2 pt-2 flex-1 min-h-0 flex flex-col"
+        style={{ borderTop: `1px solid ${token.colorBorderSecondary}` }}
+      >
+        <WritingHeatmap
+          trend={trend}
+          mode={heatmapMode}
+          monthOffset={heatmapMonthOffset}
+          yearOffset={heatmapYearOffset}
+          onSelectDay={handleSelectDay}
+        />
+      </div>
       <Popover
         open={!!dayPick}
         onOpenChange={(o) => {
@@ -1429,7 +1639,7 @@ function DesktopHomePage() {
         }}
         trigger="click"
         placement="top"
-        title={dayPick ? `${dayPick.date} 写过的笔记` : ""}
+        title={dayPick ? `${dayPick.date} 写过的文档` : ""}
         content={
           <div className="kb-day-notes">
             {!dayNotes ? (
@@ -1477,7 +1687,8 @@ function DesktopHomePage() {
         />
       </Popover>
     </div>
-  );
+    );
+  };
 
   const renderAi = () => (
     <div>
@@ -1524,7 +1735,11 @@ function DesktopHomePage() {
       {recentChats.length > 0 ? (
         <ul className="kb-hm-list kb-ask-chats">
           {recentChats.map((chat) => (
-            <li key={chat.id} className="kb-hm-nr is-sm" onClick={() => navigate(`/ai?cid=${chat.id}`)}>
+            <li
+              key={chat.id}
+              className="kb-hm-nr is-sm"
+              onClick={() => navigate("/ai", { state: { activeConvId: chat.id } })}
+            >
               <MessageCircle size={13} style={{ flexShrink: 0, color: "var(--kb-text-tertiary)" }} />
               <span className="kb-hm-td-tx">{chat.title || "未命名会话"}</span>
               <time className="kb-hm-time">{relativeTime(chat.updated_at)}</time>
@@ -1576,6 +1791,36 @@ function DesktopHomePage() {
     }
   };
 
+  /** 「好记性不如烂笔头」点击弹出的今日日记预览（样式对齐热力图点格子弹层） */
+  const renderDiaryPreviewContent = () => (
+    <div className="kb-diary-pop">
+      {diaryPopLoading || diaryPopContent === null ? (
+        <div className="kb-diary-pop-empty">加载中…</div>
+      ) : diaryHasContent(diaryPopContent) ? (
+        <div className="kb-diary-pop-body">
+          <MarkdownContent rehypePlugins={[rehypeRaw]}>
+            {diaryPopContent}
+          </MarkdownContent>
+        </div>
+      ) : (
+        <div className="kb-diary-pop-empty">今天还没有写日记</div>
+      )}
+      <div className="kb-diary-pop-foot">
+        <button
+          type="button"
+          className="kb-lnk"
+          onClick={() => {
+            setDiaryPopOpen(false);
+            void handleTodayNote();
+          }}
+        >
+          打开今天的日记
+          <ChevronRight size={12} />
+        </button>
+      </div>
+    </div>
+  );
+
   const renderWidgetHeader = (id: HomeWidgetId) => {
     switch (id) {
       case "daily-tasks": {
@@ -1604,9 +1849,34 @@ function DesktopHomePage() {
                 <PencilLine size={14} />
               </span>
               <b style={{ fontSize: 14 }}>日记</b>
-              <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
-                {dailyEnabled ? "好记性不如烂笔头" : "第一行作标题，存成一篇新笔记"}
-              </Text>
+              {dailyEnabled ? (
+                <Popover
+                  open={diaryPopOpen}
+                  onOpenChange={(open) => {
+                    setDiaryPopOpen(open);
+                    if (open) void loadDiaryPreview();
+                  }}
+                  trigger="click"
+                  placement="bottomLeft"
+                  title={`${todayYmd()} · 今天的日记`}
+                  content={renderDiaryPreviewContent()}
+                >
+                  <button
+                    type="button"
+                    className={
+                      "kb-quick-quote" + (hasTodayDiaryContent ? " is-on" : "")
+                    }
+                    title="点击查看今天的日记"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    好记性不如烂笔头
+                  </button>
+                </Popover>
+              ) : (
+                <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                  第一行作标题，存成一篇新笔记
+                </Text>
+              )}
             </span>
           ),
           extra: (
@@ -1681,58 +1951,29 @@ function DesktopHomePage() {
             </button>
           ),
         };
-      case "writing-stat": {
-        const wordsShort =
-          vitalityMetrics.totalWords >= 10000
-            ? (vitalityMetrics.totalWords / 10000).toFixed(1)
-            : vitalityMetrics.totalWords.toLocaleString();
-        const wordsSuffix = vitalityMetrics.totalWords >= 10000 ? "万字" : "字";
+      case "writing-stat":
         return {
-          // 指标移到标题栏：正文只留热力图，减少内容框高度占用
           title: (
-            <span className="kb-write-head">
-              <span className="kb-write-title">
-                <span className="kb-cico sm is-warn">
-                  <Flame size={14} />
-                </span>
-                <b style={{ fontSize: 14 }}>写作活力</b>
+            <span className="kb-write-title">
+              <span className="kb-cico sm is-warn">
+                <Flame size={14} />
               </span>
-              <span className="kb-write-stats">
-                <HeaderStat value={vitalityMetrics.totalNotes} label="笔记总数" />
-                <HeaderStat
-                  value={wordsShort}
-                  suffix={wordsSuffix}
-                  label="总字数"
-                  title={`${vitalityMetrics.totalWords.toLocaleString()} 字`}
-                />
-                <HeaderStat value={vitalityMetrics.streak} suffix="天" label="连续写作" />
-                <HeaderStat value={vitalityMetrics.lastSinceLabel} label="距上次写作" />
-                <HeaderStat
-                  value={vitalityMetrics.thisWeekWords.toLocaleString()}
-                  suffix="字"
-                  label="本周字数"
-                  extra={
-                    vitalityMetrics.weekDelta != null && (
-                      <span
-                        className="text-[10px]"
-                        style={{
-                          color:
-                            vitalityMetrics.weekDelta >= 0
-                              ? token.colorSuccess
-                              : token.colorError,
-                        }}
-                      >
-                        {vitalityMetrics.weekDelta >= 0 ? "▲" : "▼"}
-                        {Math.abs(vitalityMetrics.weekDelta)}%
-                      </span>
-                    )
-                  }
-                />
-              </span>
+              <b style={{ fontSize: 14 }}>写作活力</b>
             </span>
           ),
+          extra: (
+            <Segmented
+              size="small"
+              className="kb-write-seg"
+              value={heatmapMode}
+              onChange={(v) => setHeatmapMode(v as "year" | "month")}
+              options={[
+                { label: "按年", value: "year" },
+                { label: "按月", value: "month" },
+              ]}
+            />
+          ),
         };
-      }
       case "ai":
         return {
           title: (
@@ -1956,8 +2197,8 @@ function DesktopHomePage() {
   );
 }
 
-/** 写作活力：标题栏里的紧凑指标（数字 + 小字说明） */
-function HeaderStat({
+/** 写作活力卡内的单指标小项（参考 KB：大号数字 + 小字说明） */
+function MetricItem({
   value,
   suffix,
   label,
@@ -1972,14 +2213,16 @@ function HeaderStat({
   title?: string;
 }) {
   return (
-    <span className="kb-write-stat" title={title}>
-      <span className="kb-write-stat-v">
-        {value}
-        {suffix && <small>{suffix}</small>}
-        {extra && <span className="ml-1">{extra}</span>}
-      </span>
-      <span className="kb-write-stat-l">{label}</span>
-    </span>
+    <div className="kb-metric">
+      <div className="min-w-0">
+        <div className="kb-metric-v" title={title}>
+          {value}
+          {suffix && <small>{suffix}</small>}
+          {extra && <span className="ml-1.5">{extra}</span>}
+        </div>
+        <div className="kb-metric-l">{label}</div>
+      </div>
+    </div>
   );
 }
 

@@ -67,8 +67,8 @@ export type { MobileTabKey };
 /** 笔记列表行距档位（持久化）。compact=紧凑 / standard=标准 / comfortable=宽松 */
 export type NotesRowSpacing = "compact" | "standard" | "comfortable";
 export const NOTES_ROW_SPACING_DEFAULT: NotesRowSpacing = "standard";
-/** 笔记列表每页条数：默认 30，上限 100（持久化） */
-export const NOTES_PAGE_SIZE_DEFAULT = 30;
+/** 笔记列表每页条数：默认 20，上限 100（持久化） */
+export const NOTES_PAGE_SIZE_DEFAULT = 20;
 export const NOTES_PAGE_SIZE_MAX = 100;
 
 /**
@@ -589,7 +589,7 @@ interface AppStore {
   notesTreeGuideLines: boolean;
   /** 笔记列表行距档位（持久化，默认 standard） */
   notesRowSpacing: NotesRowSpacing;
-  /** 笔记列表每页条数（持久化，默认 30，上限 100） */
+  /** 笔记列表每页条数（持久化，默认 20，上限 100） */
   notesPageSize: number;
   /**
    * 会话级：上次停留在文档列表页时的 URL 查询串（形如 `?folder=3`）。

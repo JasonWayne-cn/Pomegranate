@@ -3175,15 +3175,19 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 .kb-hm-td-tx.is-done { color: var(--kb-text-tertiary); text-decoration: line-through; }
 
 /* 写作活力指标 */
+.kb-metric { min-width: 0; }
 .kb-metric-v {
   font-weight: 700;
-  line-height: 1.2;
+  line-height: 1.15;
   color: var(--kb-text-primary);
   font-variant-numeric: tabular-nums;
-  font-size: 22px;
+  font-size: 17px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.kb-metric-v > small { margin-left: 2px; font-size: 12px; font-weight: 400; color: var(--kb-text-secondary); }
-.kb-metric-l { font-size: 12px; color: var(--kb-text-secondary); }
+.kb-metric-v > small { margin-left: 2px; font-size: 11px; font-weight: 400; color: var(--kb-text-secondary); }
+.kb-metric-l { font-size: 11px; line-height: 1.4; color: var(--kb-text-secondary); white-space: nowrap; }
 
 /* 写作活力：指标移入卡片标题栏（数字 + 小字说明，两行紧凑排布） */
 .kb-write-head {
@@ -3194,6 +3198,45 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   min-width: 0;
 }
 .kb-write-title { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+/* 写作活力：按年 / 按月切换（加重字体，与「最近编辑」标题里的 Segmented 一致） */
+.kb-write-seg.ant-segmented { font-weight: 600; }
+.kb-write-seg .ant-segmented-item-label { font-weight: 600; }
+/* 按月时月份切换控件（位于统计信息「本周字数」同一行右侧） */
+.kb-write-monthnav {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.kb-write-monthnav button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--kb-text-tertiary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+.kb-write-monthnav button:disabled { opacity: 0.35; cursor: default; }
+.kb-write-monthnav button:not(:disabled):hover {
+  background: var(--kb-bg-hover);
+  color: var(--kb-text-secondary);
+}
+.kb-write-monthnav b {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kb-text-secondary);
+  white-space: nowrap;
+}
+.kb-write-monthnav .kb-heat-back {
+  width: auto;
+  padding: 0 4px;
+  font-size: 10.5px;
+  color: var(--kb-primary);
+}
 .kb-write-stats {
   display: flex;
   align-items: center;
@@ -3235,6 +3278,11 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   --h2: color-mix(in srgb, var(--kb-primary) 50%, transparent);
   --h3: color-mix(in srgb, var(--kb-primary) 75%, transparent);
   --h4: var(--kb-primary);
+}
+/* 按年热力图右侧留 2mm 间隙 */
+.kb-heat:not(.is-month) {
+  box-sizing: border-box;
+  padding-right: 2mm;
 }
 .kb-heat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .kb-heat-months {
@@ -3329,9 +3377,58 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 .kb-heat-cell.l4 { background: var(--h4); }
 .kb-heat-cell.is-future { background: transparent; }
 .kb-heat-cell.is-clickable { cursor: pointer; }
-/* 月视图：列数少（4~6 周），格子适当放大并居中，避免铺满整行显得空 */
-.kb-heat.is-month .kb-heat-grid { max-width: 280px; }
-.kb-heat.is-month .kb-heat-cell { max-width: 20px; margin: 0 auto; }
+/* 月视图：横向 7 列（周一~周日），周作为行；格子宽度自适应卡片内宽，高度按可用空间自适应 */
+.kb-heat.is-month {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.kb-heat-month {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.kb-heat-month-weekdays {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  column-gap: var(--heat-gap);
+  height: 14px;
+  line-height: 14px;
+  font-size: 10.5px;
+  color: var(--kb-text-tertiary);
+  text-align: center;
+}
+.kb-heat-month-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--month-weeks, 5), minmax(0, 1fr));
+  gap: var(--heat-gap);
+}
+.kb-heat-month-grid .kb-heat-cell {
+  width: 100%;
+  max-width: none;
+  aspect-ratio: auto;
+  height: 100%;
+  min-height: 0;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--kb-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.kb-heat-month-grid .kb-heat-cell.l3,
+.kb-heat-month-grid .kb-heat-cell.l4 { color: var(--kb-on-primary, #fff); }
 .kb-heat-grid .kb-heat-cell:not(.is-future):hover { outline: 1.5px solid var(--kb-primary); outline-offset: 1px; }
 .kb-heat-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
 .kb-heat-read b { color: var(--kb-text-primary); font-weight: 600; }
@@ -3341,6 +3438,80 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 /* 当天笔记弹层 */
 .kb-day-notes { width: 300px; max-height: 280px; overflow-y: auto; margin: 0 -6px; }
 .kb-day-notes-foot { padding: 6px 10px 0; font-size: 12px; color: var(--kb-text-tertiary); }
+
+/* 「好记性不如烂笔头」点击入口 + 今日日记预览弹层（对齐热力图点格子弹出） */
+.kb-quick-quote {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--kb-text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.kb-quick-quote:hover,
+.kb-quick-quote.is-on { color: var(--kb-primary); }
+.kb-diary-pop {
+  width: 340px;
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+  margin: 0 -6px;
+}
+.kb-diary-pop-body {
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 0 6px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--kb-text-primary);
+  word-break: break-word;
+}
+.kb-diary-pop-body > :first-child { margin-top: 0; }
+.kb-diary-pop-body > :last-child { margin-bottom: 0; }
+.kb-diary-pop-body p { margin: 0 0 8px; }
+.kb-diary-pop-body h1,
+.kb-diary-pop-body h2,
+.kb-diary-pop-body h3 {
+  margin: 10px 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.kb-diary-pop-body ul,
+.kb-diary-pop-body ol { margin: 4px 0 8px; padding-left: 20px; }
+.kb-diary-pop-body li { margin: 2px 0; }
+.kb-diary-pop-body li > input[type="checkbox"] {
+  margin: 0 6px 0 -18px;
+  vertical-align: middle;
+}
+.kb-diary-pop-body a { color: var(--kb-primary); }
+.kb-diary-pop-body blockquote {
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--kb-border);
+  color: var(--kb-text-secondary);
+}
+.kb-diary-pop-body pre {
+  margin: 6px 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--kb-bg-active);
+  overflow-x: auto;
+  font-size: 12px;
+}
+.kb-diary-pop-body code { font-size: 12px; }
+.kb-diary-pop-empty {
+  padding: 8px 6px 14px;
+  font-size: 12.5px;
+  color: var(--kb-text-tertiary);
+}
+.kb-diary-pop-foot {
+  padding: 6px 6px 0;
+  border-top: 1px solid var(--kb-border);
+}
 
 /* 问 AI */
 [data-theme] .kb-ask-in.ant-input-affix-wrapper {

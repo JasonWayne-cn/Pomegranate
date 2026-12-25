@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildMonthHeatmap, buildYearHeatmap, heatLevel } from "./writingHeatmap";
+import {
+  buildCalendarYearHeatmap,
+  buildMonthHeatmap,
+  buildYearHeatmap,
+  heatLevel,
+} from "./writingHeatmap";
 import type { DailyWritingStat } from "@/types";
 
 function stat(date: string, word_count: number, note_count = 1): DailyWritingStat {
@@ -35,6 +40,47 @@ describe("buildYearHeatmap", () => {
     expect(hm.activeDays).toBe(2);
     expect(hm.max).toBe(1000);
     expect(hm.columns[51][6].words).toBe(0);
+  });
+});
+
+describe("buildCalendarYearHeatmap", () => {
+  it("按自然年切周，年初/年末补齐格子标记 outside，并生成 12 个月标签", () => {
+    const today = new Date(2026, 11, 2); // 2026-12-02 周三
+    const hm = buildCalendarYearHeatmap([], 2026, today);
+    expect(hm.columns).toHaveLength(53);
+    expect(hm.columns[0][0].date).toBe("2025-12-29");
+    expect(hm.columns[0][0].outside).toBe(true);
+    expect(hm.columns[0][3].date).toBe("2026-01-01");
+    expect(hm.columns[0][3].outside).toBe(false);
+    expect(hm.columns[52][3].date).toBe("2026-12-31");
+    expect(hm.columns[52][3].outside).toBe(false);
+    expect(hm.columns[52][6].date).toBe("2027-01-03");
+    expect(hm.columns[52][6].outside).toBe(true);
+    expect(hm.months.map((m) => m.label)).toEqual([
+      "1月", "2月", "3月", "4月", "5月", "6月",
+      "7月", "8月", "9月", "10月", "11月", "12月",
+    ]);
+    expect(hm.months[0].col).toBe(0);
+  });
+
+  it("只统计目标年份内、今天之前的写作数据", () => {
+    const today = new Date(2026, 11, 2);
+    const hm = buildCalendarYearHeatmap(
+      [
+        stat("2025-12-31", 8888), // 去年，不计入
+        stat("2026-01-01", 100),
+        stat("2026-12-02", 300),
+        stat("2026-12-03", 9999), // 未来，不计入
+        stat("2027-01-01", 8888), // 明年，不计入
+      ],
+      2026,
+      today,
+    );
+    expect(hm.totalWords).toBe(400);
+    expect(hm.activeDays).toBe(2);
+    expect(hm.max).toBe(300);
+    const all = hm.columns.flat();
+    expect(all.find((c) => c.date === "2026-12-03")?.future).toBe(true);
   });
 });
 

@@ -34,7 +34,7 @@ import {
 import { CloseCircleFilled } from "@ant-design/icons";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useNavigate, useLocation, useSearchParams } from "react-router-dom";
 import {
   aiChatApi,
   aiModelApi,
@@ -160,6 +160,7 @@ function DesktopAiChatPage() {
   const { token } = antdTheme.useToken();
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   // 对话列表与选中会话放共享 store：左侧历史面板（AiPanel）与右侧问答区同源
   const conversations = useAiChatStore((s) => s.conversations);
@@ -612,6 +613,20 @@ function DesktopAiChatPage() {
       navigate(location.pathname, { replace: true, state: null });
     }
   }, [location.state]);
+
+  // 兼容 /ai?cid=123 深链：切到指定会话后清掉 cid 参数
+  useEffect(() => {
+    const cidParam = searchParams.get("cid");
+    if (!cidParam) return;
+    const cid = Number(cidParam);
+    if (Number.isFinite(cid) && cid > 0) {
+      setActiveConvId(cid);
+      loadConversations().catch((e) => console.error("加载对话列表失败:", e));
+    }
+    const next = new URLSearchParams(searchParams);
+    next.delete("cid");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, setActiveConvId, loadConversations]);
 
   // 切换对话时加载消息，并恢复「跟随最新」
   useEffect(() => {
