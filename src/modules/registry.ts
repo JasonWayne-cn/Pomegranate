@@ -120,7 +120,7 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
             key: "default_sort",
             label: "默认排序",
             type: "select",
-            defaultValue: "title",
+            defaultValue: "default",
             span: 1,
             options: [
               { label: "标题 A–Z", value: "title" },

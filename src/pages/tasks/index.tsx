@@ -52,7 +52,7 @@ import { projectApi, tagApi, taskApi } from "@/lib/api";
 import { MicButton } from "@/components/MicButton";
 import { useAppStore } from "@/store";
 import { usePluginTaskViews } from "@/hooks/usePluginTaskViews";
-import type { Project, Tag, Task, TaskPriority, TaskWidget, TaskWidgetPage } from "@/types";
+import type { Project, Tag, Task, TaskPriority } from "@/types";
 
 type ViewMode =
   | "list"
@@ -68,7 +68,6 @@ import { KanbanView } from "@/components/tasks/KanbanView";
 import { QuadrantView } from "@/components/tasks/QuadrantView";
 import { CalendarView } from "@/components/tasks/CalendarView";
 import { GanttView } from "@/components/tasks/GanttView";
-import { PinToDesktopSwitch } from "@/components/tasks/PinToDesktopSwitch";
 import { TaskQuickQueries } from "@/components/tasks/TaskQuickQueries";
 
 const { Text, Paragraph } = Typography;
@@ -372,47 +371,6 @@ export function DesktopTasksPage({
     if (!initialViewMode) return;
     setViewMode((prev) => (prev === initialViewMode ? prev : initialViewMode));
   }, [initialViewMode]);
-  /** 当前整页状态快照：供「贴到桌面」把整页（筛选 + 搜索 + 视图）贴成桌面窗口 */
-  const pageState = useMemo<TaskWidgetPage>(() => {
-    const mode: TaskWidgetPage["viewMode"] =
-      viewMode === "kanban" ||
-      viewMode === "quadrant" ||
-      viewMode === "calendar" ||
-      viewMode === "gantt"
-        ? viewMode
-        : "list";
-    return {
-      filters: embedded ? embeddedFilterList : [filter],
-      category: categoryParam ?? null,
-      project: projectParam ?? null,
-      archive: archiveParts.length > 0 ? archiveParts.join(",") : null,
-      keyword,
-      viewMode: mode,
-    };
-  }, [
-    embedded,
-    embeddedFilterList,
-    filter,
-    categoryParam,
-    projectParam,
-    archiveParts,
-    keyword,
-    viewMode,
-  ]);
-  /** 「贴桌面」开关：判断某张便签是否属于当前待办页（忽略视图/搜索词，便于复用最近设置） */
-  const pinBelongs = useCallback(
-    (w: TaskWidget) => {
-      if (w.view !== "page" || !w.page) return false;
-      const p = w.page;
-      return (
-        p.filters.join(",") === pageState.filters.join(",") &&
-        p.category === pageState.category &&
-        p.project === pageState.project &&
-        p.archive === pageState.archive
-      );
-    },
-    [pageState],
-  );
   const [presetPriority, setPresetPriority] = useState<TaskPriority | undefined>(undefined);
   const [presetImportant, setPresetImportant] = useState<boolean | undefined>(undefined);
   const [presetDueDate, setPresetDueDate] = useState<string | undefined>(undefined);
@@ -848,9 +806,6 @@ export function DesktopTasksPage({
                   }))),
             ]}
           />
-          {!inWidget && (
-            <PinToDesktopSwitch pageState={pageState} belongs={pinBelongs} />
-          )}
         </div>
       </div>
       )}

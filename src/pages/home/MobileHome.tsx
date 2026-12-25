@@ -281,7 +281,7 @@ export function MobileHome() {
           </button>
           <button type="button" className="m-kk" onClick={() => navigate("/ai")}>
             <KingKongIcon kind="ai" />
-            问 AI
+            AI 助手
           </button>
         </div>
       )}

@@ -12,6 +12,10 @@ interface Props {
    * 应忽略视图模式等易变字段（用户在桌面窗里切视图后仍是同一张），用于复用最近设置。
    */
   belongs: (w: TaskWidget) => boolean;
+  /** 开关文案，默认「贴桌面」 */
+  label?: string;
+  /** 悬停说明 */
+  title?: string;
 }
 
 /**
@@ -19,7 +23,12 @@ interface Props {
  * 与 PinToDesktopButton（下拉选列表/颜色）不同，这里只负责「当前待办页」这一张，
  * 后端 find_same 保证同一页不会重复创建。
  */
-export function PinToDesktopSwitch({ pageState, belongs }: Props) {
+export function PinToDesktopSwitch({
+  pageState,
+  belongs,
+  label = "贴桌面",
+  title = "把待办页贴到桌面常驻，再次点击关闭",
+}: Props) {
   const { message } = AntdApp.useApp();
   const [pinned, setPinned] = useState(false);
   const [widgetId, setWidgetId] = useState<number | null>(null);
@@ -76,12 +85,9 @@ export function PinToDesktopSwitch({ pageState, belongs }: Props) {
   }
 
   return (
-    <span
-      className="flex items-center gap-1.5"
-      title="把待办页贴到桌面常驻，再次点击关闭"
-    >
+    <span className="flex items-center gap-1.5" title={title}>
       <Switch size="small" checked={pinned} loading={busy} onChange={toggle} />
-      <span style={{ fontSize: 12 }}>贴桌面</span>
+      <span style={{ fontSize: 12 }}>{label}</span>
     </span>
   );
 }

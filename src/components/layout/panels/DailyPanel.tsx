@@ -4,6 +4,8 @@ import { Button, Modal, Segmented, message, theme as antdTheme } from "antd";
 import { Calendar, CalendarCheck, ChevronLeft, ChevronRight, Copy, Trash2 } from "lucide-react";
 import { dailyApi, taskApi, trashApi } from "@/lib/api";
 import { todayYmd } from "@/lib/utils";
+import { HOME_TODO_PAGE, isHomeTodoPageShape } from "@/lib/taskWidget";
+import { PinToDesktopSwitch } from "@/components/tasks/PinToDesktopSwitch";
 import type { DailyEntry } from "@/types";
 import { useAppStore } from "@/store";
 import { useContextMenu } from "@/hooks/useContextMenu";
@@ -296,6 +298,12 @@ export function DailyPanel() {
       {/* 视图标题栏（对齐 KB 面板头） */}
       <div className="kb-ph">
         <span className="kb-ph-title">日记</span>
+        <PinToDesktopSwitch
+          pageState={HOME_TODO_PAGE}
+          belongs={isHomeTodoPageShape}
+          label="桌面日历"
+          title="在桌面显示待办日历常驻，再次点击关闭"
+        />
         <Button
           type="text"
           className={`kb-ib kb-daily-today${selectedDate === today ? " is-on" : ""}`}

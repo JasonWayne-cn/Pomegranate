@@ -97,7 +97,7 @@ export const TOURS: Record<OnboardingTourId, OnboardingTourDef> = {
       },
       {
         target: '[data-tour="home-widget-ai"]',
-        title: "问 AI",
+        title: "AI 助手",
         description:
           "基于当前文档内容快速提问，也可以进入完整对话查看所有会话。",
         placement: "bottom",

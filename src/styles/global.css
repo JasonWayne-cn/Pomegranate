@@ -3093,8 +3093,16 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   cursor: pointer;
 }
 .kb-hm-nr.is-sm { height: 32px; font-size: 12.5px; }
-/* 首页「今日任务」卡片：更紧凑的行高 */
+/* 首页「今日任务」卡片：更紧凑的行高，两列展示 */
 .kb-hm-td.kb-hm-dtask { height: 25px; }
+.kb-hm-dtask-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: 4px;
+  align-content: start;
+}
+.kb-hm-dtask-grid .kb-hm-td { min-width: 0; padding-right: 6px; gap: 6px; }
+.kb-hm-dtask-grid .kb-hm-td-tx { font-size: 12.5px; }
 .kb-hm-td:hover,
 .kb-hm-nr:hover { background: var(--kb-bg-hover); }
 .kb-hm-td.is-ctx,
@@ -3361,6 +3369,20 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   cursor: pointer;
 }
 .kb-ask-sugs > button:hover { background: var(--kb-bg-hover); color: var(--kb-primary); }
+.kb-ask-sugs > button.kb-ask-sugs-set {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--kb-text-tertiary);
+}
+.kb-ask-sugs > button.kb-ask-sugs-set:hover {
+  background: var(--kb-bg-hover);
+  color: var(--kb-text-primary);
+}
 .kb-ask-chats { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--kb-border); }
 
 /* 首页左右留白 8mm：把 Content 的水平 padding 归零，避免和 .kb-home 叠加成双倍；
@@ -3374,6 +3396,52 @@ main.ant-layout-content:has(.kb-home) {
   box-sizing: border-box;
   padding-left: 8mm;
   padding-right: 8mm;
+}
+
+/* 首页卡片拖拽缩放：右边缘 / 下边缘 / 右下角手柄（命中区放在卡片外侧间隙，避免挡住内部滚动条）。
+   注意：类名用 kb-home-resize-*，避免和弹窗缩放用的 .kb-resize-handle 全局样式冲突。 */
+.kb-home-resize-handle {
+  position: absolute;
+  z-index: 25;
+  touch-action: none;
+  background: transparent;
+}
+.kb-home-resize-e {
+  top: 12px;
+  right: -9px;
+  bottom: 16px;
+  width: 10px;
+  cursor: ew-resize;
+}
+.kb-home-resize-s {
+  left: 16px;
+  right: 18px;
+  bottom: -9px;
+  height: 10px;
+  cursor: ns-resize;
+}
+.kb-home-resize-se {
+  right: -9px;
+  bottom: -9px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  z-index: 26;
+}
+.kb-resize-badge {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 30;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--kb-primary);
+  color: var(--kb-on-primary, #fff);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--kb-shadow, 0 2px 8px rgba(0, 0, 0, 0.16));
 }
 
 /* ═══════════════════════════════════════════════════════════

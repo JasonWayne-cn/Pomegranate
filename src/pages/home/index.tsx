@@ -36,6 +36,7 @@ import {
   X,
   RotateCcw,
   ListChecks,
+  Settings,
 } from "lucide-react";
 import { Tooltip as AntTooltip } from "antd";
 import { listen } from "@tauri-apps/api/event";
@@ -55,6 +56,7 @@ import {
   type ContextMenuEntry,
 } from "@/components/ui/ContextMenuOverlay";
 import { relativeTime, localYmd, todayYmd } from "@/lib/utils";
+import { HOME_TODO_PAGE, isHomeTodoPageShape } from "@/lib/taskWidget";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { NewNoteButton } from "@/components/NewNoteButton";
 import { NewTodoButton } from "@/components/NewTodoButton";
@@ -62,11 +64,19 @@ import { MicButton } from "@/components/MicButton";
 import { HomeSearchInput } from "@/components/HomeSearchInput";
 import { useAppStore } from "@/store";
 import { useHomeWidgetsStore } from "@/store/homeWidgets";
+import { useHomeAiPromptsStore } from "@/store/homeAiPrompts";
+import { HomeAiPromptsModal } from "@/components/home/HomeAiPromptsModal";
 import {
   useHomeLayoutStore,
   type HomeWidgetId,
-  COL_SPAN_MAP,
-  ROW_SPAN_MAP,
+  GRID_COLS,
+  GRID_GAP,
+  GRID_FINE_FACTOR,
+  WIDGET_ROW_HEIGHT,
+  MIN_COL_SPAN,
+  MAX_COL_SPAN,
+  MIN_ROW_SPAN,
+  MAX_ROW_SPAN,
 } from "@/store/homeLayout";
 import {
   DndContext,
@@ -93,8 +103,6 @@ import type {
   AiConversation,
   NotesOnDay,
   NoteTask,
-  TaskWidget,
-  TaskWidgetPage,
 } from "@/types";
 import { SubtaskList } from "@/components/tasks/SubtaskList";
 import { TaskModal } from "@/components/tasks/TaskModal";
@@ -113,33 +121,21 @@ const { Text } = Typography;
 /** 待办速览的四个分组 */
 type TodoTab = "overdue" | "today" | "upcoming" | "noDue";
 
-/** 首页「待办」卡片贴到桌面的整页状态：全部未完成 + 日历视图 */
-const HOME_TODO_PAGE: TaskWidgetPage = {
-  filters: ["todo"],
-  category: null,
-  project: null,
-  archive: null,
-  keyword: "",
-  viewMode: "calendar",
-};
+/** 卡片缩放手柄方向：e=右边缘调宽，s=下边缘调高，se=右下角同时调 */
+type ResizeDir = "e" | "s" | "se";
 
-/** 判断某张便签是否是首页的「默认待办页」（用于贴桌面开关复用最近设置） */
-function isHomeTodoPageShape(w: TaskWidget): boolean {
-  if (w.view !== "page" || !w.page) return false;
-  const p = w.page;
-  return (
-    p.filters.length === 1 &&
-    p.filters[0] === "todo" &&
-    !p.category &&
-    !p.project &&
-    !p.archive &&
-    !p.keyword
-    // 不要求 viewMode：用户在桌面窗里切换视图后，仍是同一张窗
-  );
+interface ResizeSession {
+  id: HomeWidgetId;
+  dir: ResizeDir;
+  startX: number;
+  startY: number;
+  startCols: number;
+  startRows: number;
+  lastCols: number;
+  lastRows: number;
+  stepX: number;
+  stepY: number;
 }
-
-/** 首页「问 AI」推荐问题：通用、不依赖具体笔记内容 */
-const ASK_AI_SUGGESTIONS = ["总结我这周写的内容", "最近有哪些没写完的笔记", "找出没有链接的孤立笔记"];
 
 /** 按小时给问候语 */
 function greetingFor(hour: number): string {
@@ -191,7 +187,7 @@ function useMeasuredHeight(fallback: number): [number, (node: HTMLDivElement | n
 /**
  * 桌面端首页（对齐知识库新版）：
  *   ① 页头：日期 + 问候 + 搜索 + 新建笔记 + 重置布局 + 隐私模式
- *   ② 随手记：输入后按「任务 / 随笔」记到今天的日记（日记模块关闭时仍可存为新笔记），支持粘贴图片
+ *   ② 今日任务（左 1/3 · 简化列表，1 行高）｜ 随手记（右 2/3 · 1 行高，支持粘贴图片）
  *   ③ 待办（快速添加 + 分组胶囊）｜ 笔记（最近编辑 / 置顶）
  *   ④ 写作活力（5 指标 + 年度热力图）｜ 问 AI
  *
@@ -204,6 +200,8 @@ function DesktopHomePage() {
   const refreshTaskStats = useAppStore((s) => s.refreshTaskStats);
   const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
   const privacyMode = useHomeWidgetsStore((s) => s.privacyMode);
+  const aiSuggestions = useHomeAiPromptsStore((s) => s.suggestions);
+  const hydrateAiPrompts = useHomeAiPromptsStore((s) => s.hydrate);
 
   // 功能模块开关：用户在设置里关闭某模块时，首页相关的卡片/按钮也要联动隐藏
   const tasksEnabled = useFeatureEnabled("tasks");
@@ -234,17 +232,21 @@ function DesktopHomePage() {
   const todayDailyIdRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // ─── 首页布局（可拖拽排序 + 折叠 + 宽高） ────────────
+  // ─── 首页布局（可拖拽排序 + 拖拽调整宽高） ────────────
   const {
     widgets,
-    collapsed,
     hydrate: hydrateLayout,
     setOrder,
-    setColSpan,
-    setHeight,
-    toggleCollapse,
+    resizeWidget,
     resetLayout,
   } = useHomeLayoutStore();
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const resizeSessionRef = useRef<ResizeSession | null>(null);
+  const [resizePreview, setResizePreview] = useState<{
+    id: HomeWidgetId;
+    colSpan: number;
+    rowSpan: number;
+  } | null>(null);
 
   const dndSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
@@ -282,6 +284,7 @@ function DesktopHomePage() {
   /** 随手记写入今天日记的方式：task = `- [ ]` 任务 / note = 带时间戳的随笔 */
   const [quickMode, setQuickMode] = useState<"task" | "note">("task");
   const [aiQuestion, setAiQuestion] = useState("");
+  const [aiPromptsOpen, setAiPromptsOpen] = useState(false);
   /** 随手记里粘贴的图片（保存时才存进对应笔记的素材目录）；url 是预览用的 blob 地址 */
   const [quickImages, setQuickImages] = useState<{ file: File; url: string }[]>([]);
   /** 待办卡顶部的快速添加 */
@@ -365,7 +368,8 @@ function DesktopHomePage() {
   useEffect(() => {
     loadDashboard();
     void hydrateLayout();
-  }, [loadDashboard, hydrateLayout]);
+    void hydrateAiPrompts();
+  }, [loadDashboard, hydrateLayout, hydrateAiPrompts]);
 
   // ─── 今日任务卡：读取今天日记正文里的 - [ ] / - [x] ───────────
   const loadDiaryTasks = useCallback(async () => {
@@ -482,10 +486,94 @@ function DesktopHomePage() {
     [widgets, setOrder],
   );
 
+  // ─── 拖拽调整卡片宽高（吸附 12 列网格 + 固定行高） ────────────
+  const startResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, id: HomeWidgetId, dir: ResizeDir) => {
+      if (e.button !== 0) return;
+      const grid = gridRef.current;
+      const w = widgets.find((x) => x.id === id);
+      if (!grid || !w) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* 某些环境不支持 pointer capture，退回 window 监听 */
+      }
+      const cellW = (() => {
+        const cs = getComputedStyle(grid);
+        const innerW =
+          grid.clientWidth -
+          (parseFloat(cs.paddingLeft) || 0) -
+          (parseFloat(cs.paddingRight) || 0);
+        return (innerW - (GRID_COLS - 1) * GRID_GAP) / GRID_COLS;
+      })();
+      resizeSessionRef.current = {
+        id,
+        dir,
+        startX: e.clientX,
+        startY: e.clientY,
+        startCols: w.colSpan,
+        startRows: w.rowSpan,
+        lastCols: w.colSpan,
+        lastRows: w.rowSpan,
+        stepX: cellW + GRID_GAP,
+        stepY: WIDGET_ROW_HEIGHT + GRID_GAP,
+      };
+      setResizePreview({ id, colSpan: w.colSpan, rowSpan: w.rowSpan });
+      document.body.style.cursor =
+        dir === "e" ? "ew-resize" : dir === "s" ? "ns-resize" : "nwse-resize";
+      document.body.style.userSelect = "none";
+    },
+    [widgets],
+  );
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const s = resizeSessionRef.current;
+      if (!s) return;
+      const dCols = Math.round((e.clientX - s.startX) / s.stepX);
+      const dRows = Math.round((e.clientY - s.startY) / s.stepY);
+      const colSpan =
+        s.dir === "s"
+          ? s.startCols
+          : Math.min(MAX_COL_SPAN, Math.max(MIN_COL_SPAN, s.startCols + dCols));
+      const rowSpan =
+        s.dir === "e"
+          ? s.startRows
+          : Math.min(MAX_ROW_SPAN, Math.max(MIN_ROW_SPAN, s.startRows + dRows));
+      if (colSpan === s.lastCols && rowSpan === s.lastRows) return;
+      s.lastCols = colSpan;
+      s.lastRows = rowSpan;
+      setResizePreview({ id: s.id, colSpan, rowSpan });
+    };
+    const finish = () => {
+      const s = resizeSessionRef.current;
+      if (!s) return;
+      resizeSessionRef.current = null;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setResizePreview(null);
+      if (s.lastCols !== s.startCols || s.lastRows !== s.startRows) {
+        resizeWidget(s.id, s.lastCols, s.lastRows);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+  }, [resizeWidget]);
+
   const handleResetLayout = useCallback(() => {
     Modal.confirm({
       title: "重置首页布局",
-      content: "将所有 Widget 的位置、宽度、高度和折叠状态恢复为默认。",
+      content: "将所有 Widget 的位置、宽度和高度恢复为默认。",
       okText: "重置",
       cancelText: "取消",
       onOk: () => {
@@ -579,7 +667,7 @@ function DesktopHomePage() {
         appendBlock =
           `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
           (await saveQuickImagesTo(daily.id));
-        okMsg = "已记到今天的日记";
+        okMsg = "已加入今天的日记";
       }
       const rawBase = daily.content || "";
       // 编辑器空文档会存成 <p></p>，先视为无正文；否则紧跟单换行的 - [ ] 会被 HTML 块吞成普通文字
@@ -626,7 +714,7 @@ function DesktopHomePage() {
     try {
       const { title, content } = text
         ? quickTextToNote(text)
-        : { title: `随手记 ${todayYmd()}`, content: "" };
+        : { title: `日记 ${todayYmd()}`, content: "" };
       const note = await noteApi.create({ title, content, folder_id: null });
       // 图片要存在这篇笔记的目录下，所以先建笔记、再存图、再补进正文
       if (quickImages.length > 0) {
@@ -957,6 +1045,7 @@ function DesktopHomePage() {
   }, []);
 
   // ─── 各 widget 的内容 ──────────────────────────────
+  // 今日任务：简化列表（独立卡片，默认位于随手记左侧，1 行高）
   const renderDailyTasks = () => {
     if (diaryTasks === null) {
       return <div className="kb-hm-empty">加载中…</div>;
@@ -971,14 +1060,14 @@ function DesktopHomePage() {
       );
     }
     return (
-      <ul className="kb-hm-list" style={{ height: "100%", overflowY: "auto" }}>
+      <ul className="kb-hm-list kb-hm-dtask-grid" style={{ height: "100%", overflowY: "auto" }}>
         {diaryTasks.map((t) => {
           const key = `${t.note_id}:${t.line}`;
           return (
             <li
               key={key}
               className="kb-hm-td kb-hm-dtask"
-              style={{ paddingLeft: 10 + Math.min(t.depth, 3) * 12 }}
+              style={{ paddingLeft: 6 + Math.min(t.depth, 2) * 10 }}
               title={t.text}
               onClick={() => navigate(`/daily?date=${todayYmd()}`)}
             >
@@ -1011,7 +1100,11 @@ function DesktopHomePage() {
         variant="borderless"
         className="kb-quick-input"
         rows={2}
-        placeholder="想到什么先记下来…"
+        placeholder={
+          dailyEnabled
+            ? "事情可先记为今日任务，冒出来的想法先记到日记……"
+            : "想到什么先记下来…"
+        }
         value={quickNote}
         onChange={(e) => setQuickNote(e.target.value)}
         // 粘贴截图 / 图片：进下面的缩略图条，保存时存进目标笔记；图文混合时文字照常粘进来
@@ -1047,8 +1140,8 @@ function DesktopHomePage() {
           Ctrl / ⌘ + Enter{" "}
           {dailyEnabled
             ? quickMode === "task"
-              ? "记任务到今天的日记"
-              : "记到今天的日记"
+              ? "以任务加入日记"
+              : "加入日记"
             : "保存"}{" "}
           · 可粘贴图片
         </Text>
@@ -1094,11 +1187,11 @@ function DesktopHomePage() {
             onClick={handleQuickSaveNote}
             title={
               quickMode === "task"
-                ? "作为任务（- [ ]）追加到今天的日记末尾"
-                : "带上时间追加到今天的日记末尾"
+                ? "作为任务（- [ ]）加入今天的日记末尾"
+                : "带上时间加入今天的日记末尾"
             }
           >
-            记到今天的日记
+            加入日记
           </Button>
         )}
       </div>
@@ -1406,11 +1499,27 @@ function DesktopHomePage() {
         }
       />
       <div className="kb-ask-sugs">
-        {ASK_AI_SUGGESTIONS.map((q) => (
-          <button key={q} type="button" onClick={() => setAiQuestion(q)}>
-            {q}
-          </button>
-        ))}
+        {aiSuggestions
+          .filter((s) => s.enabled && s.label.trim())
+          .map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              title={s.prompt.trim() || s.label}
+              onClick={() => setAiQuestion(s.prompt.trim() || s.label)}
+            >
+              {s.label}
+            </button>
+          ))}
+        <button
+          type="button"
+          className="kb-ask-sugs-set"
+          title="自定义 AI 提示"
+          aria-label="自定义 AI 提示"
+          onClick={() => setAiPromptsOpen(true)}
+        >
+          <Settings size={13} />
+        </button>
       </div>
       {recentChats.length > 0 ? (
         <ul className="kb-hm-list kb-ask-chats">
@@ -1449,18 +1558,6 @@ function DesktopHomePage() {
     }
   };
 
-  const widgetChrome = (id: HomeWidgetId) => {
-    const w = widgets.find((x) => x.id === id)!;
-    return {
-      collapsed: collapsed[id] ?? false,
-      onToggle: () => toggleCollapse(id),
-      colSpan: w.colSpan,
-      heightLevel: w.heightLevel,
-      onColSpanChange: (s: typeof w.colSpan) => setColSpan(id, s),
-      onHeightChange: (h: typeof w.heightLevel) => setHeight(id, h),
-    };
-  };
-
   const widgetBodyStyle = (id: HomeWidgetId) => {
     switch (id) {
       case "quick-note":
@@ -1481,27 +1578,6 @@ function DesktopHomePage() {
 
   const renderWidgetHeader = (id: HomeWidgetId) => {
     switch (id) {
-      case "quick-note":
-        return {
-          title: (
-            <span className="flex items-center gap-2">
-              <span className="kb-cico sm" style={{ color: token.colorPrimary }}>
-                <PencilLine size={14} />
-              </span>
-              <b style={{ fontSize: 14 }}>随手记</b>
-              <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
-                {dailyEnabled ? "先记下来，再决定放哪儿" : "第一行作标题，存成一篇新笔记"}
-              </Text>
-            </span>
-          ),
-          extra: dailyEnabled ? (
-            <button type="button" className="kb-lnk kb-quick-daily" onClick={handleTodayNote}>
-              <CalendarDays size={12} />
-              今天的日记 · {todayDailyWords == null ? "未开始" : `${todayDailyWords.toLocaleString()} 字`}
-              <ChevronRight size={12} />
-            </button>
-          ) : undefined,
-        };
       case "daily-tasks": {
         const doneCount = diaryTasks?.filter((t) => t.checked).length ?? 0;
         const totalCount = diaryTasks?.length ?? 0;
@@ -1517,19 +1593,40 @@ function DesktopHomePage() {
               )}
             </span>
           ),
-          extra: (
-            <button
-              type="button"
-              className="kb-lnk"
-              onClick={handleTodayNote}
-              title="打开今天的日记"
-            >
-              今日日记
-              <ChevronRight size={12} />
-            </button>
-          ),
+          extra: undefined,
         };
       }
+      case "quick-note":
+        return {
+          title: (
+            <span className="flex items-center gap-2">
+              <span className="kb-cico sm" style={{ color: token.colorPrimary }}>
+                <PencilLine size={14} />
+              </span>
+              <b style={{ fontSize: 14 }}>日记</b>
+              <Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+                {dailyEnabled ? "好记性不如烂笔头" : "第一行作标题，存成一篇新笔记"}
+              </Text>
+            </span>
+          ),
+          extra: (
+            <span className="flex items-center gap-3">
+              <PinToDesktopSwitch
+                pageState={HOME_TODO_PAGE}
+                belongs={isHomeTodoPageShape}
+                label="桌面日历"
+                title="在桌面显示待办日历常驻，再次点击关闭"
+              />
+              {dailyEnabled && (
+                <button type="button" className="kb-lnk kb-quick-daily" onClick={handleTodayNote}>
+                  <CalendarDays size={12} />
+                  今天的日记 · {todayDailyWords == null ? "未开始" : `${todayDailyWords.toLocaleString()} 字`}
+                  <ChevronRight size={12} />
+                </button>
+              )}
+            </span>
+          ),
+        };
       case "todo":
         return {
           title: (
@@ -1540,22 +1637,16 @@ function DesktopHomePage() {
             </span>
           ),
           extra: (
-            <span className="flex items-center gap-3">
-              <PinToDesktopSwitch
-                pageState={HOME_TODO_PAGE}
-                belongs={isHomeTodoPageShape}
-              />
-              <button
-                type="button"
-                className="kb-lnk"
-                onClick={() =>
-                  navigate(`/daily?date=${todayYmd()}&taskFilter=todo`)
-                }
-              >
-                全部待办
-                <ChevronRight size={12} />
-              </button>
-            </span>
+            <button
+              type="button"
+              className="kb-lnk"
+              onClick={() =>
+                navigate(`/daily?date=${todayYmd()}&taskFilter=todo`)
+              }
+            >
+              全部待办
+              <ChevronRight size={12} />
+            </button>
           ),
         };
       case "recent":
@@ -1647,7 +1738,7 @@ function DesktopHomePage() {
           title: (
             <span className="flex items-center gap-2">
               <Bot size={14} style={{ color: token.colorPrimary }} />
-              问 AI
+              AI 助手
             </span>
           ),
           extra: (
@@ -1728,7 +1819,7 @@ function DesktopHomePage() {
           </div>
         </div>
 
-        {/* ②-⑤ 可拖拽排序 + 可调宽高 + 可折叠的 Widget 区 */}
+        {/* ②-⑤ 可拖拽排序 + 边框拖拽调整宽高 + 可折叠的 Widget 区 */}
         <DndContext
           sensors={dndSensors}
           collisionDetection={closestCenter}
@@ -1736,36 +1827,42 @@ function DesktopHomePage() {
         >
           <SortableContext items={visibleWidgetIds} strategy={rectSortingStrategy}>
             <div
-              className="grid grid-cols-12 gap-3"
+              ref={gridRef}
+              className="grid gap-3"
               style={{
-                // 让卡片按可用高度均分填充（页头已由 flexShrink:0 占位），
-                // 避免固定 150px 行高叠加页头后出现整页竖直滚动。
                 flex: 1,
                 minHeight: 0,
-                gridAutoRows: "minmax(0, 1fr)",
+                overflowY: "auto",
+                alignContent: "start",
+                gridTemplateColumns: `repeat(${GRID_COLS}, minmax(0, 1fr))`,
+                // 细网格固定行高：拖拽高度按网格精准吸附；内容超出视口时网格内纵向滚动
+                gridAutoRows: `${WIDGET_ROW_HEIGHT}px`,
+                // 给卡片外侧的缩放手柄留出空间
+                paddingRight: 10,
+                paddingBottom: 10,
               }}
             >
               {visibleWidgets.map((w) => {
-                const isCollapsed = collapsed[w.id] ?? false;
-                // Tailwind 4 不能扫描动态拼接的类名，必须用静态映射
-                const COL_CLASS: Record<number, string> = {
-                  4: "col-span-4",
-                  6: "col-span-6",
-                  8: "col-span-8",
-                  12: "col-span-12",
-                };
-                const colSpanClass = COL_CLASS[COL_SPAN_MAP[w.colSpan]] ?? "col-span-12";
-                // 折叠时只占一行；展开时按高度档位跨行
-                const rowSpan = isCollapsed ? 1 : ROW_SPAN_MAP[w.heightLevel];
+                const preview = resizePreview?.id === w.id ? resizePreview : null;
+                const colSpan = Math.min(
+                  GRID_COLS,
+                  preview ? preview.colSpan : w.colSpan,
+                );
+                const rowSpan = preview ? preview.rowSpan : w.rowSpan;
                 const header = renderWidgetHeader(w.id);
-                const chrome = widgetChrome(w.id);
 
                 return (
                   <div
                     key={w.id}
-                    className={colSpanClass}
+                    className="kb-widget-cell"
                     data-tour={`home-widget-${w.id}`}
-                    style={{ gridRow: `span ${rowSpan}` }}
+                    style={{
+                      gridColumn: `span ${colSpan}`,
+                      gridRow: `span ${rowSpan}`,
+                      position: "relative",
+                      minWidth: 0,
+                      zIndex: preview ? 5 : undefined,
+                    }}
                   >
                     <SortableWidget id={w.id}>
                       {({ dragHandleProps }) => (
@@ -1775,17 +1872,32 @@ function DesktopHomePage() {
                           extra={header.extra}
                           bodyStyle={widgetBodyStyle(w.id)}
                           dragHandleProps={dragHandleProps}
-                          collapsed={chrome.collapsed}
-                          onToggle={chrome.onToggle}
-                          colSpan={chrome.colSpan}
-                          heightLevel={chrome.heightLevel}
-                          onColSpanChange={chrome.onColSpanChange}
-                          onHeightChange={chrome.onHeightChange}
                         >
                           {renderWidgetContent(w.id)}
                         </HomeWidget>
                       )}
                     </SortableWidget>
+                    <div
+                      className="kb-home-resize-handle kb-home-resize-e"
+                      title="拖动调整宽度"
+                      onPointerDown={(e) => startResize(e, w.id, "e")}
+                    />
+                    <div
+                      className="kb-home-resize-handle kb-home-resize-s"
+                      title="拖动调整高度"
+                      onPointerDown={(e) => startResize(e, w.id, "s")}
+                    />
+                    <div
+                      className="kb-home-resize-handle kb-home-resize-se"
+                      title="拖动调整宽高"
+                      onPointerDown={(e) => startResize(e, w.id, "se")}
+                    />
+                    {preview && (
+                      <div className="kb-resize-badge">
+                        宽 {Math.round((preview.colSpan / GRID_COLS) * 100)}% · 高{" "}
+                        {(preview.rowSpan / GRID_FINE_FACTOR).toFixed(1)} 行
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1794,6 +1906,11 @@ function DesktopHomePage() {
         </DndContext>
       </div>
 
+      {/* 自定义 AI 提示配置弹窗 */}
+      <HomeAiPromptsModal
+        open={aiPromptsOpen}
+        onClose={() => setAiPromptsOpen(false)}
+      />
       {/* 待办统一弹窗：默认只读详情，点「编辑」同窗切换为待办编辑 */}
       <TaskModal
         task={taskDetail}

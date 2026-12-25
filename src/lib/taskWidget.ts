@@ -57,6 +57,31 @@ export const WIDGET_VIEW_LABELS: Record<Exclude<TaskWidgetView, "category" | "pa
   todo: "全部未完成",
 };
 
+/** 首页 / 日记标题栏「桌面日历」开关共用的整页状态：全部未完成 + 日历视图 */
+export const HOME_TODO_PAGE: TaskWidgetPage = {
+  filters: ["todo"],
+  category: null,
+  project: null,
+  archive: null,
+  keyword: "",
+  viewMode: "calendar",
+};
+
+/** 判断某张便签是否是这张默认待办日历页（用于开关复用最近设置） */
+export function isHomeTodoPageShape(w: TaskWidget): boolean {
+  if (w.view !== "page" || !w.page) return false;
+  const p = w.page;
+  return (
+    p.filters.length === 1 &&
+    p.filters[0] === "todo" &&
+    !p.category &&
+    !p.project &&
+    !p.archive &&
+    !p.keyword
+    // 不要求 viewMode：用户在桌面窗里切换视图后，仍是同一张窗
+  );
+}
+
 /** 便签标题：分类视图用分类名，分类被删了显示「分类已删除」 */
 export function widgetTitle(view: TaskWidgetView, categoryName?: string | null): string {
   if (view === "category") return categoryName ?? "分类已删除";
