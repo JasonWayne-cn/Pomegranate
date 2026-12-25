@@ -15,6 +15,26 @@ pub fn list_note_tasks(
     note_tasks::list(&state.db, include_done).map_err(|e| e.to_string())
 }
 
+/// 只汇总一篇笔记里的任务（主键查询，不扫全库）
+#[tauri::command(async)]
+pub fn list_note_tasks_for_note(
+    state: tauri::State<'_, AppState>,
+    note_id: i64,
+    include_done: bool,
+) -> Result<Vec<NoteTask>, String> {
+    note_tasks::list_for_note(&state.db, note_id, include_done).map_err(|e| e.to_string())
+}
+
+/// 只汇总日记里的任务；`date` 传 yyyy-mm-dd 时只看当天（走 idx_notes_daily）
+#[tauri::command(async)]
+pub fn list_daily_note_tasks(
+    state: tauri::State<'_, AppState>,
+    include_done: bool,
+    date: Option<String>,
+) -> Result<Vec<NoteTask>, String> {
+    note_tasks::list_daily(&state.db, date.as_deref(), include_done).map_err(|e| e.to_string())
+}
+
 /// 勾选 / 取消勾选一条笔记任务。`line` + `text` 双重定位，笔记被改过时报错让前端刷新。
 ///
 /// 成功后广播 `note:updated`，sourceLabel 固定 `note-tasks`：

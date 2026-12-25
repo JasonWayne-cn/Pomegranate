@@ -1744,6 +1744,8 @@ pub fn run() {
             commands::tasks::search_tasks,
             // 笔记任务：汇总笔记里的 - [ ]，勾选写回
             commands::note_tasks::list_note_tasks,
+            commands::note_tasks::list_note_tasks_for_note,
+            commands::note_tasks::list_daily_note_tasks,
             commands::note_tasks::toggle_note_task,
             commands::note_tasks::append_note_task,
             // 待办桌面便签（仅桌面端）

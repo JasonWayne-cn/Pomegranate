@@ -174,7 +174,7 @@ export function CalendarView({
     const load = async () => {
       try {
         const [all, entries] = await Promise.all([
-          noteTaskApi.list(true),
+          noteTaskApi.listDaily(true),
           dailyApi.listAll(),
         ]);
         if (cancelled) return;

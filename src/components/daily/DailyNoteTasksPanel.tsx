@@ -37,9 +37,9 @@ export function DailyNoteTasksPanel({ date }: { date: string }) {
       }
       noteIdRef.current = note.id;
       setHasNote(true);
-      const all = await noteTaskApi.list(true);
+      const tasksInNote = await noteTaskApi.listForNote(note.id, true);
       if (seq !== seqRef.current) return;
-      setTasks(all.filter((t) => t.note_id === note.id));
+      setTasks(tasksInNote);
     } catch (e) {
       if (seq !== seqRef.current) return;
       setTasks([]);

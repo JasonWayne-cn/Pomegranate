@@ -18,11 +18,26 @@ pub struct TaskNoteRow {
     pub daily_date: Option<String>,
 }
 
+fn map_task_note_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskNoteRow> {
+    Ok(TaskNoteRow {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        folder_id: row.get(2)?,
+        content: row.get(3)?,
+        updated_at: row.get(4)?,
+        is_daily: row.get::<_, i64>(5)? != 0,
+        daily_date: row.get(6)?,
+    })
+}
+
 impl Database {
     /// 可见范围与侧栏 / 搜索一致：排除回收站、隐藏笔记（T-003，要输 PIN 才能看）、临时编辑的外部 md；
     /// 加密笔记的 content 只是占位符，白板的 content 是 JSON，都不扫。
     ///
     /// LIKE 只是粗筛（`[ ]` 也可能出现在普通文字里），真正是不是任务由 service 按行判断。
+    ///
+    /// ⚠️ 全库扫描：notes.content 总量可能很大，打开弹窗 / 日历别用这个，用
+    /// `get_task_note_row`（单篇）或 `list_daily_task_note_candidates`（仅日记）。
     pub fn list_task_note_candidates(&self) -> Result<Vec<TaskNoteRow>, AppError> {
         let conn = self
             .conn
@@ -37,18 +52,66 @@ impl Database {
              ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt
-            .query_map([], |row| {
-                Ok(TaskNoteRow {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    folder_id: row.get(2)?,
-                    content: row.get(3)?,
-                    updated_at: row.get(4)?,
-                    is_daily: row.get::<_, i64>(5)? != 0,
-                    daily_date: row.get(6)?,
-                })
-            })?
+            .query_map([], map_task_note_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 只查一篇笔记（主键查询）。文档任务弹层 / 某天日记任务弹窗用，避免全库 LIKE 扫描。
+    pub fn get_task_note_row(&self, note_id: i64) -> Result<Option<TaskNoteRow>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
+             FROM notes
+             WHERE id = ?1
+               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+               AND note_type = 'markdown'",
+        )?;
+        let mut rows = stmt.query_map([note_id], map_task_note_row)?;
+        match rows.next() {
+            Some(r) => Ok(Some(r?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 只查日记（is_daily = 1）。传 date 时走 idx_notes_daily 只取当天这一篇。
+    pub fn list_daily_task_note_candidates(
+        &self,
+        date: Option<&str>,
+    ) -> Result<Vec<TaskNoteRow>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Custom(e.to_string()))?;
+        let sql = if date.is_some() {
+            "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
+             FROM notes
+             WHERE is_daily = 1 AND daily_date = ?1
+               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+               AND note_type = 'markdown'
+               AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
+             ORDER BY updated_at DESC, id DESC"
+        } else {
+            "SELECT id, title, folder_id, content, updated_at, is_daily, daily_date
+             FROM notes
+             WHERE is_daily = 1
+               AND is_deleted = 0 AND is_hidden = 0 AND is_scratch = 0 AND is_encrypted = 0
+               AND note_type = 'markdown'
+               AND (content LIKE '%[ ]%' OR content LIKE '%[x]%' OR content LIKE '%[X]%')
+             ORDER BY updated_at DESC, id DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = match date {
+            Some(d) => stmt
+                .query_map([d], map_task_note_row)?
+                .collect::<Result<Vec<_>, _>>()?,
+            None => stmt
+                .query_map([], map_task_note_row)?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
         Ok(rows)
     }
 }

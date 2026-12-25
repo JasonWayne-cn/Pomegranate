@@ -42,9 +42,9 @@ export function NoteDocTasksPopover({
   const load = useCallback(async () => {
     const seq = ++seqRef.current;
     try {
-      const all = await noteTaskApi.list(true);
+      const inNote = await noteTaskApi.listForNote(noteId, true);
       if (seq === seqRef.current) {
-        setTasks(all.filter((t) => t.note_id === noteId));
+        setTasks(inNote);
       }
     } catch (e) {
       if (seq === seqRef.current) {

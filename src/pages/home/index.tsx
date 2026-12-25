@@ -35,8 +35,10 @@ import {
   Plus,
   X,
   RotateCcw,
+  ListChecks,
 } from "lucide-react";
 import { Tooltip as AntTooltip } from "antd";
+import { listen } from "@tauri-apps/api/event";
 import {
   noteApi,
   dailyApi,
@@ -45,6 +47,7 @@ import {
   trashApi,
   aiChatApi,
   imageApi,
+  noteTaskApi,
 } from "@/lib/api";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
@@ -89,6 +92,7 @@ import type {
   Task,
   AiConversation,
   NotesOnDay,
+  NoteTask,
   TaskWidget,
   TaskWidgetPage,
 } from "@/types";
@@ -187,7 +191,7 @@ function useMeasuredHeight(fallback: number): [number, (node: HTMLDivElement | n
 /**
  * 桌面端首页（对齐知识库新版）：
  *   ① 页头：日期 + 问候 + 搜索 + 新建笔记 + 重置布局 + 隐私模式
- *   ② 随手记：一个输入框两个去处（存为新笔记 / 记到今天的日记），支持粘贴图片
+ *   ② 随手记：输入后按「任务 / 随笔」记到今天的日记（日记模块关闭时仍可存为新笔记），支持粘贴图片
  *   ③ 待办（快速添加 + 分组胶囊）｜ 笔记（最近编辑 / 置顶）
  *   ④ 写作活力（5 指标 + 年度热力图）｜ 问 AI
  *
@@ -198,6 +202,7 @@ function DesktopHomePage() {
   const { token } = antdTheme.useToken();
   const { message } = AntdApp.useApp();
   const refreshTaskStats = useAppStore((s) => s.refreshTaskStats);
+  const notesRefreshTick = useAppStore((s) => s.notesRefreshTick);
   const privacyMode = useHomeWidgetsStore((s) => s.privacyMode);
 
   // 功能模块开关：用户在设置里关闭某模块时，首页相关的卡片/按钮也要联动隐藏
@@ -222,6 +227,11 @@ function DesktopHomePage() {
   const [recentChats, setRecentChats] = useState<AiConversation[]>([]);
   /** 今日日记字数；null = 今天还没有日记（用只读 get，不能凭空建日记） */
   const [todayDailyWords, setTodayDailyWords] = useState<number | null>(null);
+  /** 今日日记里的任务（解析日记正文 - [ ] / - [x]）；null = 加载中 */
+  const [diaryTasks, setDiaryTasks] = useState<NoteTask[] | null>(null);
+  const [hasTodayDiary, setHasTodayDiary] = useState(false);
+  const [pendingDiaryTaskKeys, setPendingDiaryTaskKeys] = useState<Set<string>>(new Set());
+  const todayDailyIdRef = useRef<number | null>(null);
   const [loading, setLoading] = useState(true);
 
   // ─── 首页布局（可拖拽排序 + 折叠 + 宽高） ────────────
@@ -247,6 +257,9 @@ function DesktopHomePage() {
         // 随手记不随日记模块开关消失：关掉日记仍可「存为新笔记」
         case "quick-note":
           return true;
+        case "daily-tasks":
+          // 今日任务来自今天的日记；日记模块关闭时不显示
+          return dailyEnabled;
         case "todo":
           return tasksEnabled;
         case "ai":
@@ -266,6 +279,8 @@ function DesktopHomePage() {
   const [searchKeyword, setSearchKeyword] = useState("");
   const [quickNote, setQuickNote] = useState("");
   const [quickNoteSaving, setQuickNoteSaving] = useState(false);
+  /** 随手记写入今天日记的方式：task = `- [ ]` 任务 / note = 带时间戳的随笔 */
+  const [quickMode, setQuickMode] = useState<"task" | "note">("task");
   const [aiQuestion, setAiQuestion] = useState("");
   /** 随手记里粘贴的图片（保存时才存进对应笔记的素材目录）；url 是预览用的 blob 地址 */
   const [quickImages, setQuickImages] = useState<{ file: File; url: string }[]>([]);
@@ -352,6 +367,108 @@ function DesktopHomePage() {
     void hydrateLayout();
   }, [loadDashboard, hydrateLayout]);
 
+  // ─── 今日任务卡：读取今天日记正文里的 - [ ] / - [x] ───────────
+  const loadDiaryTasks = useCallback(async () => {
+    const today = todayYmd();
+    try {
+      const [note, all] = await Promise.all([
+        dailyApi.get(today).catch(() => null),
+        noteTaskApi.listDaily(true, today).catch(() => [] as NoteTask[]),
+      ]);
+      todayDailyIdRef.current = note?.id ?? null;
+      setHasTodayDiary(!!note);
+      setDiaryTasks(all);
+    } catch (e) {
+      console.warn("加载今日任务失败:", e);
+      setDiaryTasks([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDiaryTasks();
+  }, [loadDiaryTasks]);
+
+  // 别处（如文档/外部）触发刷新
+  useEffect(() => {
+    if (notesRefreshTick === 0) return;
+    void loadDiaryTasks();
+  }, [notesRefreshTick, loadDiaryTasks]);
+
+  // 日记自动保存 / 勾选写回后防抖刷新（只关心今天这篇日记）
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    let unlisten: (() => void) | undefined;
+    listen<{ id?: number }>("note:updated", (ev) => {
+      if (cancelled) return;
+      const id = ev.payload?.id;
+      if (
+        id != null &&
+        todayDailyIdRef.current != null &&
+        id !== todayDailyIdRef.current
+      ) {
+        return;
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (!cancelled) void loadDiaryTasks();
+      }, 600);
+    })
+      .then((fn) => (cancelled ? fn() : (unlisten = fn)))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [loadDiaryTasks]);
+
+  // 勾选 / 取消今日任务：与日记页「今日任务」一致，直接改写日记正文
+  const handleToggleDiaryTask = useCallback(
+    async (t: NoteTask) => {
+      const key = `${t.note_id}:${t.line}`;
+      if (pendingDiaryTaskKeys.has(key)) return;
+      const next = !t.checked;
+      setPendingDiaryTaskKeys((s) => new Set(s).add(key));
+      setDiaryTasks(
+        (xs) =>
+          xs?.map((x) =>
+            x.note_id === t.note_id && x.line === t.line
+              ? { ...x, checked: next }
+              : x,
+          ) ?? xs,
+      );
+      try {
+        const r = await noteTaskApi.toggle(t, next);
+        const wb = r.writeback;
+        if (wb?.kind === "conflict") {
+          message.warning(
+            "已在应用里勾选，但外部 md 文件刚被别的软件改过，没有写回。打开日记保存一次即可处理冲突。",
+          );
+        } else if (wb?.kind === "missing") {
+          message.warning("已在应用里勾选，但找不到关联的外部 md 文件，没有写回。");
+        }
+      } catch (e) {
+        message.error(String(e));
+        setDiaryTasks(
+          (xs) =>
+            xs?.map((x) =>
+              x.note_id === t.note_id && x.line === t.line
+                ? { ...x, checked: t.checked }
+                : x,
+            ) ?? xs,
+        );
+      } finally {
+        setPendingDiaryTaskKeys((s) => {
+          const n = new Set(s);
+          n.delete(key);
+          return n;
+        });
+      }
+    },
+    [pendingDiaryTaskKeys, message],
+  );
+
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
       const { active, over } = event;
@@ -424,27 +541,72 @@ function DesktopHomePage() {
   );
   const quickHasContent = quickNote.trim() !== "" || quickImages.length > 0;
 
-  // ─── 随手记：记到今天的日记 ────────────────────────
+  // ─── 随手记：记到今天的日记（任务 / 随笔） ────────────
   const handleQuickSaveNote = useCallback(async () => {
     const text = quickNote.trim();
     if (!text && quickImages.length === 0) return;
+    if (quickMode === "task" && !text) return;
     setQuickNoteSaving(true);
     try {
       const today = todayYmd();
       const daily = await dailyApi.getOrCreate(today);
-      const now = new Date();
-      const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-      // 用时间戳前缀分隔多条快速记录,内容追加到 content 末尾(content 是 HTML)
-      const appendBlock =
-        `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
-        (await saveQuickImagesTo(daily.id));
-      const newContent = (daily.content || "") + appendBlock;
+      let appendBlock: string;
+      let okMsg: string;
+      if (quickMode === "task") {
+        // 任务：一行一个 `- [ ]`；多行输入 / 粘贴了带列表符号的文本也逐行拆成任务
+        const taskLines = text
+          .split(/[\r\n]+/)
+          .map((raw) =>
+            raw
+              .replace(/^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]\s*/, "")
+              .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")
+              .replace(/^\s*\[[ xX]\]\s*/, "")
+              .trim(),
+          )
+          .filter(Boolean)
+          .map((line) => `- [ ] ${line}`);
+        if (taskLines.length === 0) return;
+        const imgs = quickImages.length > 0 ? await saveQuickImagesTo(daily.id) : "";
+        appendBlock = taskLines.join("\n") + "\n" + imgs;
+        okMsg =
+          taskLines.length > 1
+            ? `已添加 ${taskLines.length} 条任务到今天的日记`
+            : "已添加到今天的日记任务";
+      } else {
+        const now = new Date();
+        const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+        // 用时间戳前缀分隔多条快速记录,内容追加到 content 末尾(content 是 HTML)
+        appendBlock =
+          `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
+          (await saveQuickImagesTo(daily.id));
+        okMsg = "已记到今天的日记";
+      }
+      const rawBase = daily.content || "";
+      // 编辑器空文档会存成 <p></p>，先视为无正文；否则紧跟单换行的 - [ ] 会被 HTML 块吞成普通文字
+      const base =
+        quickMode === "task" &&
+        /^(?:\s*<p>\s*(?:<br\s*\/?>)?\s*<\/p>\s*)+$/.test(rawBase)
+          ? ""
+          : rawBase;
+      let newContent: string;
+      if (quickMode === "task") {
+        const trimmed = base.replace(/[ \t]+$/, "");
+        const trailingNewlines = (trimmed.match(/\n+$/) ?? [""])[0].length;
+        const lastLine = trimmed.trimEnd().split(/\r?\n/).pop() ?? "";
+        const continuesTaskList = /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/.test(lastLine);
+        // 接在任务列表后只需一个换行；否则空一行，避免被 HTML 块 / 段落吞并
+        const needed = continuesTaskList ? 1 : 2;
+        const sep = trimmed ? "\n".repeat(Math.max(0, needed - trailingNewlines)) : "";
+        newContent = trimmed + sep + appendBlock;
+      } else {
+        newContent = rawBase + appendBlock;
+      }
       await noteApi.update(daily.id, {
         title: daily.title,
         content: newContent,
         folder_id: daily.folder_id,
       });
-      message.success("已记到今天的日记");
+      message.success(okMsg);
       setQuickNote("");
       clearQuickImages();
       loadDashboard();
@@ -454,7 +616,7 @@ function DesktopHomePage() {
     } finally {
       setQuickNoteSaving(false);
     }
-  }, [quickNote, quickImages.length, message, loadDashboard, saveQuickImagesTo, clearQuickImages]);
+  }, [quickNote, quickImages.length, quickMode, message, loadDashboard, saveQuickImagesTo, clearQuickImages]);
 
   // ─── 随手记：存为新笔记（第一行当标题） ─────────────
   const handleQuickSaveAsNote = useCallback(async () => {
@@ -795,6 +957,53 @@ function DesktopHomePage() {
   }, []);
 
   // ─── 各 widget 的内容 ──────────────────────────────
+  const renderDailyTasks = () => {
+    if (diaryTasks === null) {
+      return <div className="kb-hm-empty">加载中…</div>;
+    }
+    if (diaryTasks.length === 0) {
+      return (
+        <div className="kb-hm-empty">
+          {hasTodayDiary ? "今天的日记里暂无任务" : "今天还没有日记"}
+          <br />
+          在日记正文写 - [ ] 可添加任务
+        </div>
+      );
+    }
+    return (
+      <ul className="kb-hm-list" style={{ height: "100%", overflowY: "auto" }}>
+        {diaryTasks.map((t) => {
+          const key = `${t.note_id}:${t.line}`;
+          return (
+            <li
+              key={key}
+              className="kb-hm-td kb-hm-dtask"
+              style={{ paddingLeft: 10 + Math.min(t.depth, 3) * 12 }}
+              title={t.text}
+              onClick={() => navigate(`/daily?date=${todayYmd()}`)}
+            >
+              <button
+                type="button"
+                className={"kb-task-ck" + (t.checked ? " is-done" : "")}
+                aria-label={t.checked ? "取消完成" : "标记完成"}
+                disabled={pendingDiaryTaskKeys.has(key)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleToggleDiaryTask(t);
+                }}
+              >
+                {t.checked && <Check size={11} strokeWidth={3} />}
+              </button>
+              <span className={"kb-hm-td-tx" + (t.checked ? " is-done" : "")}>
+                {t.text}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
   const renderQuickNote = () => (
     // flex 纵向布局：输入区在上，底栏按钮用 margin-top:auto 始终贴内容框右下角
     <div style={{ height: "100%", overflowY: "auto", display: "flex", flexDirection: "column" }}>
@@ -835,7 +1044,13 @@ function DesktopHomePage() {
       )}
       <div className="kb-quick-foot" style={{ marginTop: "auto", flexShrink: 0 }}>
         <Text type="secondary" style={{ fontSize: 12 }}>
-          Ctrl / ⌘ + Enter {dailyEnabled ? "记到今天的日记" : "保存"} · 可粘贴图片
+          Ctrl / ⌘ + Enter{" "}
+          {dailyEnabled
+            ? quickMode === "task"
+              ? "记任务到今天的日记"
+              : "记到今天的日记"
+            : "保存"}{" "}
+          · 可粘贴图片
         </Text>
         <span className="flex-1" />
         {quickNote.trim() && (
@@ -848,24 +1063,40 @@ function DesktopHomePage() {
             setQuickNote((prev) => (prev ? `${prev}\n${text}` : text))
           }
         />
-        <Button
-          type={dailyEnabled ? "default" : "primary"}
-          icon={<FilePlus2 size={14} />}
-          loading={quickNoteSaving}
-          disabled={!quickHasContent}
-          onClick={handleQuickSaveAsNote}
-          title="单独建一篇笔记，第一行作标题"
-        >
-          存为新笔记
-        </Button>
+        {dailyEnabled ? (
+          <Segmented
+            size="small"
+            value={quickMode}
+            onChange={(v) => setQuickMode(v as "task" | "note")}
+            options={[
+              { label: "任务", value: "task" },
+              { label: "随笔", value: "note" },
+            ]}
+          />
+        ) : (
+          <Button
+            type="primary"
+            icon={<FilePlus2 size={14} />}
+            loading={quickNoteSaving}
+            disabled={!quickHasContent}
+            onClick={handleQuickSaveAsNote}
+            title="单独建一篇笔记，第一行作标题"
+          >
+            存为新笔记
+          </Button>
+        )}
         {dailyEnabled && (
           <Button
             type="primary"
             icon={<CalendarDays size={14} />}
             loading={quickNoteSaving}
-            disabled={!quickHasContent}
+            disabled={quickMode === "task" ? !quickNote.trim() : !quickHasContent}
             onClick={handleQuickSaveNote}
-            title="带上时间追加到今天的日记末尾"
+            title={
+              quickMode === "task"
+                ? "作为任务（- [ ]）追加到今天的日记末尾"
+                : "带上时间追加到今天的日记末尾"
+            }
           >
             记到今天的日记
           </Button>
@@ -1203,6 +1434,8 @@ function DesktopHomePage() {
     switch (id) {
       case "quick-note":
         return renderQuickNote();
+      case "daily-tasks":
+        return renderDailyTasks();
       case "todo":
         return renderTodo();
       case "recent":
@@ -1232,6 +1465,7 @@ function DesktopHomePage() {
     switch (id) {
       case "quick-note":
         return { padding: "8px 16px 10px" };
+      case "daily-tasks":
       case "todo":
       case "recent":
         return { padding: "0 8px 8px" };
@@ -1268,6 +1502,34 @@ function DesktopHomePage() {
             </button>
           ) : undefined,
         };
+      case "daily-tasks": {
+        const doneCount = diaryTasks?.filter((t) => t.checked).length ?? 0;
+        const totalCount = diaryTasks?.length ?? 0;
+        return {
+          title: (
+            <span className="flex items-center gap-2">
+              <ListChecks size={14} style={{ color: token.colorSuccess }} />
+              今日任务
+              {totalCount > 0 && (
+                <span className="kb-card-n">
+                  {doneCount}/{totalCount}
+                </span>
+              )}
+            </span>
+          ),
+          extra: (
+            <button
+              type="button"
+              className="kb-lnk"
+              onClick={handleTodayNote}
+              title="打开今天的日记"
+            >
+              今日日记
+              <ChevronRight size={12} />
+            </button>
+          ),
+        };
+      }
       case "todo":
         return {
           title: (

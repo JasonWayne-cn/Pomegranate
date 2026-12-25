@@ -10,6 +10,7 @@ import { Store } from "@tauri-apps/plugin-store";
  */
 export type HomeWidgetId =
   | "quick-note"
+  | "daily-tasks"
   | "todo"
   | "recent"
   | "ai"
@@ -52,12 +53,13 @@ export interface WidgetLayout {
 
 /**
  * 默认布局（对齐知识库新版首页）：
- *   ① 随手记          满宽
+ *   ① 随手记 2/3 + 今日任务 1/3
  *   ② 待办 + 笔记     各 1/2
  *   ③ 写作活力 + 问 AI 2/3 + 1/3
  */
 export const DEFAULT_LAYOUT: WidgetLayout[] = [
-  { id: "quick-note", colSpan: "xl", heightLevel: "compact" },
+  { id: "quick-note", colSpan: "lg", heightLevel: "compact" },
+  { id: "daily-tasks", colSpan: "sm", heightLevel: "compact" },
   { id: "todo", colSpan: "md", heightLevel: "normal" },
   { id: "recent", colSpan: "md", heightLevel: "normal" },
   { id: "writing-stat", colSpan: "lg", heightLevel: "normal" },
@@ -113,6 +115,7 @@ export const useHomeLayoutStore = create<HomeLayoutState>((set, get) => {
         expanded.push("ai");
       } else if (
         id === "quick-note" ||
+        id === "daily-tasks" ||
         id === "writing-stat" ||
         id === "todo" ||
         id === "recent" ||
@@ -121,9 +124,17 @@ export const useHomeLayoutStore = create<HomeLayoutState>((set, get) => {
         expanded.push(id);
       }
     }
-    // 补齐缺失 widget，确保 6 个都存在
+    // 补齐缺失 widget，确保全部 widget 都存在；今日任务插在随手记右侧
     for (const def of DEFAULT_LAYOUT) {
-      if (!expanded.includes(def.id)) expanded.push(def.id);
+      if (expanded.includes(def.id)) continue;
+      if (def.id === "daily-tasks") {
+        const qi = expanded.indexOf("quick-note");
+        if (qi >= 0) {
+          expanded.splice(qi + 1, 0, def.id);
+          continue;
+        }
+      }
+      expanded.push(def.id);
     }
     return expanded.map((id) => {
       const def = DEFAULT_LAYOUT.find((w) => w.id === id)!;
@@ -142,6 +153,7 @@ export const useHomeLayoutStore = create<HomeLayoutState>((set, get) => {
       const id = w.id;
       if (
         id !== "quick-note" &&
+        id !== "daily-tasks" &&
         id !== "todo" &&
         id !== "recent" &&
         id !== "ai" &&
@@ -160,7 +172,22 @@ export const useHomeLayoutStore = create<HomeLayoutState>((set, get) => {
             : def.heightLevel,
       });
     }
-    // 补齐缺失
+    // 补齐缺失：新增的「今日任务」插在随手记右侧；
+    // 旧布局里随手记默认满宽（xl），同步收为 2/3（lg），否则任务卡会被挤到下一行
+    if (!seen.has("daily-tasks")) {
+      const def = DEFAULT_LAYOUT.find((d) => d.id === "daily-tasks")!;
+      const qi = result.findIndex((w) => w.id === "quick-note");
+      if (qi >= 0) {
+        if (result[qi].colSpan === "xl") {
+          result[qi] = { ...result[qi], colSpan: "lg" };
+        }
+        result.splice(qi + 1, 0, { ...def });
+      } else {
+        result.push({ ...def });
+      }
+      seen.add("daily-tasks");
+    }
+    // 补齐其余缺失
     for (const def of DEFAULT_LAYOUT) {
       if (!seen.has(def.id)) result.push({ ...def });
     }

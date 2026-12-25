@@ -3093,6 +3093,8 @@ textarea.tiptap-front-matter-input.ant-input:focus {
   cursor: pointer;
 }
 .kb-hm-nr.is-sm { height: 32px; font-size: 12.5px; }
+/* 首页「今日任务」卡片：更紧凑的行高 */
+.kb-hm-td.kb-hm-dtask { height: 25px; }
 .kb-hm-td:hover,
 .kb-hm-nr:hover { background: var(--kb-bg-hover); }
 .kb-hm-td.is-ctx,
@@ -3161,6 +3163,8 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 }
 .kb-task-ck:hover { border-color: var(--kb-primary); }
 .kb-task-ck.is-done { border-color: transparent; background: var(--kb-grad); }
+.kb-task-ck:disabled { opacity: 0.55; cursor: default; }
+.kb-hm-td-tx.is-done { color: var(--kb-text-tertiary); text-decoration: line-through; }
 
 /* 写作活力指标 */
 .kb-metric-v {

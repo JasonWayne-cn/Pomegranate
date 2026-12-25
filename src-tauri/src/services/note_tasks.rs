@@ -13,6 +13,7 @@
 
 use serde::Serialize;
 
+use crate::database::note_tasks::TaskNoteRow;
 use crate::database::Database;
 use crate::error::AppError;
 use crate::models::NoteInput;
@@ -192,6 +193,10 @@ pub fn set_checked(
 }
 
 /// 在正文末尾追加一行内容：`as_task` 为 true 时写成 `- [ ] text`，否则作为普通文本追加。
+///
+/// 与新内容之间用**空行**分隔：编辑器空文档会存成 `<p></p>`，若只接一个换行，
+/// markdown-it 会把它当成 HTML 块继续吞掉后面的 `- [ ]` 行，显示成源码且下次
+/// 保存会被转义（`\- \[ \]`）导致任务丢失。紧接在同类型任务列表后可只换一行。
 pub fn append_task_line(content: &str, text: &str, as_task: bool) -> String {
     let clean = text.trim().replace(['\r', '\n'], " ");
     let line = if as_task {
@@ -200,12 +205,24 @@ pub fn append_task_line(content: &str, text: &str, as_task: bool) -> String {
         clean
     };
     if content.is_empty() {
-        format!("{}\n", line)
-    } else if content.ends_with('\n') {
-        format!("{}{}\n", content, line)
-    } else {
-        format!("{}\n{}\n", content, line)
+        return format!("{}\n", line);
     }
+    let base = content.trim_end_matches([' ', '\t']);
+    let trailing_newlines = base
+        .chars()
+        .rev()
+        .take_while(|c| *c == '\n' || *c == '\r')
+        .filter(|c| *c == '\n')
+        .count();
+    let last_line = base
+        .trim_end_matches(['\r', '\n'])
+        .rsplit('\n')
+        .next()
+        .unwrap_or("");
+    let continues_task_list = as_task && parse_line(last_line, 0).is_some();
+    let needed: usize = if continues_task_list { 1 } else { 2 };
+    let sep = "\n".repeat(needed.saturating_sub(trailing_newlines));
+    format!("{}{}{}\n", base, sep, line)
 }
 
 /// 往笔记末尾追加一行内容（日记任务弹窗：勾选「作为任务」写 `- [ ]`，否则普通文本）。
@@ -246,28 +263,61 @@ pub fn append_task(
 
 // ─── 对外 ───────────────────────────────────────
 
+fn collect_tasks(out: &mut Vec<NoteTask>, n: &TaskNoteRow, include_done: bool) {
+    for t in parse_tasks(&n.content) {
+        if t.checked && !include_done {
+            continue;
+        }
+        out.push(NoteTask {
+            note_id: n.id,
+            note_title: n.title.clone(),
+            folder_id: n.folder_id,
+            is_daily: n.is_daily,
+            daily_date: n.daily_date.clone(),
+            note_updated_at: n.updated_at.clone(),
+            line: t.line,
+            checked: t.checked,
+            text: t.text,
+            depth: t.depth,
+        });
+    }
+}
+
 /// 汇总所有笔记里的任务。`include_done = false` 时只要未完成的。
 /// 顺序：笔记按最近修改在前，笔记内按出现顺序。
+///
+/// ⚠️ 会做全库 LIKE 扫描（notes.content 很大时可能数秒）；单篇 / 日记场景用
+/// `list_for_note` / `list_daily`。
 pub fn list(db: &Database, include_done: bool) -> Result<Vec<NoteTask>, AppError> {
     let mut out = Vec::new();
     for n in db.list_task_note_candidates()? {
-        for t in parse_tasks(&n.content) {
-            if t.checked && !include_done {
-                continue;
-            }
-            out.push(NoteTask {
-                note_id: n.id,
-                note_title: n.title.clone(),
-                folder_id: n.folder_id,
-                is_daily: n.is_daily,
-                daily_date: n.daily_date.clone(),
-                note_updated_at: n.updated_at.clone(),
-                line: t.line,
-                checked: t.checked,
-                text: t.text,
-                depth: t.depth,
-            });
-        }
+        collect_tasks(&mut out, &n, include_done);
+    }
+    Ok(out)
+}
+
+/// 只汇总一篇笔记里的任务（主键查询，只解析这一篇）。
+pub fn list_for_note(
+    db: &Database,
+    note_id: i64,
+    include_done: bool,
+) -> Result<Vec<NoteTask>, AppError> {
+    let mut out = Vec::new();
+    if let Some(n) = db.get_task_note_row(note_id)? {
+        collect_tasks(&mut out, &n, include_done);
+    }
+    Ok(out)
+}
+
+/// 只汇总日记里的任务；`date = Some(yyyy-mm-dd)` 时只查当天那篇日记。
+pub fn list_daily(
+    db: &Database,
+    date: Option<&str>,
+    include_done: bool,
+) -> Result<Vec<NoteTask>, AppError> {
+    let mut out = Vec::new();
+    for n in db.list_daily_task_note_candidates(date)? {
+        collect_tasks(&mut out, &n, include_done);
     }
     Ok(out)
 }
@@ -373,5 +423,28 @@ mod tests {
         let t = &parse_tasks(md)[0];
         assert_eq!(t.text, "中文任务");
         assert_eq!(set_checked(md, 0, "中文任务", true).unwrap(), "-   [x] 中文任务");
+    }
+
+    #[test]
+    fn append_task_line_separates_from_html_placeholder() {
+        // 编辑器空文档 <p></p> 后必须空一行，否则 markdown-it 会把 - [ ] 当 HTML 块吞掉
+        assert_eq!(
+            append_task_line("<p></p>", "买菜", true),
+            "<p></p>\n\n- [ ] 买菜\n"
+        );
+        assert_eq!(
+            append_task_line("普通段落", "买菜", true),
+            "普通段落\n\n- [ ] 买菜\n"
+        );
+        // 紧接已有任务列表时保持紧凑，不加空行
+        assert_eq!(
+            append_task_line("- [ ] 第一件\n", "第二件", true),
+            "- [ ] 第一件\n- [ ] 第二件\n"
+        );
+        assert_eq!(
+            append_task_line("- [ ] 第一件", "第二件", true),
+            "- [ ] 第一件\n- [ ] 第二件\n"
+        );
+        assert_eq!(append_task_line("", "第一件", true), "- [ ] 第一件\n");
     }
 }

@@ -41,9 +41,9 @@ export function DiaryTaskModal({
         return;
       }
       setNoteId(note.id);
-      const all = await noteTaskApi.list(true);
+      const tasksInNote = await noteTaskApi.listForNote(note.id, true);
       if (seq !== seqRef.current) return;
-      setTasks(all.filter((t) => t.note_id === note.id));
+      setTasks(tasksInNote);
     } catch (e) {
       if (seq !== seqRef.current) return;
       setTasks([]);
@@ -111,8 +111,7 @@ export function DiaryTaskModal({
       setInput("");
       setNoteId(note.id);
       if (asTask) {
-        const all = await noteTaskApi.list(true);
-        setTasks(all.filter((t) => t.note_id === note.id));
+        setTasks(await noteTaskApi.listForNote(note.id, true));
       }
     } catch (e) {
       message.error(`添加任务失败：${e}`);

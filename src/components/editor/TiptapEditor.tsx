@@ -44,9 +44,33 @@ function getEditorMarkdown(editor: { storage: unknown }): string {
   return escapeBlockMarkersAfterHardBreak(storage.markdown?.getMarkdown() ?? "");
 }
 
-/** 正文读入编辑器前的修复：被截断的 <img>、段内换行后被误当成列表的行（已存坏的旧笔记也能显示对） */
+/**
+ * 修复被编辑器转义成普通文字的任务行：`\- \[ \] 任务` → `- [ ] 任务`。
+ * 曾因 `<p></p>\n- [ ]` 被 markdown-it 当 HTML 块吞掉，保存后任务标记被转义；
+ * 同一行里被合并的多条任务（`- [ ] a - [ ] b`）也拆回多行，避免任务永久丢失。
+ */
+function repairEscapedTaskLines(md: string): string {
+  return md
+    .split("\n")
+    .map((line) => {
+      if (!/^\s*\\[-*+]\s+\\\[[ xX]\\\]/.test(line)) return line;
+      return line
+        .replace(
+          /(?:\\([-*+])|([-*+]))\s+\\\[([ xX])\\\]\s*/g,
+          (_all, escBullet: string | undefined, rawBullet: string | undefined, mark: string) =>
+            `\n${escBullet || rawBullet} [${mark}] `,
+        )
+        .replace(/^\n+/, "")
+        .replace(/[ \t]+$/gm, "");
+    })
+    .join("\n");
+}
+
+/** 正文读入编辑器前的修复：被截断的 <img>、段内换行后被误当成列表的行、被转义的任务行（已存坏的旧笔记也能显示对） */
 function prepareMarkdown(md: string): string {
-  return escapeBlockMarkersAfterHardBreak(repairBrokenImgTags(md));
+  return escapeBlockMarkersAfterHardBreak(
+    repairEscapedTaskLines(repairBrokenImgTags(md)),
+  );
 }
 
 /**

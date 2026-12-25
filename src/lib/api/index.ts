@@ -2209,6 +2209,15 @@ export const taskWidgetApi = {
 export const noteTaskApi = {
   list: (includeDone: boolean) =>
     invoke<NoteTask[]>("list_note_tasks", { includeDone }),
+  /** 只列一篇笔记里的任务（主键查询，不扫全库） */
+  listForNote: (noteId: number, includeDone = true) =>
+    invoke<NoteTask[]>("list_note_tasks_for_note", { noteId, includeDone }),
+  /** 只列日记里的任务；传 date（yyyy-mm-dd）时只看当天 */
+  listDaily: (includeDone = true, date?: string) =>
+    invoke<NoteTask[]>("list_daily_note_tasks", {
+      includeDone,
+      date: date ?? null,
+    }),
   /** line + text 双重定位；笔记在别处改过导致对不上时会报错，刷新后重试 */
   toggle: (t: Pick<NoteTask, "note_id" | "line" | "text">, checked: boolean) =>
     invoke<NoteTaskToggleResult>("toggle_note_task", {

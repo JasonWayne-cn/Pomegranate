@@ -14,6 +14,7 @@ const BLUR_KEY_BY_WIDGET: Record<string, HomeWidgetKey> = {
   recent: "recentNotes",
   pinned: "pinned",
   ai: "askAi",
+  "daily-tasks": "dailyTasks",
 };
 
 export interface HomeWidgetProps {
