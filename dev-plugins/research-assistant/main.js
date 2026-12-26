@@ -2246,10 +2246,6 @@
               warnings.push("已跳过加密文档：" + note.title);
               continue;
             }
-            if (note.is_scratch) {
-              warnings.push("已跳过临时文档：" + note.title);
-              continue;
-            }
             if (note.note_type && note.note_type !== "markdown") {
               warnings.push("已跳过非 Markdown 文档：" + note.title);
               continue;
@@ -2520,7 +2516,6 @@
                 return (
                   !note.is_hidden &&
                   !note.is_encrypted &&
-                  !note.is_scratch &&
                   (!note.note_type || note.note_type === "markdown")
                 );
               })

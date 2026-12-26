@@ -800,6 +800,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     page_size: 12,
   });
   const [loading, setLoading] = useState(false);
+  /** 最近一次实际发出的列表检索关键词（去重：回车/按钮与输入防抖不重复请求） */
+  const lastRequestedKeywordRef = useRef("");
   /** 当前页文档的轻量存在性标识（是否已有 LLM 图谱 / 框图；不读正文） */
   const [presenceMap, setPresenceMap] = useState<
     Record<number, { has_llm_graph: boolean; has_archify: boolean }>
@@ -897,26 +899,23 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   }, []);
   /**
    * 文档页搜索方式：
-   * - title：仅标题（原列表过滤）
-   * - body：正文检索（原行为：list_notes 标题+正文，保留分页/排序）
+   * - title：标题检索（分页列表过滤，输入即搜）
    * - fulltext：全文检索（FTS5，相关度排序 + snippet，结果替换列表）
    */
-  const [searchMode, setSearchMode] = useState<"title" | "body" | "fulltext">(
+  const [searchMode, setSearchMode] = useState<"title" | "fulltext">(
     () => {
       try {
         const raw = localStorage.getItem("notes.searchMode");
-        if (raw === "title" || raw === "body" || raw === "fulltext") return raw;
-        // 迁移旧偏好：notes.searchContent = 1 → 正文检索
-        return localStorage.getItem("notes.searchContent") === "1"
-          ? "body"
-          : "title";
+        // 旧版「正文」选项已下线：历史偏好 body 统一回落到标题检索
+        if (raw === "title" || raw === "fulltext") return raw;
+        return "title";
       } catch {
         return "title";
       }
     },
   );
 
-  function updateSearchMode(mode: "title" | "body" | "fulltext") {
+  function updateSearchMode(mode: "title" | "fulltext") {
     setSearchMode(mode);
     try {
       localStorage.setItem("notes.searchMode", mode);
@@ -942,7 +941,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   });
   /**
    * 全文检索态：搜索方式 = fulltext + 关键词非空 + 列表视图 → 走后端 FTS，
-   * 结果临时替换分页表格；切回标题/正文检索或清空关键词恢复普通列表。
+   * 结果临时替换分页表格；切回标题检索或清空关键词恢复普通列表。
    */
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
@@ -1194,8 +1193,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   }, [fileKinds]);
 
   // 搜索方式 / 含子文件夹变化时，若已有搜索词则立即重搜。
-  // - 全文检索（列表视图）：由上面的 FTS effect 负责
-  // - 标题 / 正文检索：继续走分页列表（非列表视图也走这里）
+  // - 全文检索（列表视图）：由 FTS effect 负责
+  // - 标题检索：继续走分页列表（非列表视图也走这里）
   useEffect(() => {
     if (!active) return;
     const fulltextInList = searchMode === "fulltext" && viewMode === "list";
@@ -1341,6 +1340,20 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     notesRefreshTick,
   ]);
 
+  // 标题检索：交互与全文检索（FTS）一致 —— 输入过程中自动搜索（防抖 300ms），
+  // 清空关键词自动恢复普通分页列表；回车 / 搜索按钮仍可立即触发。
+  useEffect(() => {
+    if (!active || searchMode !== "title") return;
+    const q = keyword.trim();
+    const timer = window.setTimeout(() => {
+      // 回车 / 按钮已发过同一关键词的请求时不重复拉取
+      if (lastRequestedKeywordRef.current === q) return;
+      loadNotes(1, q ? keyword : undefined);
+    }, 300);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keyword, searchMode, active]);
+
   // 建图状态：随当前文件夹与列表/文件夹刷新而变化
   useEffect(() => {
     let cancelled = false;
@@ -1371,6 +1384,8 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
     async (page: number, kw?: string, pageSizeOverride?: number) => {
       setLoading(true);
       try {
+        const effectiveKeyword = (kw ?? keyword) || "";
+        lastRequestedKeywordRef.current = effectiveKeyword.trim();
         loadedFolderRef.current = folderId;
         const isUncategorized = folderId === "uncategorized";
         const result = await noteApi.list({
@@ -1395,8 +1410,6 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           sort_desc: sortDesc,
           // 与左侧文档树一致：显示挂载目录里的 PDF/Word/Excel
           include_external_docs: true,
-          // 默认仅标题检索；勾选「正文检索」时标题 + 正文（复用中文加权匹配）
-          search_content: searchMode === "body",
           // 「显示」筛选：全选时不传（不过滤）；全不选时传空数组（后端返回空集）
           file_kinds:
             fileKinds.length === NOTE_FILE_FILTER_VALUES.length
@@ -2623,12 +2636,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
         <Segmented
           size="small"
           value={searchMode}
-          onChange={(v) =>
-            updateSearchMode(v as "title" | "body" | "fulltext")
-          }
+          onChange={(v) => updateSearchMode(v as "title" | "fulltext")}
           options={[
             { value: "title", label: "标题" },
-            { value: "body", label: "正文" },
             { value: "fulltext", label: "全文" },
           ]}
         />
@@ -2636,9 +2646,7 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
           placeholder={
             searchMode === "fulltext"
               ? "全文检索：标题 + 正文..."
-              : searchMode === "body"
-                ? "搜索标题或正文..."
-                : "搜索文档标题..."
+              : "搜索文档标题..."
           }
           prefix={<Search size={16} />}
           suffix={

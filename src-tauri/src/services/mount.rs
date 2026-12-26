@@ -7,6 +7,7 @@
 //! 监听策略沿用项目既有范式：轮询 + (size, mtime) 指纹，不引入 notify crate。
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -18,7 +19,7 @@ use crate::error::AppError;
 use crate::models::{
     ExternalEntry, ExternalMount, ExternalMountInput, ExternalMountUpdate, MountNoteStatus,
     MountOpenResult, MountSaveResult, MountScanProgress, MountScanResult, MountScopeMode,
-    MountSubdir, MountSyncScope, MountedDuplicate, MountedSourceRef, SyncTypeSettings,
+    MountSubdir, MountSyncScope, MountedDuplicate, MountedSourceRef, Note, SyncTypeSettings,
 };
 
 use super::doc_extract::DocExtractService;
@@ -261,24 +262,14 @@ fn should_skip_dir(entry: &walkdir::DirEntry) -> bool {
     }
 }
 
-/// 从 Markdown 正文提取第一个 `# 标题`
-fn extract_title(content: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("# ") {
-            let title = trimmed.trim_start_matches('#').trim().to_string();
-            if !title.is_empty() {
-                return Some(title);
-            }
-        }
-        if trimmed.is_empty() || trimmed == "---" {
-            continue;
-        }
-        if !trimmed.starts_with('#') && !trimmed.starts_with("---") {
-            break;
-        }
-    }
-    None
+/// 外部文本文件标题：frontmatter `title` 优先，其次文件名（不含扩展名）。
+/// 不再读取正文首个 H1。
+fn external_text_title(fm_title: Option<&str>, stem: &str) -> String {
+    fm_title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| stem.to_string())
 }
 
 /// 相对路径统一使用 `/`
@@ -637,6 +628,166 @@ impl MountService {
     /// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）。
     pub fn remove_mount(db: &Database, id: i64) -> Result<(), AppError> {
         db.delete_external_mount(id)
+    }
+
+    /// 在外部挂载的镜像文件夹里新建一篇文档：磁盘生成 `.md` 文件 + 建影子行。
+    ///
+    /// - 文件名由标题清洗得到（非法字符替换、Windows 保留名转义、重名追加 ` (2)`）；
+    /// - 初始内容为 `# {title}\n\n`，扫描器按「frontmatter 无 title 时取文件名」确定标题，
+    ///   编辑器保存时既有 `write_back_source_md` 会同步更新该 H1 与正文；
+    /// - 改标题**不会**自动重命名磁盘文件（v1 约定，文件身份由路径决定）。
+    pub fn create_note_in_folder(
+        db: &Database,
+        folder_id: i64,
+        title: Option<&str>,
+    ) -> Result<Note, AppError> {
+        let info = db
+            .get_folder_mount_info(folder_id)?
+            .ok_or_else(|| {
+                AppError::InvalidInput("只能在外部同步目录的文件夹中新建外部文档".into())
+            })?;
+        let mount = db
+            .get_external_mount_by_id(info.mount_id)?
+            .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", info.mount_id)))?;
+        if mount.read_only {
+            return Err(AppError::InvalidInput(
+                "该挂载点为只读，不能新建文档".into(),
+            ));
+        }
+        if !mount.sync_types.enabled_category("text") {
+            return Err(AppError::InvalidInput(
+                "该外部目录未开启文本文件同步，无法新建 Markdown 文档".into(),
+            ));
+        }
+
+        // 目标目录：挂载根 + 镜像文件夹的相对路径，规范化后必须仍在挂载根内
+        let root = PathBuf::from(&mount.root_path);
+        let root_canon = std::fs::canonicalize(&root)
+            .map_err(|_| AppError::Custom(format!("外部目录不可访问：{}", mount.root_path)))?;
+        let rel_dir = info
+            .ext_rel_path
+            .unwrap_or_default()
+            .trim_matches('/')
+            .to_string();
+        let target_dir_raw = if rel_dir.is_empty() {
+            root_canon.clone()
+        } else {
+            root_canon.join(native_rel_path(&rel_dir))
+        };
+        let target_dir = std::fs::canonicalize(&target_dir_raw).map_err(|_| {
+            AppError::NotFound(format!(
+                "外部文件夹在磁盘上不存在：{}",
+                target_dir_raw.display()
+            ))
+        })?;
+        if !target_dir.starts_with(&root_canon) {
+            return Err(AppError::InvalidInput(
+                "外部文件夹路径越界，拒绝创建文档".into(),
+            ));
+        }
+        if !target_dir.is_dir() {
+            return Err(AppError::InvalidInput("目标路径不是文件夹".into()));
+        }
+
+        let title_trimmed = title.map(str::trim).unwrap_or("");
+        let title = if title_trimmed.is_empty() {
+            "未命名文档"
+        } else {
+            title_trimmed
+        };
+        let stem = sanitize_md_file_stem(title);
+
+        // 唯一文件名：磁盘同名文件 / DB 已有影子记录（含缺失但尚未清理的）都跳过
+        let mut created: Option<(PathBuf, String, std::fs::File)> = None;
+        for i in 0..1000u32 {
+            let candidate_stem = if i == 0 {
+                stem.clone()
+            } else {
+                format!("{stem} ({})", i + 1)
+            };
+            let file_name = format!("{candidate_stem}.md");
+            let rel_file = if rel_dir.is_empty() {
+                file_name.clone()
+            } else {
+                format!("{rel_dir}/{file_name}")
+            };
+            if db.find_external_note(mount.id, &rel_file)?.is_some() {
+                continue;
+            }
+            let path = target_dir.join(&file_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    created = Some((path, rel_file, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(AppError::Io(e)),
+            }
+        }
+        let (abs_path, rel_file, mut file) =
+            created.ok_or_else(|| AppError::Custom("同名文件过多，无法创建新文档".into()))?;
+
+        if !scope_file_allowed(&mount.sync_scope, &rel_file) {
+            drop(file);
+            let _ = std::fs::remove_file(&abs_path);
+            return Err(AppError::InvalidInput(
+                "当前文件夹不在该外部目录的同步范围内，不能在此新建文档".into(),
+            ));
+        }
+
+        let content = format!("# {title}\n\n");
+        if let Err(e) = file.write_all(content.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(&abs_path);
+            return Err(AppError::Io(e));
+        }
+        drop(file);
+
+        let abs_str = abs_path.to_string_lossy().to_string();
+        let mtime = read_file_mtime(&abs_path).unwrap_or(0);
+        let size = std::fs::metadata(&abs_path)
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        let hash = sha256_hex(&content);
+        let upsert = db.upsert_external_note(
+            mount.id,
+            &rel_file,
+            Some(folder_id),
+            title,
+            &content,
+            &hash,
+            &hash,
+            &hash,
+            mtime,
+            size,
+            Some(&abs_str),
+            Some("md"),
+            Some("ok"),
+            None,
+            false,
+        );
+        let (note_id, _) = match upsert {
+            Ok(v) => v,
+            Err(e) => {
+                // DB 写失败时把刚写出的文件清掉，避免留下"孤儿磁盘文件"
+                let _ = std::fs::remove_file(&abs_path);
+                return Err(e);
+            }
+        };
+        let _ = db.set_writeback_mtime(note_id, mtime);
+        crate::services::index_queue::enqueue_note(note_id);
+        log::info!(
+            "[mount] 新建外部文档 #{} → {}（{} 字节）",
+            note_id,
+            abs_str,
+            size
+        );
+        db.get_note(note_id)?
+            .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", note_id)))
     }
 
     pub fn list_entries(db: &Database, mount_id: i64) -> Result<Vec<ExternalEntry>, AppError> {
@@ -1027,11 +1178,10 @@ impl MountService {
                     };
                     let source_hash = sha256_hex(&content);
                     let (fm, body) = parse_frontmatter(&content);
-                    let title = fm
-                        .as_ref()
-                        .and_then(|f| f.title.clone())
-                        .or_else(|| extract_title(&body))
-                        .unwrap_or_else(|| stem.clone());
+                    let title = external_text_title(
+                        fm.as_ref().and_then(|f| f.title.as_deref()),
+                        &stem,
+                    );
                     let tags = fm.as_ref().map(|f| f.tags.clone());
                     (content, source_hash, title, tags, body)
                 }
@@ -1694,6 +1844,53 @@ impl MountService {
     }
 }
 
+/// DB 里的相对路径统一用 `/`；拼成磁盘路径前换成平台分隔符（与 database::mounts 保持一致）。
+fn native_rel_path(rel: &str) -> String {
+    if cfg!(windows) {
+        rel.replace('/', "\\")
+    } else {
+        rel.to_string()
+    }
+}
+
+/// 把文档标题清洗成可用的 `.md` 文件主干（不含扩展名）。
+///
+/// - Windows 非法字符 `<>:"/\|?*` 与控制字符 → `_`
+/// - 去掉首尾空白与结尾的点（Windows 不允许文件名以点/空格结尾）
+/// - 限制 80 字符；空标题回落「未命名文档」
+/// - Windows 保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）前加 `_`
+fn sanitize_md_file_stem(raw: &str) -> String {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s = s.trim().trim_end_matches(['.', ' ']).trim().to_string();
+    if s.chars().count() > 80 {
+        s = s.chars().take(80).collect();
+        s = s.trim_end_matches(['.', ' ']).to_string();
+    }
+    if s.is_empty() {
+        s = "未命名文档".to_string();
+    }
+    let upper = s.to_ascii_uppercase();
+    let head = upper.split('.').next().unwrap_or(upper.as_str());
+    let reserved = matches!(head, "CON" | "PRN" | "AUX" | "NUL")
+        || ((head.starts_with("COM") || head.starts_with("LPT"))
+            && head.len() == 4
+            && matches!(head.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        s = format!("_{s}");
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,6 +1945,13 @@ mod tests {
             assert!(kind.is_binary(), "{ext} 应标记为二进制文档");
         }
         assert!(!MountFileKind::Text.is_binary());
+    }
+
+    #[test]
+    fn external_text_title_prefers_frontmatter_then_file_stem() {
+        assert_eq!(external_text_title(Some("自定义标题"), "文件名"), "自定义标题");
+        assert_eq!(external_text_title(Some("  "), "文件名"), "文件名");
+        assert_eq!(external_text_title(None, "文件名"), "文件名");
     }
 
     fn scope(mode: MountScopeMode, paths: &[&str], root_files: bool) -> MountSyncScope {
@@ -1892,6 +2096,121 @@ mod tests {
             !files.contains(&"其他目录/c.md".to_string()),
             "未选中子目录的文件仍应排除: {files:?}"
         );
+    }
+
+    #[test]
+    fn sanitize_md_file_stem_replaces_illegal_chars_and_reserved_names() {
+        assert_eq!(sanitize_md_file_stem("测试/文档:1"), "测试_文档_1");
+        assert_eq!(sanitize_md_file_stem("a<>\"\\|?*b"), "a_______b");
+        assert_eq!(sanitize_md_file_stem("  标题.. "), "标题");
+        assert_eq!(sanitize_md_file_stem("   "), "未命名文档");
+        assert_eq!(sanitize_md_file_stem("CON"), "_CON");
+        assert_eq!(sanitize_md_file_stem("com1.txt"), "_com1.txt");
+        assert_eq!(sanitize_md_file_stem("COM0"), "COM0");
+        assert!(sanitize_md_file_stem(&"长".repeat(200)).chars().count() <= 80);
+    }
+
+    fn temp_mount_input(root: &Path, read_only: bool) -> ExternalMountInput {
+        ExternalMountInput {
+            name: "测试挂载".into(),
+            root_path: root.to_string_lossy().to_string(),
+            read_only,
+            index_enabled: true,
+            daily_mode: false,
+            scan_interval: 10,
+            sync_types: SyncTypeSettings::default(),
+            sync_scope: MountSyncScope::default(),
+        }
+    }
+
+    #[test]
+    fn create_note_in_folder_writes_disk_file_and_shadow_note() {
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_create_note_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sub = root.join("项目");
+        std::fs::create_dir_all(&sub).unwrap();
+        let db = Database::init(":memory:").unwrap();
+        let mount = db
+            .create_external_mount(&temp_mount_input(&root, false))
+            .unwrap();
+        let folder = db
+            .ensure_external_folder(mount.id, mount.root_folder_id, "项目")
+            .unwrap()
+            .expect("镜像子文件夹");
+
+        let note = MountService::create_note_in_folder(&db, folder, Some("测试/文档:1")).unwrap();
+        assert_eq!(note.title, "测试/文档:1");
+        assert_eq!(note.folder_id, Some(folder));
+        let abs = PathBuf::from(note.source_file_path.clone().unwrap());
+        assert_eq!(
+            abs.file_name().unwrap().to_string_lossy(),
+            "测试_文档_1.md"
+        );
+        assert_eq!(std::fs::read_to_string(&abs).unwrap(), "# 测试/文档:1\n\n");
+        let meta = db.get_external_note_meta(note.id).unwrap().unwrap();
+        assert_eq!(meta.rel_path, "项目/测试_文档_1.md");
+        assert_eq!(meta.mount_id, mount.id);
+        assert!(!meta.missing);
+
+        // 同名再建 → 自动追加 (2)，不覆盖第一份
+        let note2 =
+            MountService::create_note_in_folder(&db, folder, Some("测试/文档:1")).unwrap();
+        assert_eq!(
+            PathBuf::from(note2.source_file_path.unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "测试_文档_1 (2).md"
+        );
+
+        // 空标题回落到默认名
+        let note3 = MountService::create_note_in_folder(&db, folder, None).unwrap();
+        assert_eq!(note3.title, "未命名文档");
+        assert!(std::fs::read_to_string(sub.join("未命名文档.md"))
+            .unwrap()
+            .starts_with("# 未命名文档"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_note_in_folder_rejects_read_only_and_out_of_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_create_note_reject_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let sub = root.join("项目");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // 只读挂载
+        let db = Database::init(":memory:").unwrap();
+        let ro_mount = db
+            .create_external_mount(&temp_mount_input(&root, true))
+            .unwrap();
+        let ro_folder = db
+            .ensure_external_folder(ro_mount.id, ro_mount.root_folder_id, "项目")
+            .unwrap()
+            .unwrap();
+        let err = MountService::create_note_in_folder(&db, ro_folder, None).unwrap_err();
+        assert!(err.to_string().contains("只读"), "错误信息应提示只读: {err}");
+        assert!(std::fs::read_dir(&sub).unwrap().next().is_none(), "只读挂载不应在磁盘留下文件");
+
+        // 白名单范围外
+        let db2 = Database::init(":memory:").unwrap();
+        let mut input = temp_mount_input(&root, false);
+        input.sync_scope = scope(MountScopeMode::Include, &["其他"], true);
+        let scoped = db2.create_external_mount(&input).unwrap();
+        let scoped_folder = db2
+            .ensure_external_folder(scoped.id, scoped.root_folder_id, "项目")
+            .unwrap()
+            .unwrap();
+        let err = MountService::create_note_in_folder(&db2, scoped_folder, None).unwrap_err();
+        assert!(err.to_string().contains("同步范围"), "错误信息应提示同步范围: {err}");
+        assert!(std::fs::read_dir(&sub).unwrap().next().is_none(), "范围外不应在磁盘留下文件");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

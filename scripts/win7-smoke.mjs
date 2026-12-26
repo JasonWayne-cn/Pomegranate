@@ -30,7 +30,7 @@ const appPath = argValue("--app");
 const sidecarPath = argValue("--sidecar");
 const timeoutMs = Number(argValue("--timeout") ?? 12000);
 const appData = process.env.APPDATA;
-const dataDir = appData ? join(appData, "edu.bit.inb") : null;
+const dataDir = appData ? join(appData, "Pomegranate") : null;
 
 const results = [];
 function record(name, ok, detail = "") {

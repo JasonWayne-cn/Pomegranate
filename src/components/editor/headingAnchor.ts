@@ -74,6 +74,75 @@ export function collectHeadings(doc: PMNode, maxLevel = 3): HeadingHit[] {
 }
 
 /**
+ * GitHub / Obsidian 目录（TOC）口径的宽松 slug：小写、去掉所有标点
+ * （保留 Unicode 字母/数字/下划线/连字符），空白→`-`。
+ *
+ * 例：「1. Pomegranate 是什么」→ `1-pomegranate-是什么`
+ * （`toHeadingSlug` 会保留 `.` 变成 `1.-pomegranate-是什么`，两者需兼容匹配）。
+ */
+export function toLooseHeadingSlug(text: string): string {
+  const slug = (text ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+    .replace(/[\s\u3000]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return slug || "untitled";
+}
+
+/** 解码 `#...` 锚点里的 percent-encoding（失败则保留原样），返回小写片段 */
+export function decodeAnchorFragment(href: string): string {
+  const raw = href.startsWith("#") ? href.slice(1) : href;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    // 非法 percent 序列：沿用原样
+  }
+  return decoded.trim().toLowerCase();
+}
+
+/**
+ * 在标题命中列表里按 `#anchor` 查找目标标题。
+ *
+ * 依次匹配：
+ * 1. 本应用 heading anchor（`toHeadingSlug` + `-2` 重复后缀）
+ * 2. GitHub TOC 宽松 slug（去标点差异；重复标题兼容 `-1` / `-2` 两种后缀口径）
+ */
+export function resolveHeadingAnchor<T extends HeadingHit>(
+  headings: T[],
+  href: string,
+): T | null {
+  const target = decodeAnchorFragment(href);
+  if (!target) return null;
+
+  const direct = headings.find((h) => h.anchor === target);
+  if (direct) return direct;
+
+  const seen = new Map<string, number>();
+  for (const h of headings) {
+    const base = toLooseHeadingSlug(h.text);
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    if (target === base) return h;
+    if (count > 0) {
+      // GitHub 重复标题：foo、foo-1、foo-2；本应用口径：foo、foo-2、foo-3
+      if (target === `${base}-${count}` || target === `${base}-${count + 1}`) {
+        return h;
+      }
+    }
+  }
+  return null;
+}
+
+/** 在一个 ProseMirror doc 里按 `#anchor` 找目标标题（含 H4–H6） */
+export function findHeadingByAnchor(doc: PMNode, href: string): HeadingHit | null {
+  return resolveHeadingAnchor(collectHeadings(doc, 6), href);
+}
+
+/**
  * 给定一组 heading 命中和某条已折叠的 anchor，返回它的"管辖范围" PM 位置 [from, to)。
  * 规则：从该 heading 之后第一个 sibling 起，到下一同级或更高级 heading 之前为止；
  * 文档末尾收尾。

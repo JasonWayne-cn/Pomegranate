@@ -54,7 +54,7 @@
 | **数据库** | SQLite（rusqlite，Rust 直接操作） |
 | **错误处理** | thiserror（Rust）+ ErrorBoundary（React） |
 | **安全模型** | Capabilities 细粒度权限声明 |
-| **应用标识** | `edu.bit.inb` |
+| **应用标识** | `wen.pomegranate` |
 
 ### 双进程架构
 
@@ -780,10 +780,10 @@ cd src-tauri && cargo test
 
 | 项目 | 值 |
 |------|-----|
-| **前端开发地址** | `http://localhost:1420` |
-| **MCP chrome-devtools** | 使用 `http://localhost:1420` 访问应用页面 |
+| **前端开发地址** | `http://localhost:2010` |
+| **MCP chrome-devtools** | 使用 `http://localhost:2010` 访问应用页面 |
 
-> **注意**：使用 chrome-devtools MCP 工具时，`navigate_page` / `new_page` 等操作的 URL 应指向 `http://localhost:1420`（Tauri 开发模式下的 Vite 前端服务端口）。
+> **注意**：使用 chrome-devtools MCP 工具时，`navigate_page` / `new_page` 等操作的 URL 应指向 `http://localhost:2010`（Tauri 开发模式下的 Vite 前端服务端口）。
 
 ### 当前已安装的 Rust 依赖
 

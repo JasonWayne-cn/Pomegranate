@@ -54,11 +54,12 @@ import {
   aiChatApi,
   folderApi,
   importApi,
+  mountApi,
   noteApi,
   sourceFileApi,
   trashApi,
 } from "@/lib/api";
-import type { Folder, Note, ScannedFile } from "@/types";
+import type { ExternalMount, Folder, Note, ScannedFile } from "@/types";
 import { officePathForSource } from "@/lib/office/formats";
 import { officePathForNote } from "@/lib/office/resolveOffice";
 import { parseEmojiPrefix } from "@/lib/treeIcons";
@@ -95,6 +96,15 @@ const NOTE_KEY_PREFIX = "note:";
 
 /** 「未分类」虚拟根节点 key（folder_id IS NULL 的文档挂在这里） */
 const UNCATEGORIZED_KEY = "__uncategorized__";
+
+/** 文档目录树的两个固定虚拟根：外部同步目录（挂载镜像）/ 内部文档目录（纯 UI 分组，不落库） */
+const EXTERNAL_ROOT_KEY = "__external_root__";
+const INTERNAL_ROOT_KEY = "__internal_root__";
+/** 外部同步目录为空时的占位提示节点 */
+const EXTERNAL_EMPTY_KEY = "__external_root_empty__";
+function isVirtualRootKey(key: string): boolean {
+  return key === EXTERNAL_ROOT_KEY || key === INTERNAL_ROOT_KEY;
+}
 
 /** 单个文件夹直属文档的展示上限（超过引导用户去主区） */
 const NOTES_PER_FOLDER_LIMIT = 100;
@@ -178,6 +188,8 @@ type TreeFolderData = {
   isChild: boolean;
   isExternal: boolean;
   folder: Folder | null;
+  /** 虚拟根节点：external / internal；外部空占位：external-empty */
+  virtualRoot?: "external" | "internal" | "external-empty";
 };
 type TreeNodeData = TreeNoteData | TreeFolderData;
 type EnrichedNode = DataNode & { data?: TreeNodeData };
@@ -468,15 +480,22 @@ export function NotesPanel() {
   // 这样新建文件夹默认展开（因为不在 collapsed 集合里），符合直觉；
   // 用户每次操作 → setNotesFolderCollapsed → 自动 persist → 跨视图/重启保留。
   const collapsedFolderKeys = useAppStore((s) => s.notesCollapsedFolderKeys);
+  /** 外部挂载点列表：目录树用于只读判断 / 挂载数量展示（加载失败不影响树本身） */
+  const [mounts, setMounts] = useState<ExternalMount[]>([]);
   const allFolderKeys = useMemo(() => collectAllKeys(folders), [folders]);
+  /** 含两个虚拟根在内的全部可折叠 key（collapsed 集合以它为准） */
+  const allCollapsibleKeys = useMemo(
+    () => [EXTERNAL_ROOT_KEY, INTERNAL_ROOT_KEY, ...allFolderKeys],
+    [allFolderKeys],
+  );
   const expandedKeys = useMemo<React.Key[]>(() => {
     const collapsed = new Set(collapsedFolderKeys);
-    const folderExpanded: React.Key[] = allFolderKeys.filter(
+    const folderExpanded: React.Key[] = allCollapsibleKeys.filter(
       (k) => !collapsed.has(k),
     );
     if (uncategorizedExpanded) folderExpanded.push(UNCATEGORIZED_KEY);
     return folderExpanded;
-  }, [allFolderKeys, collapsedFolderKeys, uncategorizedExpanded]);
+  }, [allCollapsibleKeys, collapsedFolderKeys, uncategorizedExpanded]);
 
   // 「启动默认收起」开关与会话级标记：开启时每次启动都把文件夹收起一次。
   // 会话标记不持久化，应用重启后自动归 false，从而再次收起。
@@ -505,9 +524,14 @@ export function NotesPanel() {
   useEffect(() => {
     if (!collapseFoldersOnStartup || startupCollapseApplied) return;
     if (folders.length === 0) return;
-    useAppStore.getState().setNotesAllFoldersCollapsed(allFolderKeys);
+    useAppStore.getState().setNotesAllFoldersCollapsed(allCollapsibleKeys);
     useAppStore.getState().markNotesStartupCollapseApplied();
-  }, [collapseFoldersOnStartup, startupCollapseApplied, folders.length, allFolderKeys]);
+  }, [
+    collapseFoldersOnStartup,
+    startupCollapseApplied,
+    folders.length,
+    allCollapsibleKeys,
+  ]);
 
   const [creatingRoot, setCreatingRoot] = useState(false);
   const [newRootName, setNewRootName] = useState("");
@@ -671,14 +695,23 @@ export function NotesPanel() {
           if (!store.notesUncategorizedExpanded) {
             store.setNotesUncategorizedExpanded(true);
           }
+          if (store.notesCollapsedFolderKeys.includes(INTERNAL_ROOT_KEY)) {
+            store.setNotesFolderCollapsed(INTERNAL_ROOT_KEY, false);
+          }
           if (uncategorizedNotes.length === 0) {
             void loadUncategorizedNotes();
           }
         } else {
-          // 在文件夹下：把祖先全展开
+          // 在文件夹下：把祖先全展开；同时展开所属的虚拟根（外部/内部）
           const path = collectAncestorFolderIds(folders, fid);
           if (path.length > 0) {
             const expandKeys = new Set(path.map(String));
+            const targetNode = findFolderNode(folders, fid);
+            expandKeys.add(
+              targetNode?.mount_id != null
+                ? EXTERNAL_ROOT_KEY
+                : INTERNAL_ROOT_KEY,
+            );
             const store = useAppStore.getState();
             const newCollapsed = store.notesCollapsedFolderKeys.filter(
               (k) => !expandKeys.has(k),
@@ -771,6 +804,11 @@ export function NotesPanel() {
         nextUncatExpanded = true;
         continue;
       }
+      if (s === EXTERNAL_EMPTY_KEY) continue;
+      if (isVirtualRootKey(s)) {
+        expandedFolderSet.add(s);
+        continue;
+      }
       if (s.startsWith(NEW_NODE_PREFIX) || isNoteKey(s)) continue;
       if (Number.isFinite(Number(s))) expandedFolderSet.add(s);
     }
@@ -784,7 +822,9 @@ export function NotesPanel() {
     }
 
     const prevSet = new Set(expandedKeys.map(String));
-    const newCollapsed = allFolderKeys.filter((k) => !expandedFolderSet.has(k));
+    const newCollapsed = allCollapsibleKeys.filter(
+      (k) => !expandedFolderSet.has(k),
+    );
     useAppStore.getState().setNotesAllFoldersCollapsed(newCollapsed);
 
     for (const k of expandedFolderSet) {
@@ -812,10 +852,21 @@ export function NotesPanel() {
 
   async function loadFolders() {
     try {
-      const list = await folderApi.list();
+      const [list, mountList] = await Promise.all([
+        folderApi.list(),
+        mountApi.list().catch(() => null),
+      ]);
       setFolders((prev) => (sameFolderTree(prev, list) ? prev : list));
+      if (mountList) setMounts(mountList);
       // 顺手清理已删除文件夹在折叠集合里的孤儿 id，避免持久化无限沉淀
-      useAppStore.getState().pruneNotesCollapsedFolders(collectAllKeys(list));
+      // （两个虚拟根的 key 永远合法，不能被 prune 掉）
+      useAppStore
+        .getState()
+        .pruneNotesCollapsedFolders([
+          EXTERNAL_ROOT_KEY,
+          INTERNAL_ROOT_KEY,
+          ...collectAllKeys(list),
+        ]);
     } catch (e) {
       console.error("加载文件夹失败:", e);
     } finally {
@@ -997,6 +1048,9 @@ export function NotesPanel() {
     const dragKey = String(info.dragNode.key);
     const dropKey = String(info.node.key);
     if (dragKey.startsWith(NEW_NODE_PREFIX) || dropKey.startsWith(NEW_NODE_PREFIX)) return;
+    // 虚拟根节点（外部同步目录 / 内部文档目录）及其占位节点不参与拖拽
+    if (isVirtualRootKey(dragKey) || isVirtualRootKey(dropKey)) return;
+    if (dragKey === EXTERNAL_EMPTY_KEY || dropKey === EXTERNAL_EMPTY_KEY) return;
 
     // ── 文档拖动 → 跨 folder 改 folder_id；同 folder 内调 reorder 改 sort_order ──
     // Why: 跨 folder 时改 sort_order 没意义（用户肯定还要再拖到目标位置），保持原行为；
@@ -1029,6 +1083,26 @@ export function NotesPanel() {
 
       // 跨 folder：保持原"只换 folder_id"行为
       if (targetFolderId !== note.folder_id) {
+        // 外部同步目录与内部文档目录之间禁止互拖：
+        // 外部文档是磁盘原文件的影子，挪目录会撕裂挂载索引；内部文档也不能塞进外部镜像目录
+        const sourceNode =
+          note.folder_id != null
+            ? findFolderNode(folders, note.folder_id)
+            : null;
+        const targetNode =
+          targetFolderId != null
+            ? findFolderNode(folders, targetFolderId)
+            : null;
+        const sourceExternal = sourceNode?.mount_id != null;
+        const targetExternal = targetNode?.mount_id != null;
+        if (sourceExternal !== targetExternal) {
+          message.info(
+            sourceExternal
+              ? "外部同步目录中的文档不能拖入内部文档目录"
+              : "内部文档不能拖入外部同步目录",
+          );
+          return;
+        }
         try {
           await noteApi.moveToFolder(noteId, targetFolderId);
           useAppStore.getState().bumpNotesRefresh();
@@ -1137,6 +1211,15 @@ export function NotesPanel() {
     // 拖动文件夹时：目标若是文档，忽略
     if (isNoteKey(dropKey)) return;
 
+    // 外部镜像文件夹不允许拖拽（改名/移动/排序由挂载管理），目标也不能是外部镜像文件夹
+    const dragFolderNode = findFolderNode(folders, Number(dragKey));
+    const dropFolderNode = findFolderNode(folders, Number(dropKey));
+    if (dragFolderNode?.mount_id != null) return;
+    if (dropFolderNode?.mount_id != null) {
+      message.info("不能把内部文件夹拖入外部同步目录");
+      return;
+    }
+
     const dragId = Number(dragKey);
     const dropId = Number(dropKey);
     const currentParentId = findFolderParentId(folders, dragId);
@@ -1193,6 +1276,18 @@ export function NotesPanel() {
   function handleTitleClick(key: string) {
     if (key.startsWith(NEW_NODE_PREFIX)) return;
     if (editingKey === key) return;
+
+    // 两个固定虚拟根：点击 = 展开/收起（不是真实文件夹，不参与路由选中）
+    if (isVirtualRootKey(key)) {
+      const collapsed = collapsedFolderKeys.includes(key);
+      useAppStore.getState().setNotesFolderCollapsed(key, !collapsed);
+      return;
+    }
+    // 外部同步目录为空时的占位节点 → 去挂载管理页添加外部目录
+    if (key === EXTERNAL_EMPTY_KEY) {
+      navigate("/mounts");
+      return;
+    }
 
     // 「未分类」虚拟根节点：点击 = 切换展开 + 跳转 /notes?folder=uncategorized
     if (key === UNCATEGORIZED_KEY) {
@@ -1357,8 +1452,112 @@ export function NotesPanel() {
       ];
     }
 
+    // ─── 两个固定虚拟根菜单 ───
+    if (key === EXTERNAL_ROOT_KEY) {
+      return [
+        {
+          key: "add-mount",
+          icon: <FolderSync size={14} />,
+          label: "添加外部目录…",
+          onClick: () => {
+            close();
+            navigate("/mounts");
+          },
+        },
+        {
+          key: "collapse-root",
+          icon: <ChevronsDownUp size={14} />,
+          label: "折叠 / 展开",
+          onClick: () => {
+            close();
+            const collapsed = collapsedFolderKeys.includes(EXTERNAL_ROOT_KEY);
+            useAppStore
+              .getState()
+              .setNotesFolderCollapsed(EXTERNAL_ROOT_KEY, !collapsed);
+          },
+        },
+      ];
+    }
+    if (key === INTERNAL_ROOT_KEY) {
+      return [
+        {
+          key: "new-internal-root",
+          icon: <Plus size={14} />,
+          label: "新建内部文件夹",
+          onClick: () => {
+            close();
+            useAppStore
+              .getState()
+              .setNotesFolderCollapsed(INTERNAL_ROOT_KEY, false);
+            setCreatingRoot(true);
+          },
+        },
+        {
+          key: "collapse-root",
+          icon: <ChevronsDownUp size={14} />,
+          label: "折叠 / 展开",
+          onClick: () => {
+            close();
+            const collapsed = collapsedFolderKeys.includes(INTERNAL_ROOT_KEY);
+            useAppStore
+              .getState()
+              .setNotesFolderCollapsed(INTERNAL_ROOT_KEY, !collapsed);
+          },
+        },
+      ];
+    }
+
     // ─── 文件夹菜单（原有逻辑） ───
     const folderId = Number(key);
+
+    // 外部挂载的镜像文件夹：只提供可落盘/无副作用操作，隐藏普通文件夹的
+    // 新建子文件夹 / 重命名 / 删除 / 导入 / 加密（这些由挂载管理或磁盘侧负责）
+    const folderNode = findFolderNode(folders, folderId);
+    if (folderNode?.mount_id != null) {
+      const mount = mounts.find((m) => m.id === folderNode.mount_id);
+      const readOnly = mount?.readOnly ?? false;
+      return [
+        {
+          key: "new-note-external",
+          icon: <NotebookText size={14} />,
+          label: readOnly ? "只读挂载，不能新建文档" : "在此新建文档（写入磁盘）",
+          disabled: readOnly,
+          onClick: () => {
+            createBlankAndOpen(folderId, navigate);
+            close();
+          },
+        },
+        { type: "divider" },
+        {
+          key: "ask-ai-folder",
+          icon: <Sparkles size={14} />,
+          label: "对此文件夹问 AI",
+          onClick: async () => {
+            close();
+            try {
+              const conv = await aiChatApi.createConversation(
+                `📁 ${name}`,
+                undefined,
+                folderId,
+              );
+              navigate("/ai", { state: { activeConvId: conv.id } });
+            } catch (e) {
+              message.error(`发起文件夹问答失败: ${e}`);
+            }
+          },
+        },
+        {
+          key: "export-folder",
+          icon: <FileDown size={14} />,
+          label: "导出此文件夹…",
+          onClick: () => {
+            close();
+            setExportFolderTarget({ id: folderId, name });
+          },
+        },
+      ];
+    }
+
     return [
       // ─── 创建：高频操作放第一位 ───
       {
@@ -1869,6 +2068,71 @@ export function NotesPanel() {
         }
       : {};
 
+    // 两个固定虚拟根（外部同步目录 / 内部文档目录）与外部空占位节点
+    const nodeData = (node as EnrichedNode).data;
+    const virtualRoot =
+      nodeData && nodeData.isNote === false ? nodeData.virtualRoot : undefined;
+    if (virtualRoot) {
+      const isEmptyHint = virtualRoot === "external-empty";
+      const mountCount = folders.filter((f) => f.mount_id != null).length;
+      return (
+        <span
+          className="flex items-center gap-1.5 w-full"
+          onClick={(e) => {
+            e.stopPropagation();
+            if (isEmptyHint) navigate("/mounts");
+            else handleTitleClick(key);
+          }}
+          title={
+            virtualRoot === "external"
+              ? "外部同步目录：挂载本机文件夹，文档与磁盘文件双向同步"
+              : virtualRoot === "internal"
+                ? "内部文档目录：保存在应用数据库中的本地文档"
+                : "添加外部目录"
+          }
+          style={ctxStyle}
+        >
+          {virtualRoot === "external" ? (
+            <FolderSync
+              size={15}
+              style={{ flexShrink: 0, color: token.colorPrimary }}
+            />
+          ) : virtualRoot === "internal" ? (
+            <FolderFilled
+              style={{ flexShrink: 0, fontSize: 15, color: token.colorTextSecondary }}
+            />
+          ) : (
+            <Plus
+              size={13}
+              style={{ flexShrink: 0, color: token.colorTextTertiary }}
+            />
+          )}
+          <span
+            className="truncate"
+            style={{
+              fontWeight: 600,
+              fontSize: 12.5,
+              color: isEmptyHint ? token.colorTextTertiary : token.colorText,
+            }}
+          >
+            {display}
+          </span>
+          {virtualRoot === "external" && mountCount > 0 && (
+            <span
+              style={{
+                marginLeft: "auto",
+                flexShrink: 0,
+                fontSize: 11,
+                color: token.colorTextTertiary,
+              }}
+            >
+              {mountCount} 个挂载
+            </span>
+          )}
+        </span>
+      );
+    }
+
     if (isNoteKey(key)) {
       const nodeData = (node as EnrichedNode).data;
       const note = nodeData && nodeData.isNote ? nodeData.note : null;
@@ -2023,15 +2287,25 @@ export function NotesPanel() {
 
   // useMemo：避免无关 state（如 contextMenu / fileDragOver）变化时重算整棵树
   const treeData = useMemo(() => {
-    const folderTree = foldersToTreeData(
-      folders,
+    const externalRoots = folders.filter((f) => f.mount_id != null);
+    const internalRoots = folders.filter((f) => f.mount_id == null);
+    const externalChildren = foldersToTreeData(
+      externalRoots,
       creatingUnderKey,
       notesByFolder,
       tabTitleByNoteId,
       showFilesInTree,
     );
-    // 末尾追加"未分类"虚拟根节点：folder_id IS NULL 的文档直接挂在这里。
-    // 这样未分类文档也能参与 antd Tree 的拖拽（拖到任意文件夹会触发 handleDrop
+    const internalChildren = foldersToTreeData(
+      internalRoots,
+      creatingUnderKey,
+      notesByFolder,
+      tabTitleByNoteId,
+      showFilesInTree,
+    );
+
+    // 「未分类」挂在内部文档目录下：folder_id IS NULL 的文档都是内部文档。
+    // 这样未分类文档也能参与 antd Tree 的拖拽（拖到任意内部文件夹会触发 handleDrop
     // 跨 folder 移动逻辑），不需要单独写一套 HTML5 drag 系统。
     const uncatTitle =
       uncategorizedTotal > 0 ? `未分类 ${uncategorizedTotal}` : "未分类";
@@ -2045,7 +2319,7 @@ export function NotesPanel() {
       }));
     // 「未分类」不是文件夹：关闭「显示文件」时一并隐藏
     if (showFilesInTree) {
-      folderTree.push({
+      internalChildren.push({
         key: UNCATEGORIZED_KEY,
         title: uncatTitle,
         isLeaf: false,
@@ -2053,7 +2327,49 @@ export function NotesPanel() {
         data: { isNote: false, isChild: false, isExternal: false, folder: null },
       });
     }
-    return folderTree;
+
+    const externalEmptyNode: EnrichedNode = {
+      key: EXTERNAL_EMPTY_KEY,
+      title: "还没有外部同步目录，点击添加",
+      isLeaf: true,
+      selectable: false,
+      data: {
+        isNote: false,
+        isChild: true,
+        isExternal: true,
+        folder: null,
+        virtualRoot: "external-empty",
+      },
+    };
+    const externalNode: EnrichedNode = {
+      key: EXTERNAL_ROOT_KEY,
+      title: "外部同步目录",
+      isLeaf: false,
+      children: externalChildren.length
+        ? externalChildren
+        : [externalEmptyNode],
+      data: {
+        isNote: false,
+        isChild: false,
+        isExternal: true,
+        folder: null,
+        virtualRoot: "external",
+      },
+    };
+    const internalNode: EnrichedNode = {
+      key: INTERNAL_ROOT_KEY,
+      title: "内部文档目录",
+      isLeaf: false,
+      children: internalChildren.length ? internalChildren : undefined,
+      data: {
+        isNote: false,
+        isChild: false,
+        isExternal: false,
+        folder: null,
+        virtualRoot: "internal",
+      },
+    };
+    return [externalNode, internalNode];
   }, [
     folders,
     creatingUnderKey,
@@ -2110,12 +2426,12 @@ export function NotesPanel() {
               const store = useAppStore.getState();
               const collapsedSet = new Set(store.notesCollapsedFolderKeys);
               const allCollapsed =
-                allFolderKeys.length > 0 &&
-                allFolderKeys.every((k) => collapsedSet.has(k));
+                allCollapsibleKeys.length > 0 &&
+                allCollapsibleKeys.every((k) => collapsedSet.has(k));
               if (allCollapsed) {
                 store.clearNotesCollapsedFolders();
               } else {
-                store.setNotesAllFoldersCollapsed(allFolderKeys);
+                store.setNotesAllFoldersCollapsed(allCollapsibleKeys);
               }
             }}
             style={{ width: 24, height: 24, padding: 0 }}
@@ -2253,7 +2569,7 @@ export function NotesPanel() {
                 }
               />
             )}
-            {initialLoading && treeData.length === 0 ? (
+            {initialLoading ? (
               <div style={{ padding: "4px 8px" }}>
                 <Skeleton
                   active
@@ -2274,6 +2590,16 @@ export function NotesPanel() {
                     const k = String(node.key);
                     if (editingKey === k) return false;
                     if (creatingUnderKey && k.startsWith(NEW_NODE_PREFIX)) return false;
+                    if (isVirtualRootKey(k) || k === EXTERNAL_EMPTY_KEY) return false;
+                    const nd = (node as EnrichedNode).data;
+                    if (
+                      nd &&
+                      nd.isNote === false &&
+                      nd.folder?.mount_id != null
+                    ) {
+                      // 外部镜像文件夹不允许拖拽（由挂载管理负责）
+                      return false;
+                    }
                     return true;
                   },
                 }}
@@ -2283,6 +2609,13 @@ export function NotesPanel() {
                   // 仅对真实文件夹节点生效；文档叶子 / 新建占位 / 未分类逻辑各自独立处理。
                   const k = String(node.key);
                   if (k.startsWith(NEW_NODE_PREFIX) || isNoteKey(k)) return;
+                  if (k === EXTERNAL_EMPTY_KEY) return;
+                  if (isVirtualRootKey(k)) {
+                    if (collapsedFolderKeys.includes(k)) {
+                      useAppStore.getState().setNotesFolderCollapsed(k, false);
+                    }
+                    return;
+                  }
                   if (k === UNCATEGORIZED_KEY) {
                     if (!uncategorizedExpanded) {
                       setUncategorizedExpanded(true);
@@ -2322,12 +2655,18 @@ export function NotesPanel() {
                   event.stopPropagation();
                   const key = String(node.key);
                   if (key.startsWith(NEW_NODE_PREFIX)) return;
+                  if (key === EXTERNAL_EMPTY_KEY) return;
                   // 文档叶节点：用 note.title 作为 name 传给菜单
                   let name: string | null;
                   if (isNoteKey(key)) {
                     const note = findNoteById(noteIdFromKey(key));
                     if (!note) return;
                     name = note.title;
+                  } else if (isVirtualRootKey(key)) {
+                    name =
+                      key === EXTERNAL_ROOT_KEY
+                        ? "外部同步目录"
+                        : "内部文档目录";
                   } else {
                     name = findFolderName(folders, Number(key));
                     if (name === null) return;

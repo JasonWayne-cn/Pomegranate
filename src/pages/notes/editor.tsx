@@ -26,7 +26,7 @@ import { CloseCircleFilled } from "@ant-design/icons";
 import { useAppStore, EDITOR_FONT_DEFAULTS } from "@/store";
 import { useTabsStore } from "@/store/tabs";
 import { useAttachmentPreviewStore } from "@/store/attachmentPreview";
-import { noteApi, tagApi, folderApi, linkApi, exportApi, sourceFileApi, vaultApi, sourceWritebackApi, mountApi } from "@/lib/api";
+import { noteApi, tagApi, folderApi, linkApi, exportApi, sourceFileApi, vaultApi, sourceWritebackApi, mountApi, importApi } from "@/lib/api";
 import { VaultModal } from "@/components/vault/VaultModal";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -52,6 +52,7 @@ import { EditorOutline } from "@/components/editor/EditorOutline";
 import { EditorStats } from "@/components/editor/EditorStats";
 import { SlideshowView } from "@/components/notes/SlideshowView";
 import { LinkStatusBar } from "@/components/editor/LinkStatusBar";
+import { isMarkdownLikeFile } from "@/lib/localFileLink";
 import NoteSnapshotDrawer from "@/components/notes/NoteSnapshotDrawer";
 import { TagColorPicker } from "@/components/TagColorPicker";
 import { MicButton } from "@/components/MicButton";
@@ -1881,6 +1882,26 @@ function DesktopNoteEditorPage({
     await applyEncryptToggle();
   }
 
+  /**
+   * 点击正文里的相对文件链接（按当前文档源文件目录解析后的绝对路径）：
+   * - Markdown / 文本 → 走「打开外部 md」流程（复用已导入文档或导入后跳转）
+   * - 其它文件 → 交给系统默认程序打开
+   */
+  async function handleOpenLinkedFile(absPath: string) {
+    try {
+      if (isMarkdownLikeFile(absPath)) {
+        await ensureSavedBeforeNavigate();
+        const res = await importApi.openMarkdownFile(absPath);
+        useAppStore.getState().bumpNotesRefresh();
+        navigate(`/notes/${res.noteId}`);
+      } else {
+        await openPath(shellOpenablePath(absPath));
+      }
+    } catch (e) {
+      message.error(`打开链接失败：${e}`);
+    }
+  }
+
   /** Ctrl/Cmd + 点击 [[标题]] 时跳转到对应文档 */
   async function handleWikiLinkClick(wikiTitle: string) {
     try {
@@ -2844,6 +2865,8 @@ function DesktopNoteEditorPage({
               noteId={noteId}
               readOnly={viewMode === "read" || loading}
               toolbarSlot={toolbarSlotEl}
+              sourceFilePath={note?.source_file_path ?? null}
+              onOpenLinkedFile={handleOpenLinkedFile}
               onWikiLinkClick={handleWikiLinkClick}
               onAskAi={(selected) => {
                 // 选段触发 → 选段挂到抽屉的"引用 chip"，输入框留空给用户写问题
@@ -3007,6 +3030,8 @@ function DesktopNoteEditorPage({
         onClose={() => setSlideshowOpen(false)}
         html={content}
         title={title}
+        sourceFilePath={note?.source_file_path ?? null}
+        onOpenLinkedFile={handleOpenLinkedFile}
       />
 
       {/* PDF 原文件预览 */}

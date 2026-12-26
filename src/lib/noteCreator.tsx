@@ -15,9 +15,11 @@ import {
   sourceFileApi,
   tagApi,
   folderApi,
+  mountApi,
 } from "./api";
 import { importWordFiles } from "./wordImport";
 import { confirmMountedDuplicates } from "./mountedImportGuard";
+import type { Folder, Note } from "@/types";
 import { useAppStore } from "@/store";
 
 /**
@@ -99,37 +101,63 @@ export async function createBlankAndOpen(
       }
     }
 
-    const note = await noteApi.create({
-      title: untitledTitle(),
-      content: "",
-      folder_id: finalFolderId,
-    });
-
-    // 套用默认标签：循环 addToNote（避免改动 noteApi.create 签名波及其他调用方）
-    if (appliedTagIds.length > 0) {
-      await Promise.all(
-        appliedTagIds.map((tid) =>
-          tagApi.addToNote(note.id, tid).catch((e) => {
-            console.warn(`套用默认标签 ${tid} 失败:`, e);
-          }),
-        ),
+    // 外部同步目录（挂载镜像文件夹）里新建文档：落盘为磁盘 .md 文件 + 影子记录
+    const externalFolder =
+      finalFolderId != null && (await isExternalMountFolder(finalFolderId));
+    let note: Note;
+    if (externalFolder) {
+      note = await mountApi.createNote(finalFolderId as number);
+      message.success(
+        `已新建外部文档并写入磁盘：${note.source_file_path ?? "磁盘文件"}`,
+        4,
       );
+    } else {
+      note = await noteApi.create({
+        title: untitledTitle(),
+        content: "",
+        folder_id: finalFolderId,
+      });
+
+      // 套用默认标签：循环 addToNote（避免改动 noteApi.create 签名波及其他调用方）
+      if (appliedTagIds.length > 0) {
+        await Promise.all(
+          appliedTagIds.map((tid) =>
+            tagApi.addToNote(note.id, tid).catch((e) => {
+              console.warn(`套用默认标签 ${tid} 失败:`, e);
+            }),
+          ),
+        );
+      }
+
+      // 反馈：让用户知道默认有没有生效
+      if (appliedFolderName || appliedTagNames.length > 0) {
+        const parts: string[] = [];
+        if (appliedFolderName) parts.push(`文件夹「${appliedFolderName}」`);
+        if (appliedTagNames.length > 0) {
+          parts.push(`标签 ${appliedTagNames.map((n) => `「${n}」`).join("、")}`);
+        }
+        message.success(`已新建文档 · 默认套用 ${parts.join(" + ")}`, 3);
+      }
     }
 
     useAppStore.getState().bumpNotesRefresh();
     navigate(`/notes/${note.id}`);
-
-    // 反馈：让用户知道默认有没有生效
-    if (appliedFolderName || appliedTagNames.length > 0) {
-      const parts: string[] = [];
-      if (appliedFolderName) parts.push(`文件夹「${appliedFolderName}」`);
-      if (appliedTagNames.length > 0) {
-        parts.push(`标签 ${appliedTagNames.map((n) => `「${n}」`).join("、")}`);
-      }
-      message.success(`已新建文档 · 默认套用 ${parts.join(" + ")}`, 3);
-    }
   } catch (e) {
     message.error(String(e));
+  }
+}
+
+/** 文件夹是否属于外部挂载（镜像文件夹）：新建文档需要落盘为磁盘文件 */
+async function isExternalMountFolder(folderId: number): Promise<boolean> {
+  try {
+    const all = await folderApi.list();
+    const find = (list: Folder[]): boolean =>
+      list.some((f) =>
+        f.id === folderId ? f.mount_id != null : find(f.children ?? []),
+      );
+    return find(all);
+  } catch {
+    return false;
   }
 }
 

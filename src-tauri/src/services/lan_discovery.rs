@@ -113,14 +113,14 @@ pub fn discover(fingerprint: &str, timeout: Duration) -> Result<Vec<SocketAddr>,
     Ok(found)
 }
 
-/// Android Wi-Fi 组播锁，调 `edu.bit.inb.MulticastHelper`（Kotlin 侧引用计数，并发查找各拿各放）
+/// Android Wi-Fi 组播锁，调 `wen.pomegranate.MulticastHelper`（Kotlin 侧引用计数，并发查找各拿各放）
 #[cfg(target_os = "android")]
 mod multicast_lock {
     use crate::error::AppError;
     use crate::services::android_jni::{load_app_class, vm_and_context};
     use jni::objects::{JObject, JString, JValue};
 
-    const CLASS: &str = "edu.bit.inb.MulticastHelper";
+    const CLASS: &str = "wen.pomegranate.MulticastHelper";
 
     pub struct MulticastLock;
 

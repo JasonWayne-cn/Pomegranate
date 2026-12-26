@@ -37,7 +37,8 @@ import {
 } from "lucide-react";
 import { Modal, message } from "antd";
 import { writeText as writeClipboardText } from "@tauri-apps/plugin-clipboard-manager";
-import { aiChatApi, attachmentApi, folderApi, imageApi, linkApi, noteApi, tagApi, trashApi, vaultApi, videoApi } from "@/lib/api";
+import { openPath } from "@tauri-apps/plugin-opener";
+import { aiChatApi, attachmentApi, folderApi, imageApi, linkApi, noteApi, tagApi, trashApi, vaultApi, videoApi, importApi } from "@/lib/api";
 import { useVaultGate } from "@/components/vault/useVaultGate";
 import { useAppStore } from "@/store";
 import type { Folder, Note, Tag } from "@/types";
@@ -46,6 +47,7 @@ import { useSwipeNoteNav, type SwipeDir } from "@/hooks/useSwipeNoteNav";
 import { getNeighbors, isSwipeNavEnabled, type Neighbors } from "@/lib/noteSequence";
 import { resolveNoteTitle } from "@/lib/noteTitle";
 import { fileToBase64 } from "@/lib/quickNote";
+import { isMarkdownLikeFile } from "@/lib/localFileLink";
 import { toKbAsset, toKbAssetHref } from "@/lib/assetUrl";
 import { SUPPORTED_PROVIDERS } from "@/components/editor/embedVideoProviders";
 import { TiptapEditor } from "@/components/editor/TiptapEditor";
@@ -477,6 +479,22 @@ export function MobileNoteEditor() {
     else navigate(`/search?q=${encodeURIComponent(linkTitle)}`);
   }
 
+  /** 正文里的相对文件链接：Markdown 走打开外部 md 流程，其它文件交给系统程序 */
+  async function openLinkedFile(absPath: string) {
+    try {
+      if (isMarkdownLikeFile(absPath)) {
+        await flush();
+        const res = await importApi.openMarkdownFile(absPath);
+        useAppStore.getState().bumpNotesRefresh();
+        navigate(`/notes/${res.noteId}`);
+      } else {
+        await openPath(absPath);
+      }
+    } catch (e) {
+      message.error(`打开链接失败：${e}`);
+    }
+  }
+
   /**
    * 插图片：安卓的系统文件对话框返回 content:// 地址，按路径保存会失败，
    * 所以用 <input type=file> 读出内容，走 imageApi.save（PC 粘贴图片也是这条路）
@@ -881,6 +899,8 @@ export function MobileNoteEditor() {
               onEditorReady={setEditor}
               initialSearch={initialSearch}
               openSearchRequest={searchReq}
+              sourceFilePath={note.source_file_path}
+              onOpenLinkedFile={openLinkedFile}
               onWikiLinkClick={(t) => void openWikiLink(t)}
             />
           ) : null}
@@ -1054,7 +1074,14 @@ export function MobileNoteEditor() {
       )}
       {/* 演示：与 PC 同一个全屏组件，按分割线分页；左右两侧点按翻页 */}
       <div className="m-slideshow">
-        <SlideshowView open={slideshowOpen} onClose={() => setSlideshowOpen(false)} html={contentRef.current} title={titleRef.current} />
+        <SlideshowView
+          open={slideshowOpen}
+          onClose={() => setSlideshowOpen(false)}
+          html={contentRef.current}
+          title={titleRef.current}
+          sourceFilePath={note?.source_file_path ?? null}
+          onOpenLinkedFile={openLinkedFile}
+        />
       </div>
 
       {/* 导出 / 分享：手机上没有「选保存位置」，Word / PDF / HTML 文件导出留在桌面端 */}

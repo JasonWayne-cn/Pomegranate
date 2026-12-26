@@ -22,6 +22,11 @@ import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { MarkdownContent } from "@/components/ai/MarkdownContent";
 import { KB_ASSET_SCHEME, parseKbAsset } from "@/lib/assetUrl";
 import { systemApi } from "@/lib/api";
+import { isRelativeFileHref, resolveRelativeFileHref } from "@/lib/localFileLink";
+import {
+  decodeAnchorFragment,
+  toLooseHeadingSlug,
+} from "@/components/editor/headingAnchor";
 
 interface Props {
   open: boolean;
@@ -30,6 +35,10 @@ interface Props {
   html: string;
   /** 文档标题，仅用于左上角小字 */
   title: string;
+  /** 当前文档关联的源文件绝对路径，用于解析相对路径链接 */
+  sourceFilePath?: string | null;
+  /** 打开按当前文档目录解析出的本地文件（未提供时交给系统默认程序） */
+  onOpenLinkedFile?: (absPath: string) => void | Promise<void>;
 }
 
 /**
@@ -84,11 +93,24 @@ function splitIntoSlides(md: string): string[] {
   return slides.length === 0 ? [md] : slides;
 }
 
-export function SlideshowView({ open, onClose, html, title }: Props) {
+export function SlideshowView({
+  open,
+  onClose,
+  html,
+  title,
+  sourceFilePath,
+  onOpenLinkedFile,
+}: Props) {
   const { token } = antdTheme.useToken();
   const slides = useMemo(() => (open ? splitIntoSlides(html) : []), [html, open]);
   const [index, setIndex] = useState(0);
   const contentRef = useRef<HTMLDivElement>(null);
+  const sourceFilePathRef = useRef<string | null | undefined>(sourceFilePath);
+  sourceFilePathRef.current = sourceFilePath;
+  const openLinkedFileRef = useRef(onOpenLinkedFile);
+  useEffect(() => {
+    openLinkedFileRef.current = onOpenLinkedFile;
+  }, [onOpenLinkedFile]);
 
   // 打开时重置到首页
   useEffect(() => {
@@ -116,7 +138,36 @@ export function SlideshowView({ open, onClose, html, title }: Props) {
       if (!linkEl) return;
       const href =
         linkEl.getAttribute("data-href") || linkEl.getAttribute("href") || "";
-      if (!href || href.startsWith("#") || href === "javascript:void(0)") return;
+      if (!href || href === "javascript:void(0)") return;
+
+      // 页面内锚点（目录 TOC）：在幻灯片 DOM 里按标题文字匹配宽松 slug 并滚动，
+      // 不走 WebView location.hash（HashRouter 当前路由会被冲掉）
+      if (href.startsWith("#")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const frag = decodeAnchorFragment(href);
+        if (!frag) return;
+        const headings = Array.from(
+          dom.querySelectorAll("h1,h2,h3,h4,h5,h6"),
+        ) as HTMLElement[];
+        const seen = new Map<string, number>();
+        let targetEl: HTMLElement | null = null;
+        for (const el of headings) {
+          const base = toLooseHeadingSlug(el.textContent ?? "");
+          const count = seen.get(base) ?? 0;
+          seen.set(base, count + 1);
+          if (
+            frag === base ||
+            (count > 0 &&
+              (frag === `${base}-${count}` || frag === `${base}-${count + 1}`))
+          ) {
+            targetEl = el;
+            break;
+          }
+        }
+        targetEl?.scrollIntoView({ behavior: "smooth", block: "start" });
+        return;
+      }
 
       ev.preventDefault();
       ev.stopPropagation();
@@ -137,7 +188,21 @@ export function SlideshowView({ open, onClose, html, title }: Props) {
       ) {
         void openUrl(href).catch((e) => message.error(`打开链接失败: ${e}`));
       } else {
-        void openPath(href).catch((e) => message.error(`打开失败: ${e}`));
+        const resolved = resolveRelativeFileHref(href, sourceFilePathRef.current);
+        if (resolved) {
+          const openLinked = openLinkedFileRef.current;
+          if (openLinked) {
+            void Promise.resolve(openLinked(resolved)).catch((e) =>
+              message.error(`打开链接失败: ${e}`),
+            );
+          } else {
+            void openPath(resolved).catch((e) => message.error(`打开文件失败: ${e}`));
+          }
+        } else if (isRelativeFileHref(href)) {
+          message.warning("该链接是相对路径，但当前文档没有关联的源文件目录，无法解析");
+        } else {
+          void openPath(href).catch((e) => message.error(`打开失败: ${e}`));
+        }
       }
     };
     dom.addEventListener("click", handler, true);

@@ -1450,6 +1450,9 @@ export const mountApi = {
     invoke<ExternalMount>("mount_add", { input }),
   update: (id: number, input: ExternalMountUpdate) =>
     invoke<ExternalMount>("mount_update", { id, input }),
+  /** 在外部挂载的镜像文件夹里新建文档：磁盘生成 .md 文件 + 建影子文档 */
+  createNote: (folderId: number, title?: string) =>
+    invoke<Note>("mount_create_note", { folderId, title: title ?? null }),
   remove: (id: number) => invoke<void>("mount_remove", { id }),
   scan: (mountId: number) =>
     invoke<MountScanResult>("mount_scan", { mountId }),

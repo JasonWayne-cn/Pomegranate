@@ -1,6 +1,6 @@
-# Knowledge Base 架构设计文档
+# Pomegranate 架构设计文档
 
-> 本地知识库桌面应用 — 搜、链、图、AI
+> 本地优先知识库桌面应用 — 搜、链、图、AI
 
 ---
 
@@ -57,7 +57,7 @@
 | AI 请求 | `reqwest` (Rust) | latest | 调用 OpenAI/Claude/Ollama API |
 | AI 流式响应 | SSE 解析 | — | Rust 侧流式读取 → Tauri Event 推送前端 |
 | AI 模型 | OpenAI / Claude / Ollama | — | 多模型切换，本地 Ollama 优先 |
-| 应用标识 | edu.bit.inb | — | Tauri identifier |
+| 应用标识 | wen.pomegranate | — | Tauri identifier |
 
 ### 编辑器选型：Tiptap
 

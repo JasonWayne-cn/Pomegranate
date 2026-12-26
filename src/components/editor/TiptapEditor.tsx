@@ -23,6 +23,12 @@ import Superscript from "@tiptap/extension-superscript";
 import Subscript from "@tiptap/extension-subscript";
 import { FigureImage } from "./FigureExtension";
 import { HeadingFold, HEADING_FOLD_REFRESH, HEADING_FOLD_KEY } from "./HeadingFold";
+import {
+  findHeadingByAnchor,
+  decodeAnchorFragment,
+  collectHeadings,
+  rangeOfFolded,
+} from "./headingAnchor";
 import { calcEditorStats } from "@/lib/textStats";
 import {
   FontSize,
@@ -217,6 +223,7 @@ import { message } from "antd";
 import { theme as antdTheme } from "antd";
 import { attachmentApi, imageApi, systemApi, videoApi } from "@/lib/api";
 import { parseKbAsset, resolveAssetSrc, toKbAsset, KB_ASSET_SCHEME } from "@/lib/assetUrl";
+import { isRelativeFileHref, resolveRelativeFileHref } from "@/lib/localFileLink";
 import { isViewer3dExt } from "@/lib/viewer3d";
 import { useAppStore } from "@/store";
 import { useAttachmentPreviewStore } from "@/store/attachmentPreview";
@@ -740,6 +747,13 @@ interface TiptapEditorProps {
   initialSearch?: string;
   /** 外部请求打开查找/替换（seq 变化触发；replace=true 带替换行） */
   openSearchRequest?: { seq: number; replace: boolean };
+  /** 当前文档关联的源文件绝对路径（外部 .md / 挂载 .md）；用于解析正文里的相对路径链接 */
+  sourceFilePath?: string | null;
+  /**
+   * 打开按当前文档目录解析出的本地文件（绝对路径）。
+   * 提供方负责 Markdown 文件的应用内打开；未提供时退化为系统默认程序打开。
+   */
+  onOpenLinkedFile?: (absPath: string) => void | Promise<void>;
 }
 
 export function TiptapEditor({
@@ -759,11 +773,19 @@ export function TiptapEditor({
   readingMode = false,
   initialSearch,
   openSearchRequest,
+  sourceFilePath,
+  onOpenLinkedFile,
 }: TiptapEditorProps) {
   const effectiveReadOnly = readOnly || readingMode;
   const isExternalUpdate = useRef(false);
   const noteIdRef = useRef<number | undefined>(noteId);
   noteIdRef.current = noteId;
+  const sourceFilePathRef = useRef<string | null | undefined>(sourceFilePath);
+  sourceFilePathRef.current = sourceFilePath;
+  const openLinkedFileRef = useRef(onOpenLinkedFile);
+  useEffect(() => {
+    openLinkedFileRef.current = onOpenLinkedFile;
+  }, [onOpenLinkedFile]);
 
   // 用 ref 保持 onWikiLinkClick 最新引用，避免 Tiptap 扩展闭包过期
   const wikiClickRef = useRef(onWikiLinkClick);
@@ -1647,6 +1669,70 @@ export function TiptapEditor({
   useEffect(() => {
     if (!editor) return;
     const dom = editor.view.dom as HTMLElement;
+
+    const scrollToAnchor = (href: string) => {
+      const hit = findHeadingByAnchor(editor.state.doc, href);
+      if (!hit) {
+        message.info(`未找到对应标题：${decodeAnchorFragment(href) || href}`);
+        return;
+      }
+      // 目标标题被折叠藏起来了 → 先展开所有包住它的折叠标题
+      const currentNoteId = noteIdRef.current;
+      if (currentNoteId != null) {
+        const store = useAppStore.getState();
+        const folded = store.notesHeadingFolded[currentNoteId] ?? [];
+        if (folded.length > 0) {
+          const hits = collectHeadings(editor.state.doc, 3);
+          const docSize = editor.state.doc.content.size;
+          const blockers = folded.filter((anchor) => {
+            const range = rangeOfFolded(hits, anchor, docSize);
+            return range && hit.pos >= range.from && hit.pos < range.to;
+          });
+          if (blockers.length > 0) {
+            store.setNoteHeadingFolded(
+              currentNoteId,
+              folded.filter((a) => !blockers.includes(a)),
+            );
+          }
+        }
+      }
+      const el = editor.view.nodeDOM(hit.pos) as HTMLElement | null;
+      if (!el) {
+        editor
+          .chain()
+          .focus()
+          .setTextSelection(hit.pos + 1)
+          .scrollIntoView()
+          .run();
+        return;
+      }
+      // 找最近的纵向滚动容器，避开 sticky 工具栏遮挡（与 EditorOutline 跳转同口径）
+      let root: HTMLElement | null = el.parentElement;
+      while (root) {
+        const oy = getComputedStyle(root).overflowY;
+        if (
+          (oy === "auto" || oy === "scroll") &&
+          root.scrollHeight > root.clientHeight
+        ) {
+          break;
+        }
+        root = root.parentElement;
+      }
+      if (root) {
+        const toolbar = root.querySelector(
+          ".tiptap-toolbar",
+        ) as HTMLElement | null;
+        const toolbarH = toolbar ? toolbar.getBoundingClientRect().height : 0;
+        const containerRect = root.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const target =
+          root.scrollTop + (elRect.top - containerRect.top) - toolbarH - 12;
+        root.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+      } else {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    };
+
     const handler = (ev: MouseEvent) => {
       if (ev.type === "auxclick" && ev.button !== 1) return;
       const target = ev.target as HTMLElement | null;
@@ -1655,7 +1741,16 @@ export function TiptapEditor({
       if (!linkEl) return;
       const href =
         linkEl.getAttribute("data-href") || linkEl.getAttribute("href") || "";
-      if (!href || href.startsWith("#") || href === "javascript:void(0)") return;
+      if (!href || href === "javascript:void(0)") return;
+
+      // 文档内锚点链接（目录 TOC 等）：按标题 slug 匹配并滚动到对应标题，
+      // 不走 WebView 的 location.hash（HashRouter 会被冲掉）
+      if (href.startsWith("#")) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        scrollToAnchor(href);
+        return;
+      }
 
       // 邮件 / 电话：单击只提示，Ctrl/⌘+单击才拉起系统程序 ——
       // 正文里常写邮箱做示例，单击就弹邮件客户端很打扰；http(s) 保持单击打开。
@@ -1702,6 +1797,28 @@ export function TiptapEditor({
           message.error(`打开链接失败: ${e}`);
         });
       } else {
+        // 相对路径（如外部 README 里的 `./architecture.md`）按当前文档源文件所在目录解析；
+        // 直接交给 openPath 会因为不是绝对路径而报错。
+        const resolved = resolveRelativeFileHref(href, sourceFilePathRef.current);
+        if (resolved) {
+          const openLinked = openLinkedFileRef.current;
+          if (openLinked) {
+            void Promise.resolve(openLinked(resolved)).catch((e) => {
+              message.error(`打开链接失败: ${e}`);
+            });
+          } else {
+            void openPath(resolved).catch((e) => {
+              message.error(`打开文件失败: ${e}`);
+            });
+          }
+          return;
+        }
+        if (isRelativeFileHref(href)) {
+          message.warning(
+            "该链接是相对路径，但当前文档没有关联的源文件目录，无法解析；请改用绝对路径或 http(s) 链接",
+          );
+          return;
+        }
         void openPath(href).catch((e) => {
           message.error(`打开失败: ${e}`);
         });

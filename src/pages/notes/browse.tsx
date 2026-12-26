@@ -1,12 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Alert, Button, Skeleton, Space, Tag, Typography, message } from "antd";
 import { ArrowLeft, BookPlus, FileText, RefreshCw } from "lucide-react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import type { Components } from "react-markdown";
 
 import { MarkdownContent } from "@/components/ai/MarkdownContent";
 import { importApi } from "@/lib/api";
+import {
+  isMarkdownLikeFile,
+  isRelativeFileHref,
+  resolveRelativeFileHref,
+} from "@/lib/localFileLink";
 import { useAppStore } from "@/store";
 import type { MarkdownFilePreview } from "@/types";
 
@@ -70,6 +75,54 @@ export default function BrowseNotePage() {
       setImporting(false);
     }
   }
+
+  /**
+   * 链接分发：
+   * - http(s) / mailto / tel → 系统浏览器
+   * - 相对路径（如外部 README 里的 `./architecture.md`）→ 按当前文件所在目录解析：
+   *   Markdown / 文本继续在本页打开，其它文件交给系统默认程序
+   */
+  const components = useMemo<Components>(
+    () => ({
+      a({ href, children }) {
+        return (
+          <a
+            href={href}
+            onClick={(event) => {
+              if (!href) return;
+              event.preventDefault();
+              if (/^(https?:|mailto:|tel:)/i.test(href)) {
+                void openUrl(href).catch((e) => message.error(`打开链接失败: ${e}`));
+                return;
+              }
+              if (href.startsWith("#")) {
+                const id = decodeURIComponent(href.slice(1));
+                document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                return;
+              }
+              const resolved = resolveRelativeFileHref(href, preview?.path);
+              if (resolved) {
+                if (isMarkdownLikeFile(resolved)) {
+                  navigate(`/notes/browse?path=${encodeURIComponent(resolved)}`);
+                } else {
+                  void openPath(resolved).catch((e) => message.error(`打开文件失败: ${e}`));
+                }
+                return;
+              }
+              if (isRelativeFileHref(href)) {
+                message.warning("无法解析该相对路径链接");
+              } else {
+                message.info("只读预览中暂不支持打开此类型链接");
+              }
+            }}
+          >
+            {children}
+          </a>
+        );
+      },
+    }),
+    [navigate, preview],
+  );
 
   if (loading) {
     return (
@@ -172,22 +225,3 @@ function cleanDisplayPath(path: string): string {
   }
   return path.replace(/^\\\\\?\\/, "");
 }
-
-/** 链接交给系统浏览器打开，避免 WebView 内部导航离开应用 */
-const components: Components = {
-  a({ href, children }) {
-    return (
-      <a
-        href={href}
-        onClick={(event) => {
-          if (href && /^(https?:|mailto:)/i.test(href)) {
-            event.preventDefault();
-            void openUrl(href).catch((e) => message.error(`打开链接失败: ${e}`));
-          }
-        }}
-      >
-        {children}
-      </a>
-    );
-  },
-};

@@ -1,9 +1,14 @@
 # 文档索引
 
+## 用户手册
+
+- [Pomegranate Readme.md](./Pomegranate%20Readme.md) — 用户手册（功能介绍、使用流程、设置项、快捷键与常见问题）
+
 ## 核心设计与现状
 
 - [architecture.md](./architecture.md) — 产品定位与整体架构
 - [ui-design.md](./ui-design.md) — 界面布局设计
+- [win7-architecture.md](./win7-architecture.md) — Windows 7 兼容技术架构
 - [插件功能.md](./插件功能.md) — 插件系统设计、API 契约与变更记录
 - [PPT扩展.md](./PPT扩展.md) / [ppt-extension.md](./ppt-extension.md) — PPT 扩展包现状与设计
 - [助研插件.md](./助研插件.md) — 助研工作台的插件实现
@@ -18,6 +23,13 @@
 - [ppt-generation-progress.md](./ppt-generation-progress.md) — PPT 生成进度与效率优化
 - [待办插件化方案.md](./待办插件化方案.md) — 待办扩展点插件化（提议中）
 - [prototypes/tasks/](./prototypes/tasks/) — 待办视图原型
+
+## 近期方案与报告（plans/）
+
+- [2026-12-25 性能优化方案](./plans/2026-12-25-performance-optimization.md) / [验证报告](./plans/2026-12-25-performance-report.md) — 首页 / 日记 / 文档列表 / 数据库性能优化
+- [2026-12-22 待办整页桌面窗](./plans/2026-12-22-task-page-widget-plan.md) / [毛玻璃主题](./plans/2026-12-22-task-widget-acrylic-glass-plan.md) — 待办桌面窗与玻璃主题
+- [2026-12-21 标签与项目统一管理](./plans/2026-12-21-tags-projects-management-plan.md) — 待办分类/项目并入统一标签
+- [2026-12-20 LLM 图谱混合抽取](./plans/2026-12-20-llm-graph-hybrid-extraction.md) — 本地规则 + LLM 兜底的图谱抽取
 
 ## 使用与集成指南
 

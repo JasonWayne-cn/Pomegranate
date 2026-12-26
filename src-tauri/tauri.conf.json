@@ -3,7 +3,7 @@
   "productName": "Pomegranate",
   "mainBinaryName": "Pomegranate",
   "version": "2.4.6",
-  "identifier": "edu.bit.inb",
+  "identifier": "wen.pomegranate",
   "build": {
     "beforeDevCommand": "pnpm dev:clean",
     "devUrl": "http://127.0.0.1:2010",

@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::models::{
     ExternalEntry, ExternalMount, ExternalMountInput, ExternalMountUpdate, MountNoteStatus,
     MountOpenResult, MountSaveResult, MountScanResult, MountSubdir, MountedDuplicate,
-    MountedSourceRef,
+    MountedSourceRef, Note,
 };
 use crate::services::mount::MountService;
 use crate::state::AppState;
@@ -21,23 +21,44 @@ pub fn mount_add(
 ) -> Result<ExternalMount, String> {
     let mount = MountService::add_mount(&state.db, &input).map_err(|e| e.to_string())?;
     allow_asset_scope(&app, &mount.root_path);
+    // 新建挂载点会立刻创建镜像根文件夹 → 通知文档目录树/列表刷新
+    let _ = app.emit("db:external-changed", ());
     Ok(mount)
 }
 
 /// 更新挂载点设置（同步间隔 / 只读 / 自动索引 / 名称）
 #[tauri::command]
 pub fn mount_update(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: i64,
     input: ExternalMountUpdate,
 ) -> Result<ExternalMount, String> {
-    MountService::update_mount(&state.db, id, &input).map_err(|e| e.to_string())
+    let mount = MountService::update_mount(&state.db, id, &input).map_err(|e| e.to_string())?;
+    // 改名会同步更新镜像根文件夹名 → 广播给文档目录树/列表重拉，
+    // 否则要等下一轮后台扫描（或重启）才看到新名字
+    let _ = app.emit("db:external-changed", ());
+    Ok(mount)
 }
 
 /// 列出全部挂载点
 #[tauri::command(async)]
 pub fn mount_list(state: State<'_, AppState>) -> Result<Vec<ExternalMount>, String> {
     state.db.list_external_mounts().map_err(|e| e.to_string())
+}
+
+/// 在外部挂载的镜像文件夹里新建文档：磁盘落 `.md` 文件 + 建影子文档记录
+#[tauri::command]
+pub fn mount_create_note(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: i64,
+    title: Option<String>,
+) -> Result<Note, String> {
+    let note = MountService::create_note_in_folder(&state.db, folder_id, title.as_deref())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("db:external-changed", ());
+    Ok(note)
 }
 
 /// 懒加载浏览挂载目录的直接子文件夹（设置页选同步范围用）
@@ -62,8 +83,11 @@ pub fn mount_list_subdirs_at(
 
 /// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）
 #[tauri::command]
-pub fn mount_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    MountService::remove_mount(&state.db, id).map_err(|e| e.to_string())
+pub fn mount_remove(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    MountService::remove_mount(&state.db, id).map_err(|e| e.to_string())?;
+    // 镜像文件夹被级联删除 → 通知文档目录树/列表刷新
+    let _ = app.emit("db:external-changed", ());
+    Ok(())
 }
 
 /// 增量扫描一个挂载点，过程中推送 `mount:scan-progress`

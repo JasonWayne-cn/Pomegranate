@@ -55,11 +55,13 @@ pnpm build:mcp:debug     # debug 模式（编译快）
 
 | 平台 | 路径 |
 |---|---|
-| Windows | `%APPDATA%\edu.bit.inb\app.db` |
-| macOS | `~/Library/Application Support/edu.bit.inb/app.db` |
-| Linux | `~/.local/share/edu.bit.inb/app.db` |
+| Windows | `%APPDATA%\Pomegranate\app.db` |
+| macOS | `~/Library/Application Support/Pomegranate/app.db` |
+| Linux | `~/.local/share/Pomegranate/app.db` |
 
 > 多开实例：默认实例在 `app.db`；第 N 个实例在 `instance-N/app.db`。
+>
+> 自定义数据库文件：如果在「设置 → 数据目录 → 数据库文件（可选）」中单独指定了 `app.db`，请把 `--db-path` 填为该文件的实际路径。主应用内的 MCP 设置页会自动读取当前实际打开的数据库路径。
 
 ## 接入 Claude Desktop
 
@@ -72,7 +74,7 @@ pnpm build:mcp:debug     # debug 模式（编译快）
       "command": "C:\\full\\path\\to\\pom-mcp.exe",
       "args": [
         "--db-path",
-        "C:\\Users\\YOUR_NAME\\AppData\\Roaming\\edu.bit.inb\\app.db"
+        "C:\\Users\\YOUR_NAME\\AppData\\Roaming\\Pomegranate\\app.db"
       ]
     }
   }
@@ -95,7 +97,7 @@ pnpm build:mcp:debug     # debug 模式（编译快）
   "mcpServers": {
     "knowledge-base": {
       "command": "C:/full/path/to/pom-mcp.exe",
-      "args": ["--db-path", "C:/Users/YOUR_NAME/AppData/Roaming/edu.bit.inb/app.db"]
+      "args": ["--db-path", "C:/Users/YOUR_NAME/AppData/Roaming/Pomegranate/app.db"]
     }
   }
 }
@@ -171,7 +173,7 @@ stdio + 直连 SQLite，单次 search_notes 在 1 万条笔记规模下 < 50ms�
 
 ### 4. 路径含空格无须转义
 
-macOS db 路径形如 `/Users/you/Library/Application Support/edu.bit.inb/app.db`（含空格）。MCP client 配置 JSON 的 `args: ["--db-path", "<上面的路径>"]` 是数组，每个元素一个 arg，不会按空格切分。不用 quote、不用转义。
+macOS db 路径形如 `/Users/you/Library/Application Support/Pomegranate/app.db`（含空格）。MCP client 配置 JSON 的 `args: ["--db-path", "<上面的路径>"]` 是数组，每个元素一个 arg，不会按空格切分。不用 quote、不用转义。
 
 ### 5. Sidecar binary 可执行权限
 

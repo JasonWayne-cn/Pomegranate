@@ -1,4 +1,4 @@
-package edu.bit.inb
+package wen.pomegranate
 
 import android.content.Context
 import android.net.wifi.WifiManager

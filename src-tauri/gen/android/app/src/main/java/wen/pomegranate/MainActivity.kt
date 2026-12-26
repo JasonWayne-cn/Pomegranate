@@ -1,4 +1,4 @@
-package edu.bit.inb
+package wen.pomegranate
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

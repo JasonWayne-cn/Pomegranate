@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use state::AppState;
 use tauri::{Emitter, Manager, WindowEvent};
 
-/// 应用 identifier，必须与 tauri.conf.json 中的 identifier 一致
-/// 用于在 Tauri Builder 启动前估算 app_data_dir（提前判断锁、投递 md 等）
-const IDENTIFIER: &str = "edu.bit.inb";
+/// 默认应用数据目录名（%APPDATA% 下），与 tauri.conf.json 的 identifier 解耦：
+/// identifier 是 `wen.pomegranate`（安装包/升级/WebView2 缓存跟着它），
+/// 数据目录按要求使用 `Pomegranate`。必须在 Tauri Builder 启动前能估算该路径
+/// （提前判断单实例锁、投递 md 等）
+const APP_DATA_DIR_NAME: &str = "Pomegranate";
 /// .md 文件投递文件名（默认实例的轮询 watcher 监听此文件）
 const DELIVER_FILE: &str = "deliver-md.txt";
 /// 「允许多开实例」flag 文件名。
@@ -123,18 +125,18 @@ fn parse_instance_arg() -> Option<u32> {
 
 /// 当前进程使用的 app_data 子目录名。
 ///
-/// - prod: `edu.bit.inb`（与 Tauri 默认一致）
-/// - dev:  `edu.bit.inb-dev`（整目录隔离，方便用户备份/清理 dev 数据；
+/// - prod: `Pomegranate`
+/// - dev:  `Pomegranate-dev`（整目录隔离，方便用户备份/清理 dev 数据；
 ///         比"同目录加 dev- 文件前缀"更直观）
 ///
-/// 注意：Tauri 内置的 `app.path().app_data_dir()` 永远返回 prod 名（因为它读
-/// `tauri.conf.json` 的 identifier）。setup 中需要在这个返回值上手动改写到
+/// 注意：Tauri 内置的 `app.path().app_data_dir()` 只认 `tauri.conf.json` 的
+/// identifier（`wen.pomegranate`），与数据目录名不一致。setup 中需要手动改写到
 /// `app_data_dir_name()`，所有依赖 framework_app_data_dir 的下游都跟着走。
 fn app_data_dir_name() -> String {
     if cfg!(debug_assertions) {
-        format!("{}-dev", IDENTIFIER)
+        format!("{APP_DATA_DIR_NAME}-dev")
     } else {
-        IDENTIFIER.to_string()
+        APP_DATA_DIR_NAME.to_string()
     }
 }
 
@@ -150,15 +152,13 @@ pub(crate) fn db_file_name() -> String {
 
 pub(crate) fn framework_app_data_dir(handle: &tauri::AppHandle) -> Result<PathBuf, tauri::Error> {
     let from_tauri = handle.path().app_data_dir()?;
-    // 桌面端：dev 模式重写到 -dev 兄弟目录（应用对 OS 的 app_data_dir 父目录有写权限）
+    // 桌面端：定位到与 identifier（wen.pomegranate）解耦的数据目录名 Pomegranate，
+    // dev 再落到 -dev 兄弟目录（应用对 OS 的 app_data_dir 父目录有写权限）
     // 移动端：Android 沙盒只允许应用写自己的 files/，不能在 parent 下建兄弟目录
     //         直接返回 tauri 给的（dev/prod 用同一个目录，反正每次卸载重装都重置）
     #[cfg(desktop)]
-    if cfg!(debug_assertions) {
-        return Ok(from_tauri
-            .parent()
-            .map(|parent| parent.join(app_data_dir_name()))
-            .unwrap_or(from_tauri));
+    if let Some(parent) = from_tauri.parent() {
+        return Ok(parent.join(app_data_dir_name()));
     }
     Ok(from_tauri)
 }
@@ -1625,6 +1625,7 @@ pub fn run() {
             commands::mount::mount_add,
             commands::mount::mount_update,
             commands::mount::mount_list,
+            commands::mount::mount_create_note,
             commands::mount::mount_list_subdirs,
             commands::mount::mount_list_subdirs_at,
             commands::mount::mount_remove,
