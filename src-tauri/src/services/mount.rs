@@ -764,9 +764,102 @@ impl MountService {
         Ok(folders_deleted.max(vanished.len()))
     }
 
+    /// M1 双写：把一轮扫描得到的磁盘文件同步进新索引内核
+    /// （documents / note_chunks / chunk_fts），并标记已消失文档为 missing。
+    ///
+    /// 返回 `(indexed_attempts, failed, missing)`；索引失败的明细记日志不中断。
+    pub fn sync_mount_documents_index(
+        db: &Database,
+        data_dir: &Path,
+        mount: &ExternalMount,
+        root: &Path,
+        files: &[PathBuf],
+    ) -> (usize, usize, usize) {
+        let mut indexed = 0usize;
+        let mut failed = 0usize;
+        let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
+        for file in files {
+            let rel = rel_path_of(file, root);
+            if rel.is_empty() {
+                continue;
+            }
+            seen.insert(rel.clone());
+            let ext = ext_lower(file);
+            let Some(kind) = classify_ext(&ext) else {
+                continue;
+            };
+            if !type_enabled(&mount.sync_types, kind) {
+                continue;
+            }
+            match super::doc_indexer::DocIndexService::index_file(
+                db,
+                data_dir,
+                Some(mount.id),
+                root,
+                file,
+                false,
+            ) {
+                Ok(_) => indexed += 1,
+                Err(e) => {
+                    failed += 1;
+                    log::warn!("[mount] 双写索引失败 {}: {}", rel, e);
+                }
+            }
+        }
+
+        let mut missing = 0usize;
+        if let Ok(docs) = db.list_documents_by_root(mount.id) {
+            for d in docs {
+                if d.status == "ok" && !seen.contains(&d.rel_path) {
+                    if super::doc_indexer::DocIndexService::mark_missing(
+                        db,
+                        Some(mount.id),
+                        &d.rel_path,
+                    )
+                    .is_ok()
+                    {
+                        missing += 1;
+                    }
+                }
+            }
+        }
+        (indexed, failed, missing)
+    }
+
+    /// M1：按挂载同步范围与类型开关遍历根目录并增量索引（启动后台对账用）。
+    pub fn reconcile_mount_index(
+        db: &Database,
+        data_dir: &Path,
+        mount: &ExternalMount,
+    ) -> Result<(usize, usize), AppError> {
+        let root = PathBuf::from(&mount.root_path);
+        if !root.is_dir() {
+            return Err(AppError::Custom(format!(
+                "目录不可访问: {}",
+                mount.root_path
+            )));
+        }
+        let files: Vec<PathBuf> = WalkDir::new(&root)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| walk_entry_allowed(&mount.sync_scope, &root, e))
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_type().is_file()
+                    && !should_skip_file(e.path())
+                    && classify_ext(&ext_lower(e.path())).is_some()
+                    && scope_file_allowed(&mount.sync_scope, &rel_path_of(e.path(), &root))
+            })
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        let (indexed, failed, _) = Self::sync_mount_documents_index(db, data_dir, mount, &root, &files);
+        Ok((indexed, failed))
+    }
+
     /// 扫描一个挂载点，增量更新影子文档
     pub fn scan_mount<R: Runtime, E: Emitter<R>>(
         db: &Database,
+        data_dir: &Path,
         mount: &ExternalMount,
         emitter: &E,
         emit_progress: bool,
@@ -1246,6 +1339,19 @@ impl MountService {
             }
             Ok(_) => {}
             Err(e) => result.errors.push(format!("清理空镜像文件夹失败: {}", e)),
+        }
+
+        // M1 双写过渡：本轮磁盘文件同步进新索引内核（documents / chunks / FTS）
+        let (idx_synced, idx_failed, idx_missing) =
+            Self::sync_mount_documents_index(db, data_dir, mount, &root, &files);
+        if idx_failed > 0 || idx_missing > 0 {
+            log::info!(
+                "[mount] {}: 双写索引 synced={} failed={} missing={}",
+                mount.name,
+                idx_synced,
+                idx_failed,
+                idx_missing
+            );
         }
 
         let _ = db.touch_external_mount_scan(mount.id);
@@ -1855,6 +1961,113 @@ mod tests {
         assert!(db.list_external_entries(mount.id).unwrap().is_empty());
     }
 
+    /// M1 双写：挂载根下文件同步进新索引内核（documents / chunks / FTS），
+    /// 磁盘消失的文档标记 missing。
+    #[test]
+    fn sync_mount_documents_index_indexes_and_marks_missing() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_sync_index_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_sync_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        let a = root.join("a.md");
+        let b = root.join("sub/b.txt");
+        std::fs::write(&a, "# A\nalpha token\n").unwrap();
+        std::fs::write(&b, "beta token").unwrap();
+
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "双写".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+
+        let files = vec![a.clone(), b.clone()];
+        let (indexed, failed, missing) =
+            MountService::sync_mount_documents_index(&db, &app_data, &mount, &root, &files);
+        assert_eq!(indexed, 2, "两篇都应有 documents 行");
+        assert_eq!(failed, 0);
+        assert_eq!(missing, 0);
+        let doc_a = db
+            .find_document_by_root_rel(Some(mount.id), "a.md")
+            .unwrap()
+            .unwrap();
+        assert!(db.count_note_chunks(doc_a.note_id).unwrap() >= 1);
+        assert!(!db.search_chunk_ids("alpha", 10).unwrap().is_empty());
+
+        // 文件从磁盘消失（不再出现在 files 列表）→ 标记 missing
+        let (_, _, missing2) =
+            MountService::sync_mount_documents_index(&db, &app_data, &mount, &root, &files[..1]);
+        assert_eq!(missing2, 1);
+        let doc_b = db
+            .find_document_by_root_rel(Some(mount.id), "sub/b.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc_b.status, "missing");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M1：按挂载范围与类型开关遍历磁盘并增量索引
+    #[test]
+    fn reconcile_mount_index_respects_scope_and_types() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_reconcile_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_reconcile_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::create_dir_all(root.join("skip")).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        std::fs::write(root.join("keep/a.md"), "alpha").unwrap();
+        std::fs::write(root.join("skip/b.md"), "beta").unwrap();
+        std::fs::write(root.join("note.xyz"), "unsupported").unwrap();
+
+        let mut scope = MountSyncScope::default();
+        scope.mode = MountScopeMode::Include;
+        scope.paths = vec!["keep".into()];
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "范围".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: scope,
+            })
+            .unwrap();
+
+        let (indexed, failed) =
+            MountService::reconcile_mount_index(&db, &app_data, &mount).unwrap();
+        assert_eq!(indexed, 1);
+        assert_eq!(failed, 0);
+        let docs = db.list_documents_by_root(mount.id).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].rel_path, "keep/a.md");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
     /// 回归测试：白名单模式下根目录直属文件曾被 `filter_entry` 误剪。
     #[test]
     fn include_scope_walk_keeps_root_files_when_enabled() {
@@ -1941,7 +2154,7 @@ pub async fn run_mount_watch_loop(app: tauri::AppHandle) {
             }
             last_scan.insert(mount.id, std::time::Instant::now());
 
-            match MountService::scan_mount(&state.db, &mount, &app, false) {
+            match MountService::scan_mount(&state.db, &state.data_dir, &mount, &app, false) {
                 Ok(r) => {
                     // 单文件失败只会进 result.errors，不打印的话日志里完全看不到原因
                     for err in &r.errors {

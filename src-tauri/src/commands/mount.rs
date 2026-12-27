@@ -82,8 +82,8 @@ pub fn mount_scan(
         .find(|m| m.id == mount_id)
         .ok_or_else(|| format!("挂载点 {} 不存在", mount_id))?;
 
-    let result =
-        MountService::scan_mount(&state.db, &mount, &app, true).map_err(|e| e.to_string())?;
+    let result = MountService::scan_mount(&state.db, &state.data_dir, &mount, &app, true)
+        .map_err(|e| e.to_string())?;
 
     // 手动扫描同样广播：文档目录树/列表依赖 db:external-changed 刷新，
     // 否则外部归档后要等下一轮后台扫描页面才会应用新目录结构。

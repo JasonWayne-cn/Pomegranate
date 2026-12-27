@@ -1092,6 +1092,43 @@ pub fn run() {
                 });
             }
 
+            // SAG 双轨索引 M1：启动后台对账外部挂载根（documents / chunks / FTS 补齐）
+            {
+                let app_handle_mount_index = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let Some(state) =
+                        app_handle_mount_index.try_state::<crate::state::AppState>()
+                    else {
+                        return;
+                    };
+                    let Ok(mounts) = state.db.list_external_mounts() else {
+                        return;
+                    };
+                    for mount in mounts {
+                        if !mount.index_enabled || !mount.available {
+                            continue;
+                        }
+                        match crate::services::mount::MountService::reconcile_mount_index(
+                            &state.db,
+                            &state.data_dir,
+                            &mount,
+                        ) {
+                            Ok((indexed, failed)) => log::info!(
+                                "[indexer] 挂载根 {} 启动对账完成: indexed={} failed={}",
+                                mount.name,
+                                indexed,
+                                failed
+                            ),
+                            Err(e) => log::warn!(
+                                "[indexer] 挂载根 {} 启动对账失败: {}",
+                                mount.name,
+                                e
+                            ),
+                        }
+                    }
+                });
+            }
+
             // setup 末尾再 show + set_focus 抢焦点：
             // - 主窗已在 setup 第一步 show 过，这里 show 是幂等的
             // - 真正作用是 set_focus：迁移 splash 关闭后 / 多窗口创建后把焦点拉回主窗

@@ -155,16 +155,28 @@ impl DocIndexService {
             );
         }
 
-        // 新文档：创建 business note 行 + documents 元数据行
-        let title = file_stem_or_default(file_path);
-        let note = db.create_note(&NoteInput {
-            title: title.clone(),
-            content: String::new(),
-            folder_id: None,
-        })?;
-        db.mark_note_external(note.id)?;
+        // 旧挂载影子文档接管（M1 双写过渡）：同一挂载根下已有 `mount_id + ext_rel_path`
+        // 的影子 note 时复用其 note_id，避免业务行（标签/双链/文件夹）分裂成两份。
+        let shadow = match root_id {
+            Some(rid) => db.find_external_note(rid, &rel_path)?,
+            None => None,
+        };
+        let note_id = if let Some(row) = shadow {
+            db.mark_note_external(row.id)?;
+            row.id
+        } else {
+            // 新文档：创建 business note 行
+            let title = file_stem_or_default(file_path);
+            let note = db.create_note(&NoteInput {
+                title,
+                content: String::new(),
+                folder_id: None,
+            })?;
+            db.mark_note_external(note.id)?;
+            note.id
+        };
         db.upsert_document(&DocumentRecord {
-            note_id: note.id,
+            note_id,
             root_id,
             rel_path,
             source_path: file_path.to_string_lossy().to_string(),
@@ -181,7 +193,7 @@ impl DocIndexService {
         Self::build_index(
             db,
             app_data_dir,
-            note.id,
+            note_id,
             file_path,
             &source_type,
             &source_hash,
@@ -407,6 +419,70 @@ mod tests {
 
         assert!(db.count_note_chunks(note_id).unwrap() >= 1);
         assert!(!db.search_chunk_ids("alpha", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn index_file_takes_over_legacy_shadow_note() {
+        use crate::models::{ExternalMountInput, MountSyncScope, SyncTypeSettings};
+
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("takeover-root");
+        let app_data = temp_dir("app");
+        let file = root.join("legacy.md");
+        std::fs::write(&file, "# 旧影子\nalpha 正文\n").unwrap();
+
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "测试挂载".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        // 旧挂载轮询产生的影子文档（notes.content 镜像 + ext_* 字段，无 documents 行）
+        let (shadow_id, _) = db
+            .upsert_external_note(
+                mount.id,
+                "legacy.md",
+                mount.root_folder_id,
+                "旧影子",
+                "# 旧影子\nalpha 正文",
+                "h",
+                "ch",
+                "ch",
+                1,
+                10,
+                Some(&file.to_string_lossy()),
+                Some("md"),
+                Some("ok"),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(db.get_document(shadow_id).unwrap().is_none());
+
+        let out =
+            DocIndexService::index_file(&db, &app_data, Some(mount.id), &root, &file, false)
+                .unwrap();
+
+        assert_eq!(out.note_id, shadow_id, "应接管旧影子 note，而非新建 note");
+        assert_eq!(out.action, "indexed");
+        let rec = db.get_document(shadow_id).unwrap().unwrap();
+        assert_eq!(rec.rel_path, "legacy.md");
+        assert_eq!(rec.root_id, Some(mount.id));
+        assert!(db.count_note_chunks(shadow_id).unwrap() >= 1);
+        let note_count: i64 = {
+            let conn = db.conn_lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(note_count, 1, "不应产生重复 note");
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);

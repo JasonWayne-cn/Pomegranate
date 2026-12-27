@@ -501,14 +501,14 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 
 ---
 
-## 15. 旧挂载去镜像迁移设计（待实施）
+## 15. 旧挂载去镜像迁移设计（进行中）
 
 > 前置事实：`mount.rs`（约 1966 行）轮询 + 影子 note（`notes.content` 镜像 + `ext_*` 字段）与挂载 UI 命令（`mount_open_file` / `mount_save_file` / `mount_list_entries` / `mount_note_status` 等）强耦合，不能一步删除；按 M1→M4 分阶段，每阶段可独立发布。
 
-### M1 双写接入新内核
-- `DocIndexService::index_file` 支持**接管旧影子 note**：`find_document_by_root_rel` 未命中时查 `db.find_external_note(root_id, rel_path)`，命中则复用该 note_id 建 `documents` 行，不新建 note。
-- 启动后台 / 手动扫描时对每个 `external_mounts` 根调用 `file_watch::scan_root`（或 `fs_scan_root`）补齐 `documents` / `note_chunks` / `chunk_fts`。
-- 旧 `mount_scan` 扫完后调用同一增量索引，保持 chunk 与影子同步（此时仍保留镜像，双写过渡）。
+### M1 双写接入新内核（已完成）
+- ✅ `DocIndexService::index_file` 支持**接管旧影子 note**：`find_document_by_root_rel` 未命中时查 `db.find_external_note(root_id, rel_path)`，命中则复用该 note_id 建 `documents` 行，不新建 note。
+- ✅ 启动后台对账：`lib.rs` setup 后台 `MountService::reconcile_mount_index`（按同步范围/类型开关遍历各根）补齐 `documents` / `note_chunks` / `chunk_fts`。
+- ✅ 旧 `mount_scan` 扫完后调用 `MountService::sync_mount_documents_index`，保持 chunk 与影子同步（此时仍保留镜像，双写过渡）；磁盘消失文档标记 `documents.status = missing`。
 
 ### M2 读路径切换
 - `MountService::open_note` 正文改走 `DocTextService::read_full_text`（文本类读源文件；二进制读 `.converted/` 产物），不再依赖 `notes.content`；`user_edited` / `stale` 判定改为比较缓存 hash 与 `documents.source_hash`。
