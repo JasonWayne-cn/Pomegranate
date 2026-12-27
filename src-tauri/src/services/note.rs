@@ -55,7 +55,17 @@ impl NoteService {
         }
         let note = db.create_note(input)?;
         crate::services::index_queue::enqueue_note(note.id);
+        Self::sync_chunks_best_effort(db, note.id);
         Ok(note)
+    }
+
+    /// 内部笔记 chunk/FTS 最佳努力同步（失败只记日志，不阻断保存）。
+    fn sync_chunks_best_effort(db: &Database, note_id: i64) {
+        if let Err(e) =
+            crate::services::doc_indexer::DocIndexService::index_internal_note(db, note_id)
+        {
+            log::warn!("[note] 内部笔记切块失败 note={}: {}", note_id, e);
+        }
     }
 
     /// 更新文档
@@ -72,6 +82,7 @@ impl NoteService {
         crate::services::snapshot::capture_auto(db, id);
         let note = db.update_note(id, input)?;
         crate::services::index_queue::enqueue_note(id);
+        Self::sync_chunks_best_effort(db, id);
         Ok(note)
     }
 
@@ -102,6 +113,7 @@ impl NoteService {
         if Self::is_encrypted_placeholder(&input.content) {
             let note = db.update_encrypted_note(id, &input.title, input.folder_id, None)?;
             crate::services::index_queue::enqueue_note(id);
+            Self::sync_chunks_best_effort(db, id);
             return Ok(note);
         }
         let blob = crate::services::vault::VaultService::encrypt_plaintext(
@@ -113,6 +125,7 @@ impl NoteService {
         })?;
         let note = db.update_encrypted_note(id, &input.title, input.folder_id, Some(&blob))?;
         crate::services::index_queue::enqueue_note(id);
+        Self::sync_chunks_best_effort(db, id);
         Ok(note)
     }
 

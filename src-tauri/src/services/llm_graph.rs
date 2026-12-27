@@ -407,7 +407,10 @@ pub async fn extract_note(
 
     let model = db.get_default_ai_model()?;
     let model_id = model.model_id.clone();
-    let hash = content_hash(&note.content);
+    // 统一文本读取：外部文档从磁盘/转换产物读正文（内部笔记等价 notes.content）
+    let content = crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+        .unwrap_or_else(|_| note.content.clone());
+    let hash = content_hash(&content);
     let cfg = ExtractConfig::load(db);
     let mode = cfg.mode_enum();
 
@@ -441,7 +444,7 @@ pub async fn extract_note(
         }
     }
 
-    if note.content.trim().is_empty() {
+    if content.trim().is_empty() {
         db.replace_llm_graph(note_id, &hash, &model_id, PROMPT_VERSION, &[], &[])?;
         progress.emit("note-done", note_id, &note.title, 0, 0, 0, 0, None);
         return Ok(LlmExtractResult {
@@ -455,7 +458,7 @@ pub async fn extract_note(
     }
 
     // 长文档均匀取块，覆盖开头、中段与结尾，而不是只取前 8 块
-    let chunks = select_chunks(chunk_text(&note.content, CHUNK_CHARS), MAX_CHUNKS);
+    let chunks = select_chunks(chunk_text(&content, CHUNK_CHARS), MAX_CHUNKS);
     let chunk_count = chunks.len();
 
     // norm -> 实体；description 取最长的一版

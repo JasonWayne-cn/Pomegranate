@@ -7,11 +7,13 @@ pub mod automations;
 pub mod cards;
 pub mod cjk;
 pub mod claude_agent;
+pub mod chunks;
 pub mod dataset;
 pub mod dataset_query;
 #[cfg(test)]
 mod dataset_query_tests;
 pub mod dataview;
+pub mod documents;
 pub mod edit_ops;
 pub mod embedding;
 pub mod extensions;

@@ -96,6 +96,27 @@ fn build_filter_clause(
     (sql, binds)
 }
 
+/// chunk_fts 检索命中的文档元信息（供统一检索拼装 `SearchResult`）
+#[derive(Debug, Clone)]
+pub struct ChunkSearchRow {
+    pub chunk_id: i64,
+    pub note_id: i64,
+    pub title: String,
+    pub updated_at: String,
+    pub folder_id: Option<i64>,
+    pub note_type: String,
+    pub ext_index_only: bool,
+    pub ext_rel_path: Option<String>,
+    pub root_path: Option<String>,
+    pub read_only: bool,
+}
+
+impl ChunkSearchRow {
+    pub fn abs_path(&self) -> Option<String> {
+        external_abs_path(self.root_path.clone(), self.ext_rel_path.clone())
+    }
+}
+
 impl Database {
     /// 全文搜索（无筛选）。
     ///
@@ -104,6 +125,70 @@ impl Database {
     #[cfg(test)]
     pub fn search_notes(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, AppError> {
         self.search_notes_filtered(query, limit, &SearchFilters::default())
+    }
+
+    /// chunk_fts 检索（筛选下推到 SQL），返回 chunk 命中及其文档元信息（BM25 排序）。
+    ///
+    /// 覆盖内部笔记与外部文档（两者共用 `note_chunks` / `chunk_fts`）；
+    /// 摘要由调用方按 locator 现切正文生成（contentless FTS 不支持 `snippet()`）。
+    pub fn search_chunks_with_meta(
+        &self,
+        fts_query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<Vec<ChunkSearchRow>, AppError> {
+        let (filter_sql, filter_binds) = build_filter_clause(filters, 3);
+        let conn = self.conn_lock()?;
+        let match_expr = if filters.title_only == Some(true) {
+            format!("title : ({})", fts_query)
+        } else {
+            fts_query.to_string()
+        };
+        let sql = format!(
+            "SELECT chunk_fts.rowid, n.id, n.title, n.updated_at, n.folder_id, n.note_type,
+                    n.ext_index_only, n.ext_rel_path, m.root_path, m.read_only
+               FROM chunk_fts
+               JOIN note_chunks c ON c.id = chunk_fts.rowid
+               JOIN notes n ON n.id = c.note_id
+               LEFT JOIN external_mounts m ON m.id = n.mount_id
+              WHERE chunk_fts MATCH ?1
+                AND n.is_deleted = 0
+                AND n.is_hidden = 0
+                AND n.ext_missing = 0{}
+              ORDER BY bm25(chunk_fts)
+                     + (julianday('now') - julianday(n.updated_at)) * 0.005
+              LIMIT ?2",
+            filter_sql
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut binds: Vec<Box<dyn rusqlite::types::ToSql>> = vec![
+            Box::new(match_expr),
+            Box::new(limit as i64),
+        ];
+        binds.extend(
+            filter_binds
+                .into_iter()
+                .map(|b| Box::new(b) as Box<dyn rusqlite::types::ToSql>),
+        );
+        let binds_ref: Vec<&dyn rusqlite::types::ToSql> =
+            binds.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt
+            .query_map(&*binds_ref, |row| {
+                Ok(ChunkSearchRow {
+                    chunk_id: row.get(0)?,
+                    note_id: row.get(1)?,
+                    title: row.get(2)?,
+                    updated_at: row.get(3)?,
+                    folder_id: row.get(4)?,
+                    note_type: row.get(5)?,
+                    ext_index_only: row.get::<_, Option<i32>>(6)?.unwrap_or(0) != 0,
+                    ext_rel_path: row.get(7)?,
+                    root_path: row.get(8)?,
+                    read_only: row.get::<_, Option<i32>>(9)?.unwrap_or(0) != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// 带筛选条件的全文搜索（P1-2）。

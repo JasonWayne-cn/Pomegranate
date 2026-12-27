@@ -753,7 +753,10 @@ impl PptExtensionService {
             if note.is_encrypted {
                 continue;
             }
-            let content = note.content.trim();
+            // 统一文本读取：外部文档从磁盘/转换产物读正文
+            let full = crate::services::doc_text::DocTextService::full_text_anywhere(db, id)
+                .unwrap_or_else(|_| note.content.clone());
+            let content = full.trim();
             if content.is_empty() {
                 continue;
             }

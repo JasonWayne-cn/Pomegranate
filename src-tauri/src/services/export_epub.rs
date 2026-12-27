@@ -62,14 +62,17 @@ impl EpubExportService {
         let note = db
             .get_note(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("文档 {note_id} 不存在")))?;
-        if note.content.trim().is_empty() {
+        // 统一文本读取：外部文档从磁盘/转换产物读正文
+        let content = crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+            .unwrap_or_else(|_| note.content.clone());
+        if content.trim().is_empty() {
             return Err(AppError::Custom("文档内容为空，无法导出".into()));
         }
 
         let mut book = EpubBook::new(&note.title);
-        let lang = detect_language(&note.content);
+        let lang = detect_language(&content);
         book.language = lang;
-        book.add_chapter(&note.title, &note.content, data_dir, true)?;
+        book.add_chapter(&note.title, &content, data_dir, true)?;
         book.write(target_path)
     }
 

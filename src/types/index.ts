@@ -3895,3 +3895,56 @@ export interface WebReachProbeResult {
   channel: string;
   results: WebReachProbeRow[];
 }
+
+// ─── SAG 双轨文档索引（fs:* / chunk 检索）────────────────────
+
+/** 外部文档元数据（documents 表） */
+export interface DocumentRecord {
+  note_id: number;
+  root_id: number | null;
+  rel_path: string;
+  source_path: string;
+  source_type: string;
+  source_hash: string;
+  mtime: number;
+  size: number;
+  /** ok / missing */
+  status: string;
+  /** pending / ok / failed / unsupported */
+  index_status: string;
+  index_error: string | null;
+  indexed_at: string | null;
+}
+
+/** chunk 级检索命中（带定位与 <mark> 摘要） */
+export interface ChunkSearchHit {
+  chunk_id: number;
+  note_id: number;
+  title: string;
+  heading: string;
+  snippet: string;
+  start_line: number | null;
+  end_line: number | null;
+}
+
+/** 导入资料为 external 文档的结果 */
+export interface ExternalImportOutcome {
+  note_id: number;
+  root_id: number;
+  rel_path: string;
+  source_path: string;
+  source_type: string;
+  /** true = 命中已有同内容资料（复用，不新建文档） */
+  deduplicated: boolean;
+}
+
+/** 根目录全量/增量扫描统计 */
+export interface FsScanReport {
+  files: number;
+  indexed: number;
+  updated: number;
+  skipped: number;
+  touched: number;
+  missing: number;
+  failed: number;
+}

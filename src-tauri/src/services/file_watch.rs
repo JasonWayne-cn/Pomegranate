@@ -1,0 +1,637 @@
+//! 外部文档根目录监听（SAG 双轨索引内核）
+//!
+//! - 用 `notify` 递归监听，事件经 debounce（默认 300ms / 最长 2s）合并去重后
+//!   转成路径级 reconcile：存在则增量索引，不存在则标记缺失；
+//! - 监听失败（如网络盘/映射盘不支持）降级为轮询并标记根状态 `partial`；
+//! - 启动/手动全量扫描 `scan_root` 作为事件遗漏的兜底；
+//! - 忽略规则：`ignore` crate（`.gitignore` 语义）+ `.vaultignore` + 隐藏目录 +
+//!   常见构建目录（node_modules / target / …）。
+//!
+//! 核心扫描逻辑与 Tauri 解耦（`scan_root` / `collect_indexable_files` 可单测），
+//! 仅在 watcher 封装与事件上报处依赖 `AppHandle`。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::database::Database;
+use crate::error::AppError;
+use crate::services::doc_indexer::{self, DocIndexService};
+
+/// 事件去抖窗口
+pub const DEBOUNCE_MS: u64 = 300;
+/// 持续事件流的最长延迟（防止一直写文件时永不刷新）
+pub const MAX_DELAY_MS: u64 = 2000;
+/// 监听失败降级轮询的间隔
+pub const POLL_INTERVAL_SECS: u64 = 10;
+
+/// 跳过的目录名（隐藏目录另由 ignore/隐藏规则处理）
+const SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".git",
+    ".obsidian",
+    ".trash",
+    ".converted",
+];
+
+/// 一次全量扫描的统计
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ScanReport {
+    pub files: usize,
+    pub indexed: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub touched: usize,
+    pub missing: usize,
+    pub failed: usize,
+}
+
+/// 根目录级忽略规则（`.gitignore` + `.vaultignore` + 隐藏/构建目录）
+pub struct RootIgnore {
+    root: PathBuf,
+    matcher: Option<Gitignore>,
+}
+
+impl RootIgnore {
+    pub fn new(root: &Path) -> Self {
+        let mut builder = GitignoreBuilder::new(root);
+        let _ = builder.add(root.join(".gitignore"));
+        let _ = builder.add(root.join(".vaultignore"));
+        let matcher = builder.build().ok();
+        Self {
+            root: root.to_path_buf(),
+            matcher,
+        }
+    }
+
+    /// 路径是否应忽略（在根之外、隐藏组件、构建目录或命中 ignore 规则）
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        let rel = match path.strip_prefix(&self.root) {
+            Ok(r) => r,
+            Err(_) => return true,
+        };
+        if rel.as_os_str().is_empty() {
+            return false;
+        }
+        for comp in rel.components() {
+            let s = comp.as_os_str().to_string_lossy();
+            if s.starts_with('.') || SKIP_DIRS.contains(&s.as_ref()) {
+                return true;
+            }
+        }
+        if let Some(gi) = &self.matcher {
+            let is_dir = path.is_dir();
+            if gi.matched_path_or_any_parents(rel, is_dir).is_ignore() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 收集根下所有可索引文件（遵守忽略规则），按路径排序
+pub fn collect_indexable_files(root: &Path) -> Vec<PathBuf> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .parents(false)
+        .require_git(false)
+        .add_custom_ignore_filename(".vaultignore")
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                if let Some(name) = entry.file_name().to_str() {
+                    if SKIP_DIRS.contains(&name) || name.starts_with('.') {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+    let mut files = Vec::new();
+    for result in builder.build() {
+        let Ok(entry) = result else { continue };
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        if doc_indexer::is_indexable_path(entry.path()) {
+            files.push(entry.path().to_path_buf());
+        }
+    }
+    files.sort();
+    files
+}
+
+/// 全量/增量扫描一个根目录：索引磁盘文件并对账标记缺失文档。
+///
+/// `force = true` 时强制重建所有文件的 chunk/FTS。
+pub fn scan_root(
+    db: &Database,
+    app_data_dir: &Path,
+    root_id: Option<i64>,
+    root_path: &Path,
+    force: bool,
+    mut on_progress: impl FnMut(usize, usize, &Path),
+) -> Result<ScanReport, AppError> {
+    if !root_path.is_dir() {
+        return Err(AppError::Custom(format!(
+            "目录不可访问: {}",
+            root_path.display()
+        )));
+    }
+
+    let files = collect_indexable_files(root_path);
+    let total = files.len();
+    let mut report = ScanReport {
+        files: total,
+        ..Default::default()
+    };
+    let mut seen: HashSet<String> = HashSet::with_capacity(total);
+
+    for (i, file) in files.iter().enumerate() {
+        on_progress(i + 1, total, file);
+        seen.insert(doc_indexer::relative_path(root_path, file));
+        match DocIndexService::index_file(db, app_data_dir, root_id, root_path, file, force) {
+            Ok(out) => match out.action {
+                "indexed" => report.indexed += 1,
+                "updated" => report.updated += 1,
+                "touched" => report.touched += 1,
+                _ => report.skipped += 1,
+            },
+            Err(e) => {
+                report.failed += 1;
+                log::warn!("[file-watch] 索引失败 {}: {}", file.display(), e);
+            }
+        }
+    }
+
+    // 对账：库里有、磁盘上已消失的文档 → 标记 missing
+    let docs = db.list_all_documents()?;
+    for rec in docs {
+        if rec.root_id != root_id {
+            continue;
+        }
+        if rec.status == "ok" && !seen.contains(&rec.rel_path) {
+            if DocIndexService::mark_missing(db, root_id, &rec.rel_path).is_ok() {
+                report.missing += 1;
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// 扫描并向前端上报进度/结果事件
+pub fn scan_and_emit(
+    app: &AppHandle,
+    db: &Database,
+    data_dir: &Path,
+    root_id: i64,
+    root_path: &Path,
+    force: bool,
+) -> Result<ScanReport, AppError> {
+    let report = scan_root(
+        db,
+        data_dir,
+        Some(root_id),
+        root_path,
+        force,
+        |current, total, file| {
+            let _ = app.emit(
+                "fs:progress",
+                serde_json::json!({
+                    "root": root_id,
+                    "current": current,
+                    "total": total,
+                    "file": file.to_string_lossy(),
+                }),
+            );
+        },
+    )?;
+    let _ = app.emit(
+        "fs:indexed",
+        serde_json::json!({
+            "root": root_id,
+            "added": report.indexed,
+            "updated": report.updated,
+            "removed": report.missing,
+            "failed": report.failed,
+        }),
+    );
+    Ok(report)
+}
+
+// ─── Watcher 封装 ───────────────────────────────
+
+struct WatchController {
+    stop: Arc<AtomicBool>,
+    _watcher: Option<RecommendedWatcher>,
+    join: tauri::async_runtime::JoinHandle<()>,
+}
+
+impl WatchController {
+    fn shutdown(self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.join.abort();
+        drop(self._watcher);
+    }
+}
+
+fn registry() -> &'static Mutex<HashMap<i64, WatchController>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<i64, WatchController>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn push_unique(p: PathBuf, pending: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    if seen.insert(p.clone()) {
+        pending.push(p);
+    }
+}
+
+/// 处理单条路径事件：存在则增量索引/扫描目录，不存在则标记缺失
+fn reconcile_path(
+    app: &AppHandle,
+    db: &Database,
+    data_dir: &Path,
+    root_id: i64,
+    root_path: &Path,
+    ignore: &RootIgnore,
+    path: &Path,
+) {
+    let rel = doc_indexer::relative_path(root_path, path);
+    if rel.is_empty() || ignore.is_ignored(path) {
+        return;
+    }
+
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            if !doc_indexer::is_indexable_path(path) {
+                return;
+            }
+            match DocIndexService::index_file(
+                db,
+                data_dir,
+                Some(root_id),
+                root_path,
+                path,
+                false,
+            ) {
+                Ok(out) if out.action != "skipped" => {
+                    let _ = app.emit(
+                        "fs:changed",
+                        serde_json::json!({
+                            "root": root_id,
+                            "path": rel,
+                            "kind": out.action,
+                        }),
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = app.emit(
+                        "fs:error",
+                        serde_json::json!({
+                            "root": root_id,
+                            "path": rel,
+                            "error": e.to_string(),
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(meta) if meta.is_dir() => {
+            if let Err(e) = scan_and_emit(app, db, data_dir, root_id, root_path, false) {
+                let _ = app.emit(
+                    "fs:error",
+                    serde_json::json!({"root": root_id, "error": e.to_string()}),
+                );
+            }
+        }
+        _ => {
+            // 文件或目录已不存在
+            if let Ok(Some(_)) = DocIndexService::mark_missing(db, Some(root_id), &rel) {
+                let _ = app.emit(
+                    "fs:changed",
+                    serde_json::json!({"root": root_id, "path": rel, "kind": "removed"}),
+                );
+            } else if let Ok(docs) = db.list_documents_by_root(root_id) {
+                let prefix = format!("{}/", rel);
+                for d in docs {
+                    if d.rel_path.starts_with(&prefix) {
+                        let _ = DocIndexService::mark_missing(db, Some(root_id), &d.rel_path);
+                        let _ = app.emit(
+                            "fs:changed",
+                            serde_json::json!({"root": root_id, "path": d.rel_path, "kind": "removed"}),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_event_worker(
+    app: AppHandle,
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    root_id: i64,
+    root_path: PathBuf,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<PathBuf>,
+) {
+    let debounce = Duration::from_millis(DEBOUNCE_MS);
+    let max_delay = Duration::from_millis(MAX_DELAY_MS);
+
+    loop {
+        let Some(first) = rx.recv().await else { break };
+
+        let mut pending: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        push_unique(first, &mut pending, &mut seen);
+
+        let start = tokio::time::Instant::now();
+        let mut deadline = start + debounce;
+        loop {
+            tokio::select! {
+                maybe = rx.recv() => {
+                    match maybe {
+                        Some(p) => {
+                            push_unique(p, &mut pending, &mut seen);
+                            let now = tokio::time::Instant::now();
+                            deadline = (now + debounce).min(start + max_delay);
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+
+        let ignore = RootIgnore::new(&root_path);
+        for path in pending {
+            reconcile_path(
+                &app,
+                db.as_ref(),
+                &data_dir,
+                root_id,
+                &root_path,
+                &ignore,
+                &path,
+            );
+        }
+    }
+}
+
+async fn run_poll_worker(
+    app: AppHandle,
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    root_id: i64,
+    root_path: PathBuf,
+    stop: Arc<AtomicBool>,
+) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(POLL_INTERVAL_SECS)).await;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(e) = scan_and_emit(&app, db.as_ref(), &data_dir, root_id, &root_path, false) {
+            let _ = app.emit(
+                "fs:error",
+                serde_json::json!({"root": root_id, "error": e.to_string()}),
+            );
+        }
+    }
+}
+
+/// 停止某个根的监听（若未启动则无操作）
+pub fn stop_watch(root_id: i64) {
+    let controller = registry().lock().ok().and_then(|mut m| m.remove(&root_id));
+    if let Some(c) = controller {
+        c.shutdown();
+    }
+}
+
+/// 启动某个根目录的监听。监听失败时降级为轮询并标记根状态 `partial`。
+pub fn start_watch(
+    app: AppHandle,
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    root_id: i64,
+    root_path: PathBuf,
+) -> Result<(), AppError> {
+    stop_watch(root_id);
+
+    if !root_path.is_dir() {
+        let _ = db.set_external_mount_status(root_id, "error");
+        return Err(AppError::Custom(format!(
+            "目录不可访问: {}",
+            root_path.display()
+        )));
+    }
+
+    std::fs::create_dir_all(&data_dir).ok();
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
+    let watcher_result = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        match res {
+            Ok(ev) => {
+                if matches!(ev.kind, EventKind::Access(_)) {
+                    return;
+                }
+                for p in ev.paths {
+                    let _ = tx.send(p);
+                }
+            }
+            Err(e) => log::warn!("[file-watch] 监听事件错误: {}", e),
+        }
+    });
+
+    let (watcher, stop, join) = match watcher_result {
+        Ok(mut w) => match w.watch(&root_path, RecursiveMode::Recursive) {
+            Ok(()) => {
+                let db_w = db.clone();
+                let data_w = data_dir.clone();
+                let root_w = root_path.clone();
+                let app_w = app.clone();
+                let join = tauri::async_runtime::spawn(run_event_worker(
+                    app_w, db_w, data_w, root_id, root_w, rx,
+                ));
+                let _ = db.set_external_mount_status(root_id, "active");
+                log::info!("[file-watch] 已启动监听: {} (root={})", root_path.display(), root_id);
+                (Some(w), Arc::new(AtomicBool::new(false)), join)
+            }
+            Err(e) => {
+                log::warn!(
+                    "[file-watch] 监听失败，降级轮询: {} - {}",
+                    root_path.display(),
+                    e
+                );
+                let _ = db.set_external_mount_status(root_id, "partial");
+                let stop = Arc::new(AtomicBool::new(false));
+                let join = tauri::async_runtime::spawn(run_poll_worker(
+                    app.clone(),
+                    db.clone(),
+                    data_dir.clone(),
+                    root_id,
+                    root_path.clone(),
+                    stop.clone(),
+                ));
+                (None, stop, join)
+            }
+        },
+        Err(e) => {
+            log::warn!(
+                "[file-watch] 创建 watcher 失败，降级轮询: {} - {}",
+                root_path.display(),
+                e
+            );
+            let _ = db.set_external_mount_status(root_id, "partial");
+            let stop = Arc::new(AtomicBool::new(false));
+            let join = tauri::async_runtime::spawn(run_poll_worker(
+                app.clone(),
+                db.clone(),
+                data_dir.clone(),
+                root_id,
+                root_path.clone(),
+                stop.clone(),
+            ));
+            (None, stop, join)
+        }
+    };
+
+    if let Ok(mut map) = registry().lock() {
+        map.insert(
+            root_id,
+            WatchController {
+                stop,
+                _watcher: watcher,
+                join,
+            },
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "pomegranate-file-watch-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn collect_respects_ignore_rules_and_hidden() {
+        let root = temp_dir("collect");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+
+        std::fs::write(root.join("a.md"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        std::fs::write(root.join("c.pdf"), "c").unwrap(); // 支持类型（不实际抽取）
+        std::fs::write(root.join("d.xyz"), "x").unwrap(); // 不支持类型
+        std::fs::write(root.join("sub/e.md"), "e").unwrap();
+        std::fs::write(root.join("node_modules/f.md"), "f").unwrap();
+        std::fs::write(root.join(".hidden/g.md"), "g").unwrap();
+        std::fs::write(root.join("ignored.md"), "i").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.md\n").unwrap();
+        std::fs::write(root.join("vault_ignored.md"), "v").unwrap();
+        std::fs::write(root.join(".vaultignore"), "vault_ignored.md\n").unwrap();
+
+        let files = collect_indexable_files(&root);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| doc_indexer::relative_path(&root, p))
+            .collect();
+        assert!(names.contains(&"a.md".to_string()));
+        assert!(names.contains(&"b.txt".to_string()));
+        assert!(names.contains(&"sub/e.md".to_string()));
+        assert!(!names.contains(&"d.xyz".to_string()));
+        assert!(!names.iter().any(|n| n.starts_with("node_modules")));
+        assert!(!names.iter().any(|n| n.starts_with(".hidden")));
+        assert!(!names.contains(&"ignored.md".to_string()));
+        assert!(!names.contains(&"vault_ignored.md".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_ignore_checks_events() {
+        let root = temp_dir("ignore");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "secret.md\n").unwrap();
+
+        let ignore = RootIgnore::new(&root);
+        assert!(ignore.is_ignored(&root.join("secret.md")));
+        assert!(ignore.is_ignored(&root.join(".git/config")));
+        assert!(ignore.is_ignored(&root.join("node_modules/a.md")));
+        assert!(!ignore.is_ignored(&root.join("normal.md")));
+        assert!(ignore.is_ignored(&root.join("../outside.md")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_root_indexes_and_marks_missing() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("scan");
+        let app_data = temp_dir("app");
+        std::fs::write(root.join("a.md"), "# A\nalpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta text").unwrap();
+        std::fs::write(root.join("c.xyz"), "skip").unwrap();
+
+        let mut progress = Vec::new();
+        let report = scan_root(&db, &app_data, None, &root, false, |cur, total, _| {
+            progress.push((cur, total));
+        })
+        .unwrap();
+        assert_eq!(report.files, 2);
+        assert_eq!(report.indexed, 2);
+        assert_eq!(report.failed, 0);
+        assert_eq!(progress.last().copied(), Some((2, 2)));
+
+        // 再扫一次全部 skipped
+        let report2 = scan_root(&db, &app_data, None, &root, false, |_, _, _| {}).unwrap();
+        assert_eq!(report2.skipped, 2);
+        assert_eq!(report2.indexed, 0);
+
+        // 删除一个文件后对账 → missing
+        std::fs::remove_file(root.join("b.txt")).unwrap();
+        let report3 = scan_root(&db, &app_data, None, &root, false, |_, _, _| {}).unwrap();
+        assert_eq!(report3.missing, 1);
+        let docs = db.list_all_documents().unwrap();
+        let b = docs.iter().find(|d| d.rel_path == "b.txt").unwrap();
+        assert_eq!(b.status, "missing");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+}

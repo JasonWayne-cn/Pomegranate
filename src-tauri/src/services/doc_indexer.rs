@@ -1,0 +1,665 @@
+//! 外部文档索引内核（SAG 双轨索引内核）
+//!
+//! 单个文件的三级增量判定：
+//! 1. `mtime`、`size` 未变且 hash 相同 → 跳过；
+//! 2. hash 未变、仅 `mtime`/`size` 变 → 只更新元数据（touched）；
+//! 3. hash 变了 / 强制重建 → 重新读取正文、切块、重建 FTS。
+//!
+//! 正文唯一真相是磁盘文件：`notes.content` 不写入，`documents` 存元数据，
+//! `note_chunks` 只存定位，`chunk_fts` 只存倒排。
+
+use std::path::Path;
+
+use crate::database::Database;
+use crate::error::AppError;
+use crate::models::{DocumentRecord, NoteInput};
+use crate::services::chunker::Chunker;
+use crate::services::doc_conversion::{normalized_source_type, DocConversionService};
+use crate::services::hash::sha256_file_hex;
+use crate::services::import::read_file_mtime;
+
+/// 单文件索引结果
+#[derive(Debug, Clone)]
+pub struct IndexOutcome {
+    /// skipped / touched / indexed / updated
+    pub action: &'static str,
+    pub note_id: i64,
+    /// 本次重建的 chunk 数（skipped / touched 为 0）
+    pub chunks: usize,
+}
+
+pub struct DocIndexService;
+
+fn rel_path_of(root: &Path, file: &Path) -> String {
+    match file.strip_prefix(root) {
+        Ok(p) => p
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("/"),
+        Err(_) => file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// 计算文件相对根的 POSIX 路径（与 `documents.rel_path` 同口径）
+pub fn relative_path(root: &Path, file: &Path) -> String {
+    rel_path_of(root, file)
+}
+
+/// 是否为可索引的文档类型（文本类或受支持的二进制类型）
+pub fn is_indexable_path(file: &Path) -> bool {
+    let st = normalized_source_type("", file);
+    DocConversionService::is_text_type(&st) || DocConversionService::is_binary_type(&st)
+}
+
+fn file_stem_or_default(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未命名".to_string())
+}
+
+fn derive_title(file_path: &Path, source_type: &str, text: &str) -> String {
+    if DocConversionService::is_text_type(source_type) {
+        if let (Some(fm), _) = crate::services::markdown::parse_frontmatter(text) {
+            if let Some(t) = fm.title {
+                let t = t.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
+    file_stem_or_default(file_path)
+}
+
+fn sync_tags_and_links(db: &Database, note_id: i64, text: &str) {
+    let (fm, body) = crate::services::markdown::parse_frontmatter(text);
+    let mut tags: Vec<String> = fm.map(|f| f.tags).unwrap_or_default();
+    tags.extend(crate::services::import::extract_inline_hashtags(&body));
+    if let Err(e) = db.sync_note_tags(note_id, &tags) {
+        log::warn!("[indexer] 同步标签失败 note={}: {}", note_id, e);
+    }
+    if let Err(e) = db.rebuild_note_links_from_content(note_id, &body) {
+        log::warn!("[indexer] 重建双链失败 note={}: {}", note_id, e);
+    }
+}
+
+impl DocIndexService {
+    /// 索引一个外部文件（增量判定）。
+    ///
+    /// `root_id` 为文档所属根（外部挂载 / 内置托管根）；`root_path` 用于计算 `rel_path`。
+    /// `force = true` 时跳过增量判定，强制重切块、重建 FTS。
+    pub fn index_file(
+        db: &Database,
+        app_data_dir: &Path,
+        root_id: Option<i64>,
+        root_path: &Path,
+        file_path: &Path,
+        force: bool,
+    ) -> Result<IndexOutcome, AppError> {
+        let source_type = normalized_source_type("", file_path);
+        if !DocConversionService::is_text_type(&source_type)
+            && !DocConversionService::is_binary_type(&source_type)
+        {
+            return Err(AppError::Custom(format!(
+                "不支持的文档类型: {} ({})",
+                source_type,
+                file_path.display()
+            )));
+        }
+
+        let meta = std::fs::metadata(file_path)
+            .map_err(|e| AppError::Custom(format!("读取文件元数据失败 {}: {}", file_path.display(), e)))?;
+        let size = meta.len() as i64;
+        let mtime = read_file_mtime(file_path).unwrap_or(0);
+        let source_hash = sha256_file_hex(file_path)
+            .map_err(|e| AppError::Custom(format!("计算文件哈希失败 {}: {}", file_path.display(), e)))?;
+        let rel_path = rel_path_of(root_path, file_path);
+
+        let existing = db.find_document_by_root_rel(root_id, &rel_path)?;
+        if let Some(rec) = existing {
+            let unchanged_hash = rec.source_hash == source_hash && !force;
+            if unchanged_hash && rec.index_status == "ok" {
+                if rec.mtime == mtime && rec.size == size && rec.status == "ok" {
+                    return Ok(IndexOutcome {
+                        action: "skipped",
+                        note_id: rec.note_id,
+                        chunks: 0,
+                    });
+                }
+                db.touch_document_fingerprint(rec.note_id, mtime, size)?;
+                return Ok(IndexOutcome {
+                    action: "touched",
+                    note_id: rec.note_id,
+                    chunks: 0,
+                });
+            }
+
+            // hash 变了 / 强制重建 / 上次索引失败 → 重新索引
+            return Self::build_index(
+                db,
+                app_data_dir,
+                rec.note_id,
+                file_path,
+                &source_type,
+                &source_hash,
+                mtime,
+                size,
+                "updated",
+            );
+        }
+
+        // 新文档：创建 business note 行 + documents 元数据行
+        let title = file_stem_or_default(file_path);
+        let note = db.create_note(&NoteInput {
+            title: title.clone(),
+            content: String::new(),
+            folder_id: None,
+        })?;
+        db.mark_note_external(note.id)?;
+        db.upsert_document(&DocumentRecord {
+            note_id: note.id,
+            root_id,
+            rel_path,
+            source_path: file_path.to_string_lossy().to_string(),
+            source_type: source_type.clone(),
+            source_hash: source_hash.clone(),
+            mtime,
+            size,
+            status: "ok".into(),
+            index_status: "pending".into(),
+            index_error: None,
+            indexed_at: None,
+        })?;
+
+        Self::build_index(
+            db,
+            app_data_dir,
+            note.id,
+            file_path,
+            &source_type,
+            &source_hash,
+            mtime,
+            size,
+            "indexed",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_index(
+        db: &Database,
+        app_data_dir: &Path,
+        note_id: i64,
+        file_path: &Path,
+        source_type: &str,
+        source_hash: &str,
+        mtime: i64,
+        size: i64,
+        action: &'static str,
+    ) -> Result<IndexOutcome, AppError> {
+        let text = match DocConversionService::load_text(
+            db,
+            app_data_dir,
+            file_path,
+            source_type,
+            source_hash,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = db.set_document_index_status(note_id, "failed", Some(&e.to_string()));
+                return Err(e);
+            }
+        };
+
+        let title = derive_title(file_path, source_type, &text);
+        let chunks = Chunker::chunk(source_type, &text);
+        let chunk_count = chunks.len();
+
+        db.update_external_note_title(note_id, &title)?;
+        // 兼容字段：仅内置托管根（导入资料的副本）回填 legacy source_file_path，
+        // 避免永久删除文档时误删用户挂载目录里的原文件。
+        let is_builtin = db
+            .get_document(note_id)?
+            .and_then(|d| d.root_id)
+            .map(|rid| db.is_builtin_root(rid).unwrap_or(false))
+            .unwrap_or(false);
+        if is_builtin {
+            let _ = db.set_note_source_file_legacy(
+                note_id,
+                &file_path.to_string_lossy(),
+                source_type,
+            );
+        } else {
+            let _ = db.set_note_source_file_type(note_id, source_type);
+        }
+        sync_tags_and_links(db, note_id, &text);
+        db.replace_note_chunks(note_id, &title, &chunks)?;
+        db.update_document_fingerprint(note_id, source_hash, mtime, size)?;
+        db.mark_document_indexed(note_id)?;
+
+        Ok(IndexOutcome {
+            action,
+            note_id,
+            chunks: chunk_count,
+        })
+    }
+
+    /// 为内部笔记（正文在 `notes.content`）重建 chunk / FTS。
+    ///
+    /// - 外部文档（存在 `documents` 行）走 `index_file`，这里直接跳过；
+    /// - 加密笔记正文是占位符/密文，清掉旧 chunk 不索引；
+    /// - 返回切出的 chunk 数。
+    pub fn index_internal_note(db: &Database, note_id: i64) -> Result<usize, AppError> {
+        if db.get_document(note_id)?.is_some() {
+            return Ok(0);
+        }
+        let Some(note) = db.get_note(note_id)? else {
+            let _ = db.delete_note_chunks(note_id);
+            return Ok(0);
+        };
+        if note.is_encrypted {
+            let _ = db.delete_note_chunks(note_id);
+            return Ok(0);
+        }
+        let chunks = Chunker::chunk("md", &note.content);
+        let count = chunks.len();
+        db.replace_note_chunks(note_id, &note.title, &chunks)?;
+        Ok(count)
+    }
+
+    /// 全量重建所有内部笔记的 chunk（后台/手动触发）
+    pub fn rebuild_all_internal(
+        db: &Database,
+        on_progress: impl FnMut(usize, usize),
+    ) -> Result<usize, AppError> {
+        let ids = db.list_internal_note_ids()?;
+        Ok(Self::rebuild_internal_ids(db, &ids, on_progress))
+    }
+
+    /// 增量补齐未建 chunk 的非空内部笔记（启动后台自动执行）
+    pub fn rebuild_internal_missing(
+        db: &Database,
+        on_progress: impl FnMut(usize, usize),
+    ) -> Result<usize, AppError> {
+        let ids = db.list_internal_note_ids_without_chunks()?;
+        Ok(Self::rebuild_internal_ids(db, &ids, on_progress))
+    }
+
+    /// 逐篇重建内部 chunk：分批让出线程 + 记录耗时（大库后台重建不独占 CPU）
+    fn rebuild_internal_ids(
+        db: &Database,
+        ids: &[i64],
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> usize {
+        let total = ids.len();
+        let started = std::time::Instant::now();
+        let mut ok = 0usize;
+        const YIELD_EVERY: usize = 100;
+        for (i, id) in ids.iter().enumerate() {
+            on_progress(i + 1, total);
+            match Self::index_internal_note(db, *id) {
+                Ok(_) => ok += 1,
+                Err(e) => log::warn!("[indexer] 内部笔记 {} 切块失败: {}", id, e),
+            }
+            if (i + 1) % YIELD_EVERY == 0 {
+                std::thread::yield_now();
+            }
+        }
+        log::info!(
+            "[indexer] 内部笔记 chunk 重建完成: {}/{} 篇, 耗时 {}ms",
+            ok,
+            total,
+            started.elapsed().as_millis()
+        );
+        ok
+    }
+
+    /// 标记文件缺失（保留索引，状态置为 missing）。
+    pub fn mark_missing(
+        db: &Database,
+        root_id: Option<i64>,
+        rel_path: &str,
+    ) -> Result<Option<i64>, AppError> {
+        let Some(rec) = db.find_document_by_root_rel(root_id, rel_path)? else {
+            return Ok(None);
+        };
+        if rec.status != "missing" {
+            db.set_document_status(rec.note_id, "missing")?;
+        }
+        Ok(Some(rec.note_id))
+    }
+
+    /// 彻底移除外部文档（notes 删除级联清理 documents / chunks / FTS）。
+    pub fn remove_file(
+        db: &Database,
+        root_id: Option<i64>,
+        rel_path: &str,
+    ) -> Result<bool, AppError> {
+        let Some(rec) = db.find_document_by_root_rel(root_id, rel_path)? else {
+            return Ok(false);
+        };
+        db.delete_note(rec.note_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "pomegranate-doc-indexer-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn index_file_creates_external_doc_and_chunks() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("root");
+        let app_data = temp_dir("app");
+        let file = root.join("a.md");
+        std::fs::write(
+            &file,
+            "---\ntitle: 测试标题\n---\n# 第一章\nalpha 内容\n",
+        )
+        .unwrap();
+
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        assert_eq!(out.action, "indexed");
+        assert!(out.chunks >= 1);
+        let note_id = out.note_id;
+
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_eq!(rec.rel_path, "a.md");
+        assert_eq!(rec.source_type, "md");
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.index_status, "ok");
+        assert!(!rec.source_hash.is_empty());
+
+        {
+            let conn = db.conn_lock().unwrap();
+            let (title, content, kind): (String, String, String) = conn
+                .query_row(
+                    "SELECT title, content, kind FROM notes WHERE id = ?1",
+                    [note_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(title, "测试标题");
+            assert_eq!(content, "", "外部文档正文不落 notes.content");
+            assert_eq!(kind, "external");
+        }
+
+        assert!(db.count_note_chunks(note_id).unwrap() >= 1);
+        assert!(!db.search_chunk_ids("alpha", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn incremental_states_skipped_touched_updated() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("root");
+        let app_data = temp_dir("app");
+        let file = root.join("b.md");
+        std::fs::write(&file, "# T\nalpha\n").unwrap();
+
+        let out1 = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        assert_eq!(out1.action, "indexed");
+        let note_id = out1.note_id;
+
+        // 无变化 → skipped
+        let out2 = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        assert_eq!(out2.action, "skipped");
+
+        // 元数据被改（模拟 mtime 变化但 hash 相同）→ touched
+        db.touch_document_fingerprint(note_id, 0, 0).unwrap();
+        let out3 = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        assert_eq!(out3.action, "touched");
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_ne!(rec.mtime, 0, "touched 应回写真实 mtime");
+
+        // 内容变化 → updated，FTS 重建
+        std::fs::write(&file, "# T\nbeta\n").unwrap();
+        let out4 = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        assert_eq!(out4.action, "updated");
+        assert_eq!(out4.note_id, note_id);
+        assert!(db.search_chunk_ids("alpha", 10).unwrap().is_empty());
+        assert!(!db.search_chunk_ids("beta", 10).unwrap().is_empty());
+
+        // 强制重建
+        let out5 = DocIndexService::index_file(&db, &app_data, None, &root, &file, true).unwrap();
+        assert_eq!(out5.action, "updated");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn unsupported_and_missing_states() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("root");
+        let app_data = temp_dir("app");
+
+        let bad = root.join("x.xyz");
+        std::fs::write(&bad, "x").unwrap();
+        assert!(DocIndexService::index_file(&db, &app_data, None, &root, &bad, false).is_err());
+
+        let good = root.join("ok.txt");
+        std::fs::write(&good, "hello world").unwrap();
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &good, false).unwrap();
+        assert_eq!(out.action, "indexed");
+
+        let marked = DocIndexService::mark_missing(&db, None, "ok.txt").unwrap();
+        assert_eq!(marked, Some(out.note_id));
+        assert_eq!(
+            db.get_document(out.note_id).unwrap().unwrap().status,
+            "missing"
+        );
+
+        assert!(DocIndexService::remove_file(&db, None, "ok.txt").unwrap());
+        assert!(db.get_document(out.note_id).unwrap().is_none());
+        assert!(db.get_note(out.note_id).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn indexing_syncs_tags_and_wiki_links() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("tags");
+        let app_data = temp_dir("app");
+
+        // 链接目标文档需先存在
+        let target = db
+            .create_note(&NoteInput {
+                title: "目标文档".into(),
+                content: String::new(),
+                folder_id: None,
+            })
+            .unwrap();
+
+        let file = root.join("a.md");
+        std::fs::write(
+            &file,
+            "---\ntags: [项目, 学习]\n---\n# 标题\n正文 #标签一 参见 [[目标文档]]\n",
+        )
+        .unwrap();
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+
+        let tags = db.get_note_tags(out.note_id).unwrap();
+        let names: Vec<String> = tags.into_iter().map(|t| t.name).collect();
+        assert!(names.contains(&"项目".to_string()), "frontmatter tags: {:?}", names);
+        assert!(names.contains(&"学习".to_string()));
+        assert!(names.contains(&"标签一".to_string()), "inline hashtag: {:?}", names);
+
+        let conn = db.conn_lock().unwrap();
+        let link_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM note_links WHERE source_id = ?1 AND target_id = ?2",
+                [out.note_id, target.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link_count, 1, "应解析 [[目标文档]] 出链");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn internal_note_chunking_and_encrypted_skip() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("app");
+        let note = db
+            .create_note(&NoteInput {
+                title: "内部笔记".into(),
+                content: "# 标题\nalpha 内容\n".into(),
+                folder_id: None,
+            })
+            .unwrap();
+
+        let n = DocIndexService::index_internal_note(&db, note.id).unwrap();
+        assert!(n >= 1);
+        assert!(db.get_document(note.id).unwrap().is_none());
+        let hits = crate::services::chunk_search::ChunkSearchService::search(
+            &db,
+            &app_data,
+            "alpha",
+            Some(10),
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| h.note_id == note.id));
+
+        // 更新正文后重建：旧 token 消失、新 token 可检索
+        db.update_note(
+            note.id,
+            &NoteInput {
+                title: "内部笔记".into(),
+                content: "# 标题\nbeta 新内容\n".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        DocIndexService::index_internal_note(&db, note.id).unwrap();
+        assert!(db.search_chunk_ids("alpha", 10).unwrap().is_empty());
+        assert!(!db.search_chunk_ids("beta", 10).unwrap().is_empty());
+
+        // 加密笔记清空 chunk、不索引
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute("UPDATE notes SET is_encrypted = 1 WHERE id = ?1", [note.id])
+                .unwrap();
+        }
+        DocIndexService::index_internal_note(&db, note.id).unwrap();
+        assert_eq!(db.count_note_chunks(note.id).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn rebuild_internal_missing_only_touches_unchunked_non_empty() {
+        let db = Database::init(":memory:").unwrap();
+        let a = db
+            .create_note(&NoteInput {
+                title: "A".into(),
+                content: "alpha token".into(),
+                folder_id: None,
+            })
+            .unwrap();
+        DocIndexService::index_internal_note(&db, a.id).unwrap();
+        let b = db
+            .create_note(&NoteInput {
+                title: "B".into(),
+                content: "".into(),
+                folder_id: None,
+            })
+            .unwrap();
+        let c = db
+            .create_note(&NoteInput {
+                title: "C".into(),
+                content: "beta token".into(),
+                folder_id: None,
+            })
+            .unwrap();
+
+        let ok = DocIndexService::rebuild_internal_missing(&db, |_, _| {}).unwrap();
+        assert_eq!(ok, 1, "只应处理未建 chunk 的非空笔记");
+        assert!(db.count_note_chunks(a.id).unwrap() >= 1);
+        assert_eq!(db.count_note_chunks(b.id).unwrap(), 0);
+        assert!(db.count_note_chunks(c.id).unwrap() >= 1);
+    }
+
+    #[test]
+    fn rebuild_all_internal_chunks_and_note_service_hook() {
+        let db = Database::init(":memory:").unwrap();
+        let n1 = db
+            .create_note(&NoteInput {
+                title: "一".into(),
+                content: "firsttoken 内容".into(),
+                folder_id: None,
+            })
+            .unwrap();
+        let n2 = db
+            .create_note(&NoteInput {
+                title: "二".into(),
+                content: "secondtoken 内容".into(),
+                folder_id: None,
+            })
+            .unwrap();
+
+        let ok = DocIndexService::rebuild_all_internal(&db, |_, _| {}).unwrap();
+        assert_eq!(ok, 2);
+        assert!(db.count_note_chunks(n1.id).unwrap() >= 1);
+        assert!(db.count_note_chunks(n2.id).unwrap() >= 1);
+
+        // NoteService::create/update 自动维护 chunk
+        let note = crate::services::note::NoteService::create(
+            &db,
+            &NoteInput {
+                title: "服务笔记".into(),
+                content: "firsttoken 正文".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            db.count_note_chunks(note.id).unwrap() >= 1,
+            "NoteService::create 应同步内部笔记 chunk"
+        );
+
+        crate::services::note::NoteService::update(
+            &db,
+            note.id,
+            &NoteInput {
+                title: "服务笔记".into(),
+                content: "thirdtoken 正文".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        let hits = db.search_chunk_ids("thirdtoken", 50).unwrap();
+        assert!(!hits.is_empty());
+        let chunks = db.list_note_chunks(note.id).unwrap();
+        assert!(chunks
+            .iter()
+            .all(|c| !c.content_hash.is_empty()));
+    }
+}

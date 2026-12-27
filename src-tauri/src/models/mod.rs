@@ -1,4 +1,5 @@
 pub mod ai_provider;
+pub mod document;
 pub mod extension;
 pub mod ppt_template;
 pub mod research;
@@ -8,6 +9,9 @@ pub mod web_search;
 // 将常用 Provider 类型提升到 models 层，方便 commands 层直接 use
 pub use ai_provider::{
     ActiveProviderInfo, AiCapabilities, AiProviderConfig, AiProviderMetadata, SwitchProviderInput,
+};
+pub use document::{
+    ChunkInput, ChunkLocator, ConversionRecord, DocumentChunk, DocumentRecord, SourceFingerprint,
 };
 pub mod session;
 

@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 111;
+pub const SCHEMA_VERSION: i32 = 112;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -148,6 +148,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             108 => migrate_v108_to_v109(conn)?,
             109 => migrate_v109_to_v110(conn)?,
             110 => migrate_v110_to_v111(conn)?,
+            111 => migrate_v111_to_v112(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4604,6 +4605,120 @@ fn migrate_v110_to_v111(conn: &Connection) -> Result<(), AppError> {
     )?;
 
     set_version(conn, 111)?;
+    Ok(())
+}
+
+/// v111 -> v112：SAG 双轨文档索引内核（见 docs/plans/2026-12-26-sag-wiki-reimplementation.md）
+///
+/// - 磁盘文件是外部文档的唯一真相；SQLite 只存元数据、定位与可重建索引。
+/// - `notes.kind` 区分 internal / external（正文仅 internal 落 `notes.content`）。
+/// - `documents`：1:1 关联 notes 的外部文档元数据（路径身份 + hash/mtime/size + 状态）。
+/// - `note_chunks`：只存定位与内容指纹，不存正文。
+/// - `chunk_fts`：contentless FTS5，只存倒排；rowid 对齐 `note_chunks.id`。
+/// - `conversions`：二进制转换产物路径映射（产物落盘 `.converted/`）。
+/// - `chunk_embeddings`：chunk 级向量（派生层，不存文本副本）。
+/// - `external_mounts` 增加 `builtin`（内置托管根）与 `status`（active / partial / error）。
+///
+/// 旧外部数据不做迁移：索引可完全从磁盘重建。
+fn migrate_v111_to_v112(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v111 -> v112 (SAG 双轨文档索引内核)");
+
+    let note_cols = list_columns(conn, "notes")?;
+    if !note_cols.iter().any(|c| c == "kind") {
+        conn.execute_batch("ALTER TABLE notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'internal';")?;
+        // 轻量回填：已有外部影子行标记为 external（不是数据迁移，只是标签对齐）
+        conn.execute_batch(
+            "UPDATE notes SET kind = 'external' WHERE storage_kind = 'external';",
+        )?;
+    }
+
+    let mount_cols = list_columns(conn, "external_mounts")?;
+    if !mount_cols.iter().any(|c| c == "builtin") {
+        conn.execute_batch(
+            "ALTER TABLE external_mounts ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    if !mount_cols.iter().any(|c| c == "status") {
+        conn.execute_batch(
+            "ALTER TABLE external_mounts ADD COLUMN status TEXT NOT NULL DEFAULT 'active';",
+        )?;
+    }
+
+    conn.execute_batch(
+        "
+        -- 外部文档元数据：1:1 关联 notes（notes 保留业务字段与内部笔记正文）
+        CREATE TABLE IF NOT EXISTS documents (
+            note_id       INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
+            root_id       INTEGER REFERENCES external_mounts(id) ON DELETE CASCADE,
+            rel_path      TEXT NOT NULL,
+            source_path   TEXT NOT NULL,
+            source_type   TEXT NOT NULL,
+            source_hash   TEXT NOT NULL,
+            mtime         INTEGER NOT NULL DEFAULT 0,
+            size          INTEGER NOT NULL DEFAULT 0,
+            status        TEXT NOT NULL DEFAULT 'ok',
+            index_status  TEXT NOT NULL DEFAULT 'pending',
+            index_error   TEXT,
+            indexed_at    TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_root_rel
+            ON documents(root_id, rel_path);
+        CREATE INDEX IF NOT EXISTS idx_documents_source_path
+            ON documents(source_path);
+        CREATE INDEX IF NOT EXISTS idx_documents_source_hash
+            ON documents(source_hash);
+
+        -- 统一 chunk 表：只存定位与指纹，不存正文
+        CREATE TABLE IF NOT EXISTS note_chunks (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            note_id      INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            chunk_index  INTEGER NOT NULL,
+            source_type  TEXT NOT NULL,
+            heading      TEXT NOT NULL DEFAULT '',
+            locator      TEXT NOT NULL,
+            start_line   INTEGER,
+            end_line     INTEGER,
+            content_hash TEXT NOT NULL,
+            UNIQUE(note_id, chunk_index)
+        );
+        CREATE INDEX IF NOT EXISTS idx_note_chunks_note ON note_chunks(note_id);
+
+        -- contentless FTS5：只存倒排，rowid 对齐 note_chunks.id
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
+            title, heading, body,
+            content='', contentless_delete=1
+        );
+
+        -- note_chunks 级联删除（notes 删除 / 文档清理）时同步清理 FTS 行
+        CREATE TRIGGER IF NOT EXISTS note_chunks_fts_delete AFTER DELETE ON note_chunks BEGIN
+            DELETE FROM chunk_fts WHERE rowid = old.id;
+        END;
+
+        -- 二进制转换产物映射（产物落盘 .converted/，正文不镜像进 SQLite）
+        CREATE TABLE IF NOT EXISTS conversions (
+            source       TEXT NOT NULL,
+            source_hash  TEXT NOT NULL,
+            output       TEXT NOT NULL,
+            output_hash  TEXT NOT NULL,
+            valid        INTEGER NOT NULL DEFAULT 1,
+            mtime        INTEGER NOT NULL DEFAULT 0,
+            size         INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source, source_hash)
+        );
+
+        -- chunk 级向量（纯向量，不存文本，可清空重建）
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
+            chunk_id   INTEGER NOT NULL REFERENCES note_chunks(id) ON DELETE CASCADE,
+            model      TEXT NOT NULL,
+            dim        INTEGER NOT NULL,
+            vector     BLOB NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+            PRIMARY KEY (chunk_id, model)
+        );
+        ",
+    )?;
+
+    set_version(conn, 112)?;
     Ok(())
 }
 

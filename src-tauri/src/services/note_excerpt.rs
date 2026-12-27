@@ -51,7 +51,10 @@ pub fn for_notes(db: &Database, note_ids: &[i64]) -> Result<Vec<NoteExcerpt>, Ap
                         // search_text 存的正是画布上的文字，正好拿来当摘要
                         db.get_note_search_text(id)?.unwrap_or_default()
                     } else {
-                        to_plain_text(&note.content)
+                        // 统一读取：内部笔记取 notes.content，外部文档读磁盘/转换产物
+                        let full = crate::services::doc_text::DocTextService::full_text_anywhere(db, id)
+                            .unwrap_or_else(|_| note.content.clone());
+                        to_plain_text(&full)
                     };
                     NoteExcerpt {
                         note_id: id,

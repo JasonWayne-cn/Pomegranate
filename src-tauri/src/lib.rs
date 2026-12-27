@@ -809,6 +809,9 @@ pub fn run() {
             // 启动文档向量增量索引队列（后台防抖，不阻塞 IPC）
             services::index_queue::init(state.db.clone());
 
+            // SAG 统一文本读取：注入 data_dir（AI / 上下文等外围业务读取外部文档用）
+            services::doc_text::DocTextService::init_data_dir(&state.data_dir);
+
             app.manage(state);
 
             // 桌面端更新状态：检查 / 下载 / 验签 / 安装全在 Rust，前端只订阅事件显示
@@ -1044,6 +1047,48 @@ pub fn run() {
                 let app_handle_mount = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     services::mount::run_mount_watch_loop(app_handle_mount).await;
+                });
+            }
+
+            // SAG 双轨索引：启动后后台补齐内部笔记 chunk（首次升级 / 历史数据）
+            {
+                let app_handle_chunks = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(state) =
+                        app_handle_chunks.try_state::<crate::state::AppState>()
+                    {
+                        if matches!(
+                            state.db.has_internal_notes_without_chunks(),
+                            Ok(true)
+                        ) {
+                            log::info!("[indexer] 检测到内部笔记缺少 chunk，开始后台重建");
+                            let emit_app = app_handle_chunks.clone();
+                            match crate::services::doc_indexer::DocIndexService::rebuild_internal_missing(
+                                &state.db,
+                                |current, total| {
+                                    // 节流：每 50 篇或最后一篇上报一次进度
+                                    if current == total || current % 50 == 0 {
+                                        let _ = emit_app.emit(
+                                            "fs:progress",
+                                            serde_json::json!({
+                                                "root": null,
+                                                "current": current,
+                                                "total": total,
+                                                "file": "internal-notes",
+                                            }),
+                                        );
+                                    }
+                                },
+                            ) {
+                                Ok(n) => {
+                                    log::info!("[indexer] 内部笔记 chunk 后台重建完成: {}", n)
+                                }
+                                Err(e) => {
+                                    log::warn!("[indexer] 内部笔记 chunk 后台重建失败: {}", e)
+                                }
+                            }
+                        }
+                    }
                 });
             }
 
@@ -1637,6 +1682,15 @@ pub fn run() {
             commands::mount::mount_note_status,
             commands::mount::mount_reextract,
             commands::mount::mount_refresh_path,
+            // SAG 双轨文档索引内核
+            commands::fs::fs_watch_start,
+            commands::fs::fs_watch_stop,
+            commands::fs::fs_scan_root,
+            commands::fs::fs_get_document,
+            commands::fs::fs_list_documents,
+            commands::fs::fs_search_chunks,
+            commands::fs::fs_import_external,
+            commands::fs::fs_rebuild_internal_chunks,
             // 可选组件（OCR / PPT 扩展 / 3D 查看器 / 白板字体 / 助研插件）
             #[cfg(desktop)]
             commands::component::component_list,

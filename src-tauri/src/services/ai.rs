@@ -550,10 +550,13 @@ fn build_attached_notes_context(db: &Database, note_ids: &[i64], model: &AiModel
     let notes: Vec<(String, String)> = note_ids
         .iter()
         .filter_map(|id| {
-            db.get_note(*id)
-                .ok()
-                .flatten()
-                .map(|n| (n.title, strip_html(&n.content)))
+            db.get_note(*id).ok().flatten().map(|n| {
+                // 统一文本读取：内部笔记 notes.content / 外部文档磁盘或转换产物
+                let full =
+                    crate::services::doc_text::DocTextService::full_text_anywhere(db, *id)
+                        .unwrap_or_else(|_| n.content.clone());
+                (n.title, strip_html(&full))
+            })
         })
         .collect();
     if notes.is_empty() {
@@ -1560,7 +1563,11 @@ impl AiService {
                         break;
                     }
 
-                    let plain = strip_html(content);
+                    // 统一文本读取：覆盖外部文档（notes.content 里没有正文镜像）
+                    let full =
+                        crate::services::doc_text::DocTextService::full_text_anywhere(db, *id)
+                            .unwrap_or_else(|_| content.clone());
+                    let plain = strip_html(&full);
                     let plain_chars = plain.chars().count();
                     let single_max = SINGLE_NOTE_HARD_CAP.min(remaining);
 
@@ -1786,6 +1793,31 @@ impl AiService {
                     },
                     Err(e) => log::warn!("[RAG] embedding 失败: {}，回退关键词", e),
                 }
+            }
+        }
+        // 关键词 RAG：优先统一 chunk 检索（覆盖内外部文档），失败/无命中回退旧检索
+        let filters = scope_ids.map(|ids| crate::models::SearchFilters {
+            folder_ids: Some(ids.to_vec()),
+            ..Default::default()
+        });
+        let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        if let Ok(hits) = crate::services::search::SearchService::search_filtered_unified(
+            db,
+            data_dir,
+            query,
+            Some(top_n.max(15)),
+            filters,
+        ) {
+            if !hits.is_empty() {
+                let mut out = Vec::with_capacity(top_n);
+                for h in hits.into_iter().take(top_n) {
+                    let content =
+                        crate::services::doc_text::DocTextService::full_text_anywhere(db, h.id)
+                            .unwrap_or(h.snippet);
+                    out.push((h.id, h.title, content));
+                }
+                return Ok(out);
             }
         }
         db.search_notes_for_rag(query, top_n, scope_ids)

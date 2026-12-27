@@ -1276,11 +1276,14 @@ pub async fn generate_diagram(
     if note.is_encrypted {
         return Err(AppError::Custom("加密文档不支持生成框图".into()));
     }
-    if note.content.trim().is_empty() {
+    // 统一文本读取：外部文档从磁盘/转换产物读正文
+    let content = crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+        .unwrap_or_else(|_| note.content.clone());
+    if content.trim().is_empty() {
         return Err(AppError::Custom("文档内容为空，无法生成框图".into()));
     }
 
-    let rules = analyze_content(&note.content, &note.note_type, note.is_encrypted);
+    let rules = analyze_content(&content, &note.note_type, note.is_encrypted);
     let chosen = diagram_type
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1295,7 +1298,7 @@ pub async fn generate_diagram(
         } else {
             4_000
         };
-        let content_for_prompt = truncate_to_char_boundary(&note.content, max_chars);
+        let content_for_prompt = truncate_to_char_boundary(&content, max_chars);
         let mut prompt = build_generate_prompt(&note.title, content_for_prompt, &chosen);
         if attempt > 0 {
             prompt.push_str(
