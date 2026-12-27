@@ -1425,12 +1425,140 @@ impl MountService {
         Ok(content)
     }
 
+    /// M2：进程级 data_dir（二进制转换产物目录），运行时由 lib.rs 注入；
+    /// 未注入时（单测/文本类）退化为空路径（文本类不依赖）。
+    fn doc_data_dir() -> PathBuf {
+        crate::services::doc_text::DocTextService::global_data_dir()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default()
+    }
+
+    /// M2：由 documents 记录解析所属挂载根路径（相对路径/转换用）
+    fn doc_root_path(db: &Database, rec: &crate::models::DocumentRecord) -> PathBuf {
+        if let Some(rid) = rec.root_id {
+            if let Ok(Some(mount)) = db.get_external_mount_by_id(rid) {
+                return PathBuf::from(mount.root_path);
+            }
+        }
+        Path::new(&rec.source_path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default()
+    }
+
+    /// M2：`user_edited` 判定——缓存 hash（正文镜像 hash 或缓存的 content_hash）
+    /// 与 `documents.source_hash` 不一致即视为缓存偏离磁盘源。
+    fn document_user_edited(db: &Database, note_id: i64, source_hash: &str) -> bool {
+        let content = db
+            .get_note(note_id)
+            .ok()
+            .flatten()
+            .map(|n| n.content)
+            .unwrap_or_default();
+        if !content.trim().is_empty() {
+            return sha256_hex(&content) != source_hash;
+        }
+        let cached = db
+            .get_note_cached_hash(note_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // 空正文的占位 hash（create_note 写入）不视为有效缓存
+        if cached.is_empty() || cached == sha256_hex("") {
+            return false;
+        }
+        cached != source_hash
+    }
+
+    /// M2：documents 模型下打开外部文档（正文经 DocTextService 读磁盘/转换产物）
+    fn open_document_note(
+        db: &Database,
+        rec: &crate::models::DocumentRecord,
+    ) -> Result<MountOpenResult, AppError> {
+        let note_id = rec.note_id;
+        let mount = rec
+            .root_id
+            .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
+        let read_only = mount.as_ref().map(|m| m.read_only).unwrap_or(false);
+        let path = Path::new(&rec.source_path);
+
+        if !path.is_file() {
+            let cached = db
+                .get_note(note_id)?
+                .map(|n| n.content)
+                .unwrap_or_default();
+            return Ok(MountOpenResult {
+                note_id,
+                content: cached,
+                rel_path: rec.rel_path.clone(),
+                read_only,
+                missing: true,
+                stale: rec.index_status == "failed",
+                user_edited: Self::document_user_edited(db, note_id, &rec.source_hash),
+                status: Some("missing".into()),
+                error: rec.index_error.clone(),
+                source_type: Some(rec.source_type.clone()),
+            });
+        }
+
+        let source_mtime = read_file_mtime(path).unwrap_or(0);
+        let source_size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+        if source_mtime != rec.mtime || source_size != rec.size {
+            // 磁盘已变化：增量重建索引（同步 documents 指纹与转换产物）
+            let root_path = Self::doc_root_path(db, rec);
+            let data_dir = Self::doc_data_dir();
+            let _ = super::doc_indexer::DocIndexService::index_file(
+                db,
+                &data_dir,
+                rec.root_id,
+                &root_path,
+                path,
+                false,
+            );
+        }
+
+        let rec_now = db.get_document(note_id)?.unwrap_or_else(|| rec.clone());
+        let content = match crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+        {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("[mount] 读取外部文档正文失败 note={}: {}", note_id, e);
+                db.get_note(note_id)?.map(|n| n.content).unwrap_or_default()
+            }
+        };
+        let missing = rec_now.status == "missing";
+        let failed = rec_now.index_status == "failed";
+        let status = if missing {
+            Some("missing".to_string())
+        } else if failed {
+            Some("failed".to_string())
+        } else {
+            Some("ok".to_string())
+        };
+        Ok(MountOpenResult {
+            note_id,
+            content,
+            rel_path: rec_now.rel_path.clone(),
+            read_only,
+            missing,
+            stale: missing || failed,
+            user_edited: Self::document_user_edited(db, note_id, &rec_now.source_hash),
+            status,
+            error: rec_now.index_error.clone(),
+            source_type: Some(rec_now.source_type.clone()),
+        })
+    }
+
     /// 打开外部文件：读磁盘最新内容并同步影子缓存。
     ///
     /// - 原文件未变：直接返回缓存
     /// - 原文件变了 + 影子文档未编辑：自动重新抽取
     /// - 原文件变了 + 影子文档已编辑：标记 stale，保留本地编辑
     pub fn open_note(db: &Database, note_id: i64) -> Result<MountOpenResult, AppError> {
+        // M2：新模型 documents 优先，正文经 DocTextService 现读
+        if let Some(rec) = db.get_document(note_id)? {
+            return Self::open_document_note(db, &rec);
+        }
         let meta = db
             .get_external_note_meta(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
@@ -1540,6 +1668,54 @@ impl MountService {
 
     /// 查询影子文档是否落后于原文件
     pub fn note_status(db: &Database, note_id: i64) -> Result<MountNoteStatus, AppError> {
+        // M2：documents 模型优先，stale 对比磁盘 mtime/size，user_edited 对比缓存 hash
+        if let Some(rec) = db.get_document(note_id)? {
+            let mount = rec
+                .root_id
+                .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
+            let read_only = mount.as_ref().map(|m| m.read_only).unwrap_or(false);
+            let path = Path::new(&rec.source_path);
+            let exists = path.is_file();
+            let source_mtime = if exists {
+                read_file_mtime(path).unwrap_or(0)
+            } else {
+                0
+            };
+            let source_size = if exists {
+                std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+            } else {
+                0
+            };
+            let failed = rec.index_status == "failed";
+            let stale = rec.status == "missing"
+                || !exists
+                || failed
+                || source_mtime != rec.mtime
+                || source_size != rec.size;
+            let user_edited = Self::document_user_edited(db, note_id, &rec.source_hash);
+            let ext = ext_lower(Path::new(&rec.source_path));
+            let status = if !exists || rec.status == "missing" {
+                "missing"
+            } else if failed {
+                "failed"
+            } else {
+                "ok"
+            };
+            return Ok(MountNoteStatus {
+                note_id,
+                external: true,
+                read_only,
+                stale,
+                user_edited,
+                status: Some(status.to_string()),
+                error: rec.index_error.clone(),
+                source_type: Some(rec.source_type.clone()),
+                source_ext: if ext.is_empty() { None } else { Some(ext) },
+                indexed_at: rec.indexed_at.clone(),
+                source_mtime,
+                indexed_mtime: Some(rec.mtime),
+            });
+        }
         let Some(meta) = db.get_external_note_meta(note_id)? else {
             return Ok(MountNoteStatus {
                 note_id,
@@ -1595,6 +1771,44 @@ impl MountService {
 
     /// 强制重新抽取（会覆盖影子文档的本地编辑）
     pub fn reextract(db: &Database, note_id: i64) -> Result<MountOpenResult, AppError> {
+        if let Some(rec) = db.get_document(note_id)? {
+            let path = Path::new(&rec.source_path);
+            if !path.is_file() {
+                return Err(AppError::NotFound(format!(
+                    "源文件不存在: {}",
+                    rec.source_path
+                )));
+            }
+            let root_path = Self::doc_root_path(db, &rec);
+            let data_dir = Self::doc_data_dir();
+            super::doc_indexer::DocIndexService::index_file(
+                db,
+                &data_dir,
+                rec.root_id,
+                &root_path,
+                path,
+                true,
+            )?;
+            let rec2 = db.get_document(note_id)?.unwrap_or(rec);
+            let content =
+                crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+                    .unwrap_or_default();
+            let mount = rec2
+                .root_id
+                .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
+            return Ok(MountOpenResult {
+                note_id,
+                content,
+                rel_path: rec2.rel_path.clone(),
+                read_only: mount.as_ref().map(|m| m.read_only).unwrap_or(false),
+                missing: false,
+                stale: false,
+                user_edited: false,
+                status: Some("ok".into()),
+                error: None,
+                source_type: Some(rec2.source_type.clone()),
+            });
+        }
         let meta = db
             .get_external_note_meta(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
@@ -1622,12 +1836,99 @@ impl MountService {
         })
     }
 
+    /// 原子写文件：同目录临时文件 + rename，避免写一半破坏原文件
+    fn write_file_atomic(path: &Path, content: &str) -> Result<(), AppError> {
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let file_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "doc".to_string());
+        let tmp = parent.join(format!(".{}.tmp-{}", file_name, uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, content.as_bytes())?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// M2：documents 模型下保存外部文档——写盘 + 更新 documents 指纹 + 重建 chunks，
+    /// 不再把正文镜像进 `notes.content`；标签/双链仍按 frontmatter 刷新。
+    fn save_document_note(
+        db: &Database,
+        rec: &crate::models::DocumentRecord,
+        content: &str,
+    ) -> Result<MountSaveResult, AppError> {
+        if !super::doc_conversion::DocConversionService::is_text_type(&rec.source_type) {
+            return Err(AppError::InvalidInput(
+                "PDF / Word / Excel 影子文档不能写回原文件；编辑仅保存在数据库".into(),
+            ));
+        }
+        let mount = rec
+            .root_id
+            .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
+        if mount.as_ref().map(|m| m.read_only).unwrap_or(false) {
+            return Err(AppError::InvalidInput(
+                "该挂载点为只读，不能保存到原文件".into(),
+            ));
+        }
+        if rec.status == "missing" {
+            return Err(AppError::NotFound("源文件已缺失，无法保存".into()));
+        }
+        let path = Path::new(&rec.source_path);
+        if !path.is_file() {
+            return Err(AppError::NotFound(format!(
+                "源文件不存在: {}",
+                rec.source_path
+            )));
+        }
+
+        // 写前冲突检测：磁盘内容 hash 与 documents.source_hash 不一致 → 外部已改
+        let disk_hash = sha256_file_hex(path)
+            .map_err(|e| AppError::Custom(format!("计算文件哈希失败: {}", e)))?;
+        if !rec.source_hash.is_empty() && disk_hash != rec.source_hash {
+            return Err(AppError::InvalidInput(
+                "外部文件已被其他程序修改，请重新打开确认后再保存".into(),
+            ));
+        }
+
+        Self::write_file_atomic(path, content)?;
+        let mtime = read_file_mtime(path).unwrap_or(0);
+        let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+        let hash = sha256_hex(content);
+
+        db.update_document_fingerprint(rec.note_id, &hash, mtime, size)?;
+        db.mark_document_indexed(rec.note_id)?;
+        db.sync_external_note_hash(rec.note_id, &hash)?;
+        let _ = db.set_writeback_mtime(rec.note_id, mtime);
+
+        let title = db
+            .get_note(rec.note_id)?
+            .map(|n| n.title)
+            .unwrap_or_default();
+        let chunks = super::chunker::Chunker::chunk(&rec.source_type, content);
+        db.replace_note_chunks(rec.note_id, &title, &chunks)?;
+
+        let (fm, body) = parse_frontmatter(content);
+        Self::refresh_tags_and_links(db, rec.note_id, fm.as_ref().map(|f| f.tags.clone()), &body);
+
+        Ok(MountSaveResult {
+            note_id: rec.note_id,
+            mtime,
+            size,
+            hash,
+        })
+    }
+
     /// 保存外部文件：只允许文本类（二进制文档不写回）
     pub fn save_note(
         db: &Database,
         note_id: i64,
         content: &str,
     ) -> Result<MountSaveResult, AppError> {
+        if let Some(rec) = db.get_document(note_id)? {
+            return Self::save_document_note(db, &rec, content);
+        }
         let meta = db
             .get_external_note_meta(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
@@ -1751,17 +2052,30 @@ impl MountService {
         let mtime = read_file_mtime(path).unwrap_or(0);
         let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
         let hash = sha256_hex(&updated);
-        db.update_external_note_cache(
-            note_id,
-            &updated,
-            &hash,
-            &hash,
-            &hash,
-            mtime,
-            size,
-            Some("ok"),
-            None,
-        )?;
+        if db.get_document(note_id)?.is_some() {
+            // M2：documents 模型不写正文镜像，只更新指纹并重建 chunks
+            db.update_document_fingerprint(note_id, &hash, mtime, size)?;
+            db.mark_document_indexed(note_id)?;
+            db.sync_external_note_hash(note_id, &hash)?;
+            let title = db
+                .get_note(note_id)?
+                .map(|n| n.title)
+                .unwrap_or_default();
+            let chunks = super::chunker::Chunker::chunk("md", &updated);
+            let _ = db.replace_note_chunks(note_id, &title, &chunks);
+        } else {
+            db.update_external_note_cache(
+                note_id,
+                &updated,
+                &hash,
+                &hash,
+                &hash,
+                mtime,
+                size,
+                Some("ok"),
+                None,
+            )?;
+        }
         let _ = db.set_writeback_mtime(note_id, mtime);
         Ok(())
     }
@@ -1772,6 +2086,14 @@ impl MountService {
     /// 这里按「挂载根 + 相对路径」定位影子文档并强制重抽；路径不在任何挂载内时返回 `Ok(None)`。
     pub fn refresh_path(db: &Database, path: &str) -> Result<Option<i64>, AppError> {
         let target = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        // M2：documents 模型优先按绝对路径命中并强制重建
+        let target_str = target.to_string_lossy().to_string();
+        for candidate in [path, target_str.as_str()] {
+            if let Some(rec) = db.find_document_by_path(candidate)? {
+                Self::reextract(db, rec.note_id)?;
+                return Ok(Some(rec.note_id));
+            }
+        }
         for mount in db.list_external_mounts()? {
             let root = std::fs::canonicalize(&mount.root_path)
                 .unwrap_or_else(|_| PathBuf::from(&mount.root_path));
@@ -2063,6 +2385,131 @@ mod tests {
         let docs = db.list_documents_by_root(mount.id).unwrap();
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].rel_path, "keep/a.md");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    fn setup_document_mount(
+        db: &Database,
+        root: &Path,
+        app_data: &Path,
+        file_name: &str,
+        content: &str,
+    ) -> (ExternalMount, i64) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::create_dir_all(app_data).unwrap();
+        std::fs::write(root.join(file_name), content).unwrap();
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "文档挂载".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        MountService::reconcile_mount_index(db, app_data, &mount).unwrap();
+        let rec = db
+            .find_document_by_root_rel(Some(mount.id), file_name)
+            .unwrap()
+            .unwrap();
+        (mount, rec.note_id)
+    }
+
+    /// M2：保存外部文档写盘 + 更新 documents 指纹 + 重建 chunks，不写 notes.content 镜像
+    #[test]
+    fn document_save_updates_fingerprint_chunks_without_content_mirror() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_doc_save_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_doc_save_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (_mount, note_id) =
+            setup_document_mount(&db, &root, &app_data, "a.md", "# 旧\noldtoken 内容\n");
+
+        let new_content = "# 新\nnewtoken 内容\n";
+        let res = MountService::save_note(&db, note_id, new_content).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.md")).unwrap(),
+            new_content,
+            "应写盘"
+        );
+        let expected_hash = sha256_hex(new_content);
+        assert_eq!(res.hash, expected_hash);
+
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_eq!(rec.source_hash, expected_hash, "documents 指纹应更新");
+        assert_eq!(rec.size, res.size as i64);
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.index_status, "ok");
+
+        assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+        assert!(
+            db.search_chunk_ids("oldtoken", 10).unwrap().is_empty(),
+            "chunk_fts 应重建"
+        );
+
+        let note = db.get_note(note_id).unwrap().unwrap();
+        assert_eq!(note.content, "", "不再写 notes.content 镜像");
+        let cached: String = {
+            let conn = db.conn_lock().unwrap();
+            conn.query_row(
+                "SELECT COALESCE(content_hash, '') FROM notes WHERE id = ?1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(cached, expected_hash, "cached hash 应与 documents.source_hash 同步");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M2：读路径经 DocTextService 读磁盘；磁盘变更后 note_status 判 stale，open_note 刷新后恢复
+    #[test]
+    fn open_note_reads_disk_content_and_refreshes_changed_source() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_doc_open_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_doc_open_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (_mount, note_id) =
+            setup_document_mount(&db, &root, &app_data, "open.md", "# 旧\noldtoken\n");
+
+        // 外部程序修改磁盘文件
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(root.join("open.md"), "# 新\nnewtoken 外部修改\n").unwrap();
+
+        let st = MountService::note_status(&db, note_id).unwrap();
+        assert!(st.external);
+        assert!(st.stale, "磁盘 mtime/size 变化应判 stale");
+
+        let opened = MountService::open_note(&db, note_id).unwrap();
+        assert!(
+            opened.content.contains("newtoken"),
+            "open_note 应读取磁盘最新内容: {}",
+            opened.content
+        );
+        assert!(!opened.stale && opened.status.as_deref() == Some("ok"));
+        assert!(!opened.missing);
+
+        // open_note 触发增量重建后索引同步
+        let st2 = MountService::note_status(&db, note_id).unwrap();
+        assert!(!st2.stale, "刷新后应恢复同步");
+        assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);

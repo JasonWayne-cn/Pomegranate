@@ -175,6 +175,10 @@ impl DocIndexService {
             db.mark_note_external(note.id)?;
             note.id
         };
+        if let Some(rid) = root_id {
+            // 双写：回填 legacy 挂载身份列，旧挂载扫描/文件树可定位同一行
+            let _ = db.set_note_mount_identity(note_id, rid, &rel_path);
+        }
         db.upsert_document(&DocumentRecord {
             note_id,
             root_id,

@@ -291,6 +291,48 @@ impl Database {
         Ok(())
     }
 
+    /// M1 双写：为新 external 文档回填 legacy 挂载身份列（mount_id + ext_rel_path），
+    /// 使旧挂载文件树 / 扫描能定位到同一行，不产生重复影子文档。
+    pub fn set_note_mount_identity(
+        &self,
+        note_id: i64,
+        mount_id: i64,
+        rel_path: &str,
+    ) -> Result<(), AppError> {
+        let conn = self.conn_lock()?;
+        conn.execute(
+            "UPDATE notes SET mount_id = ?2, ext_rel_path = ?3, storage_kind = 'external' WHERE id = ?1",
+            params![note_id, mount_id, rel_path],
+        )?;
+        Ok(())
+    }
+
+    /// 读取笔记缓存的正文指纹 `notes.content_hash`
+    pub fn get_note_cached_hash(&self, note_id: i64) -> Result<Option<String>, AppError> {
+        let conn = self.conn_lock()?;
+        let h = conn
+            .query_row(
+                "SELECT content_hash FROM notes WHERE id = ?1",
+                [note_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(h.flatten())
+    }
+
+    /// 外部文档写盘后同步 cached hash 并清空正文镜像（不再写 notes.content）
+    pub fn sync_external_note_hash(&self, note_id: i64, hash: &str) -> Result<(), AppError> {
+        let conn = self.conn_lock()?;
+        conn.execute(
+            "UPDATE notes
+                SET content = '', content_hash = ?2,
+                    updated_at = datetime('now','localtime')
+              WHERE id = ?1",
+            params![note_id, hash],
+        )?;
+        Ok(())
+    }
+
     /// 更新外部文档的标题（保持 title_normalized 与 links 解析一致）
     pub fn update_external_note_title(&self, note_id: i64, title: &str) -> Result<(), AppError> {
         let normalized = crate::database::links::normalize_title(title);

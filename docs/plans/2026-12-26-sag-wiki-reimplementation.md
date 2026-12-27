@@ -510,10 +510,10 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ✅ 启动后台对账：`lib.rs` setup 后台 `MountService::reconcile_mount_index`（按同步范围/类型开关遍历各根）补齐 `documents` / `note_chunks` / `chunk_fts`。
 - ✅ 旧 `mount_scan` 扫完后调用 `MountService::sync_mount_documents_index`，保持 chunk 与影子同步（此时仍保留镜像，双写过渡）；磁盘消失文档标记 `documents.status = missing`。
 
-### M2 读路径切换
-- `MountService::open_note` 正文改走 `DocTextService::read_full_text`（文本类读源文件；二进制读 `.converted/` 产物），不再依赖 `notes.content`；`user_edited` / `stale` 判定改为比较缓存 hash 与 `documents.source_hash`。
-- `mount_save_file` 写盘后更新 `documents` 指纹并重建 chunks（不再写 `notes.content`）；标签仍按 frontmatter 写回。
-- `mount_open_file` / `mount_list_entries` 的标题/路径读取保持兼容。
+### M2 读路径切换（已完成）
+- ✅ `MountService::open_note` 正文改走 `DocTextService::full_text_anywhere`（文本类读源文件；二进制读 `.converted/` 产物），不再依赖 `notes.content`；`user_edited` 判定改为比较缓存 hash（`notes.content_hash` / 正文镜像 hash）与 `documents.source_hash`；`stale` 对比磁盘 mtime/size + `documents.status/index_status`。磁盘变化时 `open_note` 触发增量重建。
+- ✅ `mount_save_file`（documents 模式）：写前 hash 冲突检测 + 原子写（临时文件 + rename）→ 更新 `documents` 指纹 + 重建 chunks，`sync_external_note_hash` 清空 `notes.content` 镜像并同步 cached hash；标签/双链仍按 frontmatter 刷新。`write_tags_to_markdown` 同样不再写镜像。
+- ✅ `NoteService::get` 对 documents 外部文档正文统一经 `DocTextService` 读取；`reextract` / `refresh_path` 支持 documents 记录；`DocIndexService::index_file` 新建 external 文档时回填 legacy 挂载身份列（`mount_id` + `ext_rel_path`），`mount_open_file` / `mount_list_entries` 标题/路径读取保持兼容。
 
 ### M3 退场镜像与轮询
 - 新挂载默认 `file_watch::start_watch`（notify）替代 `run_mount_watch_loop` 轮询；旧根下次启动迁移后切新监听，保留轮询降级。
