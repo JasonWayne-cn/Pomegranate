@@ -47,7 +47,8 @@ impl SearchService {
         db.search_notes_filtered(query, limit, &filters)
     }
 
-    /// 统一检索：优先 `chunk_fts`（内外部文档），无命中回退旧链路。
+    /// 统一检索：优先 `chunk_fts`（内外部文档）；若库中仍有未建 chunk 的旧数据
+    /// （如尚未迁移的旧挂载影子文档），合并旧检索结果按文档 id 去重，避免漏召回。
     pub fn search_filtered_unified(
         db: &Database,
         app_data_dir: &Path,
@@ -66,13 +67,23 @@ impl SearchService {
             return Ok(Vec::new());
         }
 
-        let hits = Self::search_chunks(db, app_data_dir, query, limit, &filters)?;
-        if !hits.is_empty() {
-            return Ok(hits);
-        }
+        let mut hits = Self::search_chunks(db, app_data_dir, query, limit, &filters)?;
 
-        // 未建 chunk 的历史数据 / 检索无命中时回退旧链路
-        db.search_notes_filtered(query, limit, &filters)
+        // 旧数据兜底：存在未建 chunk 的非空笔记（旧挂载影子文档等）时合并旧检索
+        let has_legacy = db.has_notes_without_chunks().unwrap_or(true);
+        if has_legacy && hits.len() < limit {
+            let legacy = db.search_notes_filtered(query, limit, &filters)?;
+            let mut seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
+            for l in legacy {
+                if hits.len() >= limit {
+                    break;
+                }
+                if seen.insert(l.id) {
+                    hits.push(l);
+                }
+            }
+        }
+        Ok(hits)
     }
 
     fn search_chunks(
@@ -347,6 +358,42 @@ mod tests {
         let new = SearchService::search_filtered_unified(&db, &app_data, "newtoken", Some(10), None)
             .unwrap();
         assert!(new.iter().any(|h| h.id == note.id));
+
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn unified_search_merges_legacy_results_when_chunk_hits_exist() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("app");
+
+        // 有 chunk 的新数据
+        let chunked = NoteService::create(
+            &db,
+            &NoteInput {
+                title: "新文档".into(),
+                content: "mergetoken 新数据".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        // 未建 chunk 的旧数据（模拟旧挂载影子文档）
+        let legacy = db
+            .create_note(&NoteInput {
+                title: "旧影子".into(),
+                content: "mergetoken 旧数据".into(),
+                folder_id: None,
+            })
+            .unwrap();
+        assert_eq!(db.count_note_chunks(legacy.id).unwrap(), 0);
+        assert!(db.has_notes_without_chunks().unwrap());
+
+        let hits =
+            SearchService::search_filtered_unified(&db, &app_data, "mergetoken", Some(10), None)
+                .unwrap();
+        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+        assert!(ids.contains(&chunked.id), "chunk 命中应保留: {:?}", ids);
+        assert!(ids.contains(&legacy.id), "旧数据也应合并进来: {:?}", ids);
 
         let _ = std::fs::remove_dir_all(&app_data);
     }

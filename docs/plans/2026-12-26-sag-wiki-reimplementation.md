@@ -456,6 +456,8 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 | P4-d | AI / 上下文统一读取：`DocTextService::init_data_dir`（`lib.rs` 注入 `data_dir`）+ `full_text_anywhere`；`note_excerpt::for_notes`、`ai.rs` 附加文档上下文与 RAG 正文改走统一读取；RAG 关键词候选优先统一 chunk 检索（失败/无命中回退旧检索） | `services/doc_text.rs`、`services/note_excerpt.rs`、`services/ai.rs`、`lib.rs` |
 | P4-e | Word 导入切 external（前端 `wordImport.ts` 改调 `fsApi.importExternal`，原 mammoth 流程退场）；外围业务统一读取：`llm_graph`、`archify_analysis` 生成框图、`export_epub` 单篇导出、`ppt_extension` 文档源改走 `DocTextService::full_text_anywhere` | `src/lib/wordImport.ts`、`services/llm_graph.rs`、`services/archify_analysis.rs`、`services/export_epub.rs`、`services/ppt_extension.rs` |
 | P4-f | 导出与 AI 工具统一读取：`commands/export.rs` 的 Word / HTML / 打印 PDF 导出正文；`skills.rs` 的 `get_note` / `get_notes` / `search_notes` 工具（检索优先统一 chunk 检索，回退旧检索）改走 `DocTextService::full_text_anywhere` | `commands/export.rs`、`services/skills.rs` |
+| P4-g | 统一检索召回修复：新增 `Database::has_notes_without_chunks`；存在未建 chunk 的旧数据（旧挂载影子文档等）时，统一检索把旧检索结果按文档 id 去重合并，避免「有 chunk 命中时漏掉旧数据」 | `database/chunks.rs`、`services/search.rs` |
+| P4-h | 图谱对 external 文档适配：`extract_note` 对外部文档改用 `documents.source_hash` 作为增量指纹；`list_llm_graph_scope_notes` 用 chunk 存在性代理 `content_len`、用 `documents.source_hash` 作 `note_hash`，使 external 文档计入建图总数且不误判 stale | `services/llm_graph.rs`、`database/llm_graph.rs` |
 
 ### 关键实现决策
 
@@ -490,9 +492,40 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 | P4 | 旧挂载链路退场 | 先加开关让新挂载走 `file_watch` + `doc_indexer`，迁移 OCR/图片/Office 逻辑后再移除 `mount.rs` 镜像 |
 | P5 | 旧模型清理 + 只读连接池 | 等 chunk 回填与外围切换完成后删旧 `notes_fts`、`note_embeddings.content`、废弃列；只读连接池先 benchmark 再决定 |
 
-### P1 兼容层落地步骤（已实施第 1–3 步，Word 待前端改）
+### P1 兼容层落地步骤（已完成）
 
 1. ✅ 新增 DAO `set_note_source_file_legacy`（回填 legacy `source_file_path` + `source_file_type`，仅内置托管根；外部监听根只回填 `source_file_type`，避免误删用户原文件）；`is_builtin_root` 判定归属。
 2. ✅ `get_pdf_absolute_path` / `get_source_file_absolute_path` 在 `notes.source_file_path` 为空或文件不存在时回退 `documents.source_path`。
 3. ✅ 导入入口切到 `DocImportService::import_external`：`import_pdfs`、`import_excel_files`（保留 `excel:import-progress` 事件）、`import_epubs`，返回结构不变（`image_count` / `chapter_count` / `truncated_sheets` 置空）；原 PDF/Excel/EPUB 的正文抽取由 `ConversionService` 落 `.converted/` 参与检索。
-4. ⏳ Word 导入（前端 mammoth + `attach_source_file`）待前端改；旧 `PdfService::import_many` 等旧实现保留未删。
+4. ✅ Word 导入切 external：前端 `wordImport.ts` 改调 `fsApi.importExternal`；旧 `PdfService::import_many` 等旧实现保留未删。
+
+---
+
+## 15. 旧挂载去镜像迁移设计（待实施）
+
+> 前置事实：`mount.rs`（约 1966 行）轮询 + 影子 note（`notes.content` 镜像 + `ext_*` 字段）与挂载 UI 命令（`mount_open_file` / `mount_save_file` / `mount_list_entries` / `mount_note_status` 等）强耦合，不能一步删除；按 M1→M4 分阶段，每阶段可独立发布。
+
+### M1 双写接入新内核
+- `DocIndexService::index_file` 支持**接管旧影子 note**：`find_document_by_root_rel` 未命中时查 `db.find_external_note(root_id, rel_path)`，命中则复用该 note_id 建 `documents` 行，不新建 note。
+- 启动后台 / 手动扫描时对每个 `external_mounts` 根调用 `file_watch::scan_root`（或 `fs_scan_root`）补齐 `documents` / `note_chunks` / `chunk_fts`。
+- 旧 `mount_scan` 扫完后调用同一增量索引，保持 chunk 与影子同步（此时仍保留镜像，双写过渡）。
+
+### M2 读路径切换
+- `MountService::open_note` 正文改走 `DocTextService::read_full_text`（文本类读源文件；二进制读 `.converted/` 产物），不再依赖 `notes.content`；`user_edited` / `stale` 判定改为比较缓存 hash 与 `documents.source_hash`。
+- `mount_save_file` 写盘后更新 `documents` 指纹并重建 chunks（不再写 `notes.content`）；标签仍按 frontmatter 写回。
+- `mount_open_file` / `mount_list_entries` 的标题/路径读取保持兼容。
+
+### M3 退场镜像与轮询
+- 新挂载默认 `file_watch::start_watch`（notify）替代 `run_mount_watch_loop` 轮询；旧根下次启动迁移后切新监听，保留轮询降级。
+- `mount_scan` 不再写 `notes.content`；对历史影子文档执行一次性 `content = ''` 清理（注意 `notes_fts` 触发器会同步移除旧索引）。
+- 清理仅服务镜像的字段使用：`ext_indexed_hash` / `ext_indexed_at` / `ext_stale` / `ext_index_only` 等。
+
+### M4 旧模型清理 + 并发
+- 删除旧 `notes_fts` 表/触发器、`note_embeddings.content`、旧轮询代码与废弃列（`ext_*`、`storage_kind` 等）。
+- 统一检索移除 legacy 合并（`has_notes_without_chunks` 退场）。
+- Database 引入「单写 + 只读连接池」（先 benchmark 确认 IPC 卡顿瓶颈再落地）。
+
+### 验收标准
+- 挂载目录文件增删改 < 1s 反映到索引与 UI；`notes.content` 不再承载挂载文档正文。
+- 挂载 md 编辑保存写盘成功且 chunks/FTS 同步；二进制打开走源文件/转换产物。
+- 删除旧 `notes_fts` 后搜索、AI、导出、图谱、skills 全部正常。
