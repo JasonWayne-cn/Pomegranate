@@ -1260,38 +1260,12 @@ fn run_search_notes(
         .map_err(|e| AppError::Custom(format!("search_notes 参数非法: {}", e)))?;
     let limit = a.limit.unwrap_or(5).clamp(1, 20) as usize;
     // 文件夹范围会话：scope_ids 限定只在该文件夹（含子孙）内检索；None = 全库。
-    // 优先统一 chunk 检索（覆盖内外部文档），失败/无命中回退旧检索。
-    let notes = {
-        let unified = (|| -> Result<Vec<(i64, String, String)>, AppError> {
-            let filters = scope_ids.map(|ids| crate::models::SearchFilters {
-                folder_ids: Some(ids.to_vec()),
-                ..Default::default()
-            });
-            let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
-                .unwrap_or_else(|| std::path::Path::new(""));
-            let hits = crate::services::search::SearchService::search_filtered_unified(
-                db,
-                data_dir,
-                &a.query,
-                Some(limit.max(15)),
-                filters,
-            )?;
-            let mut out = Vec::with_capacity(limit);
-            for h in hits.into_iter().take(limit) {
-                let content =
-                    crate::services::doc_text::DocTextService::full_text_anywhere(db, h.id)
-                        .unwrap_or(h.snippet);
-                out.push((h.id, h.title, content));
-            }
-            Ok(out)
-        })()
-        .unwrap_or_default();
-        if unified.is_empty() {
-            db.search_notes_for_rag(&a.query, limit, scope_ids)?
-        } else {
-            unified
-        }
-    };
+    // 统一 chunk 检索（覆盖内外部文档 / 白板）+ 按文档取全文。
+    let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let notes = crate::services::search::SearchService::rag_search(
+        db, data_dir, &a.query, limit, scope_ids,
+    )?;
     if notes.is_empty() {
         return Ok("未找到相关文档".to_string());
     }

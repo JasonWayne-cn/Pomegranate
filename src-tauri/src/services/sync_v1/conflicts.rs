@@ -214,6 +214,7 @@ pub fn resolve_conflict(
                             folder_id: n.folder_id,
                         },
                     )?;
+                    crate::services::note::NoteService::after_note_write(db, id);
                 }
             }
             // 本地已无此文档 → 没什么可保留的，直接删冲突文件即可
@@ -231,12 +232,13 @@ pub fn resolve_conflict(
                             folder_id,
                         },
                     )?;
+                    crate::services::note::NoteService::after_note_write(db, id);
                 }
                 None => {
                     // 本地已删 → 用远端 UUID 重建（保持多端 ID 稳定）。
                     // 冲突 .md 不携带 is_daily 信息 → 暂建为普通文档；若它实为日记，下次
                     // get_or_create_daily 会按标题兜底认领，不会重复新建。
-                    db.create_note_with_uuid(
+                    let n = db.create_note_with_uuid(
                         &NoteInput {
                             title,
                             content,
@@ -247,6 +249,7 @@ pub fn resolve_conflict(
                         None,
                         false,
                     )?;
+                    crate::services::note::NoteService::after_note_write(db, n.id);
                 }
             }
         }
@@ -266,12 +269,13 @@ pub fn resolve_conflict(
                             folder_id: n.folder_id,
                         },
                     )?;
+                    crate::services::note::NoteService::after_note_write(db, id);
                 }
                 None => {
                     // 本地已删，但用户手动合并了 → 用远端标题 + 合并正文重建
                     // （同上：暂建为普通文档，日记由 get_or_create_daily 兜底认领）
                     let (title, _) = parse_remote_md(&remote_body, &stable_id);
-                    db.create_note_with_uuid(
+                    let n = db.create_note_with_uuid(
                         &NoteInput {
                             title,
                             content: merged.to_string(),
@@ -282,6 +286,7 @@ pub fn resolve_conflict(
                         None,
                         false,
                     )?;
+                    crate::services::note::NoteService::after_note_write(db, n.id);
                 }
             }
         }

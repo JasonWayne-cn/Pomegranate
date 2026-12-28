@@ -35,7 +35,9 @@ impl QuickCaptureService {
             content: normalized,
             folder_id: None,
         };
-        db.create_note(&input)
+        let note = db.create_note(&input)?;
+        crate::services::note::NoteService::after_note_write(db, note.id);
+        Ok(note)
     }
 }
 

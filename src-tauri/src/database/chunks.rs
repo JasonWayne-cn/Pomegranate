@@ -184,24 +184,6 @@ impl Database {
         Ok(ids)
     }
 
-    /// 是否存在未建 chunk 的非空可见笔记（任意类型：含尚未迁移的旧挂载影子文档）
-    ///
-    /// 统一检索据此决定是否需要合并旧检索结果，避免「有 chunk 命中时漏掉旧数据」。
-    pub fn has_notes_without_chunks(&self) -> Result<bool, AppError> {
-        let conn = self.conn_lock()?;
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM notes n
-                 WHERE n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_encrypted = 0
-                   AND TRIM(COALESCE(n.content, '')) <> ''
-                   AND NOT EXISTS (SELECT 1 FROM note_chunks c WHERE c.note_id = n.id)
-            )",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(exists != 0)
-    }
-
     /// 是否存在未建 chunk 的非空内部笔记（启动后台补齐的判定）
     pub fn has_internal_notes_without_chunks(&self) -> Result<bool, AppError> {
         let conn = self.conn_lock()?;

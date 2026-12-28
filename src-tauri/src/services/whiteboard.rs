@@ -362,6 +362,7 @@ pub fn save_scene(
     if let Err(e) = db.rebuild_note_links_from_content(id, &search_text) {
         log::warn!("[whiteboard] 重建白板 {} 的双链失败: {}", id, e);
     }
+    crate::services::note::NoteService::after_note_write(db, id);
     Ok(())
 }
 
@@ -530,11 +531,13 @@ pub fn sync_note_type(
         let text = parse_scene(content)
             .map(|scene| extract_text(&scene))
             .unwrap_or_default();
-        db.set_note_type(id, note_type_val, Some(&text))
+        db.set_note_type(id, note_type_val, Some(&text))?;
     } else {
-        // 退回普通文档：清空 search_text，让 FTS 索引落回 content
-        db.set_note_type(id, note_type_val, None)
+        // 退回普通文档：清空 search_text，让索引落回 content
+        db.set_note_type(id, note_type_val, None)?;
     }
+    crate::services::note::NoteService::after_note_write(db, id);
+    Ok(())
 }
 
 /// 读画布给前端：把外置的图片内联回 dataURL，Excalidraw 才能直接吃。

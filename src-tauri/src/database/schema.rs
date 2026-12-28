@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 113;
+pub const SCHEMA_VERSION: i32 = 114;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -150,6 +150,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             110 => migrate_v110_to_v111(conn)?,
             111 => migrate_v111_to_v112(conn)?,
             112 => migrate_v112_to_v113(conn)?,
+            113 => migrate_v113_to_v114(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4751,6 +4752,64 @@ fn migrate_v112_to_v113(conn: &Connection) -> Result<(), AppError> {
     }
     set_version(conn, 113)?;
     Ok(())
+}
+
+/// v113 -> v114：移除旧 `notes_fts` 全文索引表与触发器（检索已统一走 `chunk_fts`）
+fn migrate_v113_to_v114(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v113 -> v114 (移除旧 notes_fts)");
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS notes_fts_insert;
+         DROP TRIGGER IF EXISTS notes_fts_update;
+         DROP TRIGGER IF EXISTS notes_fts_delete;
+         DROP TABLE IF EXISTS notes_fts;",
+    )?;
+    set_version(conn, 114)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod migrate_v113_to_v114_tests {
+    use super::*;
+
+    #[test]
+    fn drops_notes_fts_table_and_triggers() {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, content TEXT, fts_body TEXT);
+             CREATE VIRTUAL TABLE notes_fts USING fts5(title, fts_body);
+             CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN
+               INSERT INTO notes_fts(rowid, title, fts_body) VALUES (new.id, new.title, new.fts_body);
+             END;
+             CREATE TRIGGER notes_fts_update AFTER UPDATE ON notes BEGIN
+               INSERT INTO notes_fts(notes_fts) VALUES('delete-all');
+             END;
+             CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN
+               INSERT INTO notes_fts(notes_fts) VALUES('delete-all');
+             END;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 113).unwrap();
+
+        migrate_v113_to_v114(&conn).unwrap();
+
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='notes_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "notes_fts 表应已删除");
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'notes_fts_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 0, "notes_fts 触发器应已删除");
+        assert_eq!(get_version(&conn).unwrap(), 114);
+    }
 }
 
 #[cfg(test)]

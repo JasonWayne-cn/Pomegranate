@@ -123,8 +123,10 @@ pub fn prepare_chunk_texts(
     if db.get_document(note_id)?.is_none() {
         let needs_rebuild = match db.get_note(note_id)? {
             Some(note) if !note.is_encrypted => {
+                let (source_type, text) =
+                    crate::services::doc_indexer::DocIndexService::internal_note_text(db, &note)?;
                 let expected: Vec<String> =
-                    crate::services::chunker::Chunker::chunk("md", &note.content)
+                    crate::services::chunker::Chunker::chunk(&source_type, &text)
                         .into_iter()
                         .map(|c| c.content_hash)
                         .collect();

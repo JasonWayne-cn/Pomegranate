@@ -46,6 +46,9 @@ impl DocTextService {
             let note = db
                 .get_note(note_id)?
                 .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", note_id)))?;
+            if note.note_type == crate::models::note_type::WHITEBOARD {
+                return Ok(db.get_note_search_text(note_id)?.unwrap_or_default());
+            }
             return Ok(note.content);
         }
         if let Some(dir) = Self::global_data_dir() {
@@ -81,6 +84,9 @@ impl DocTextService {
         let note = db
             .get_note(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", note_id)))?;
+        if note.note_type == crate::models::note_type::WHITEBOARD {
+            return Ok(db.get_note_search_text(note_id)?.unwrap_or_default());
+        }
         Ok(note.content)
     }
 

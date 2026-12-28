@@ -173,14 +173,16 @@ pub fn restore(db: &Database, note_id: i64, snapshot_id: i64) -> Result<Note, Ap
     }
 
     capture_before_restore(db, note_id);
-    db.update_note(
+    let restored = db.update_note(
         note_id,
         &crate::models::NoteInput {
             title: note.title,
             content: snap.content,
             folder_id: note.folder_id,
         },
-    )
+    )?;
+    crate::services::note::NoteService::after_note_write(db, note_id);
+    Ok(restored)
 }
 
 // ─── 文档内嵌的白板块 ────────────────────────────────────

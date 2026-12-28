@@ -1,8 +1,7 @@
 //! 搜索服务
 //!
-//! 统一检索路径（`search_filtered_unified`）：优先走 `chunk_fts`（覆盖内部笔记与外部文档），
-//! 命中后按 locator 现切正文生成 `<mark>` 摘要；无命中时回退旧 `notes_fts` / LIKE 链路，
-//! 让尚未建立 chunk 的历史数据仍可被搜到。
+//! 统一检索路径（`search_filtered_unified`）：走 `chunk_fts`（覆盖内部笔记、白板与外部文档），
+//! 命中后按 locator 现切正文生成 `<mark>` 摘要；旧 `notes_fts` / LIKE 链路已退场。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,38 +16,7 @@ use crate::services::doc_text::DocTextService;
 pub struct SearchService;
 
 impl SearchService {
-    /// 兼容旧调用：无筛选条件的搜索（旧链路）。
-    pub fn search(
-        db: &Database,
-        query: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<SearchResult>, AppError> {
-        Self::search_filtered(db, query, limit, None)
-    }
-
-    /// 旧检索链路（`notes_fts` + LIKE 兜底）。
-    ///
-    /// `filters = None` 与全部维度都没勾等价，走原有行为。
-    pub fn search_filtered(
-        db: &Database,
-        query: &str,
-        limit: Option<usize>,
-        filters: Option<SearchFilters>,
-    ) -> Result<Vec<SearchResult>, AppError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let limit = limit.unwrap_or(50).min(200);
-        let filters = filters.unwrap_or_default();
-
-        // 传原始查询给 Database 层，由它分别处理 FTS 和 LIKE
-        db.search_notes_filtered(query, limit, &filters)
-    }
-
-    /// 统一检索：优先 `chunk_fts`（内外部文档）；若库中仍有未建 chunk 的旧数据
-    /// （如尚未迁移的旧挂载影子文档），合并旧检索结果按文档 id 去重，避免漏召回。
+    /// 统一检索：走 `chunk_fts`（内外部文档 / 白板）。
     pub fn search_filtered_unified(
         db: &Database,
         app_data_dir: &Path,
@@ -67,23 +35,31 @@ impl SearchService {
             return Ok(Vec::new());
         }
 
-        let mut hits = Self::search_chunks(db, app_data_dir, query, limit, &filters)?;
+        Self::search_chunks(db, app_data_dir, query, limit, &filters)
+    }
 
-        // 旧数据兜底：存在未建 chunk 的非空笔记（旧挂载影子文档等）时合并旧检索
-        let has_legacy = db.has_notes_without_chunks().unwrap_or(true);
-        if has_legacy && hits.len() < limit {
-            let legacy = db.search_notes_filtered(query, limit, &filters)?;
-            let mut seen: HashSet<i64> = hits.iter().map(|h| h.id).collect();
-            for l in legacy {
-                if hits.len() >= limit {
-                    break;
-                }
-                if seen.insert(l.id) {
-                    hits.push(l);
-                }
-            }
+    /// 供 RAG / AI 工具使用的正文候选：统一 chunk 检索 + 按文档取全文。
+    ///
+    /// 返回 `(note_id, title, content)`；content 取不到时退回命中片段。
+    pub fn rag_search(
+        db: &Database,
+        app_data_dir: &Path,
+        query: &str,
+        limit: usize,
+        folder_ids: Option<&[i64]>,
+    ) -> Result<Vec<(i64, String, String)>, AppError> {
+        let filters = folder_ids.map(|ids| SearchFilters {
+            folder_ids: Some(ids.to_vec()),
+            ..Default::default()
+        });
+        let hits =
+            Self::search_filtered_unified(db, app_data_dir, query, Some(limit), filters)?;
+        let mut out = Vec::with_capacity(limit);
+        for h in hits.into_iter().take(limit) {
+            let content = DocTextService::full_text_anywhere(db, h.id).unwrap_or(h.snippet);
+            out.push((h.id, h.title, content));
         }
-        Ok(hits)
+        Ok(out)
     }
 
     fn search_chunks(
@@ -223,37 +199,6 @@ mod tests {
     }
 
     #[test]
-    fn unified_search_falls_back_to_legacy_for_unchunked_notes() {
-        let db = Database::init(":memory:").unwrap();
-        let app_data = temp_dir("app");
-
-        // 直接 db.create_note：没有建 chunk，模拟历史数据
-        let legacy = db
-            .create_note(&NoteInput {
-                title: "历史文档".into(),
-                content: "legacyuniquetoken 旧数据".into(),
-                folder_id: None,
-            })
-            .unwrap();
-        assert_eq!(db.count_note_chunks(legacy.id).unwrap(), 0);
-
-        let hits = SearchService::search_filtered_unified(
-            &db,
-            &app_data,
-            "legacyuniquetoken",
-            Some(10),
-            None,
-        )
-        .unwrap();
-        assert!(
-            hits.iter().any(|h| h.id == legacy.id),
-            "chunk 无命中应回退旧检索"
-        );
-
-        let _ = std::fs::remove_dir_all(&app_data);
-    }
-
-    #[test]
     fn unified_search_respects_filters() {
         let db = Database::init(":memory:").unwrap();
         let app_data = temp_dir("app");
@@ -362,39 +307,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app_data);
     }
 
-    #[test]
-    fn unified_search_merges_legacy_results_when_chunk_hits_exist() {
-        let db = Database::init(":memory:").unwrap();
-        let app_data = temp_dir("app");
-
-        // 有 chunk 的新数据
-        let chunked = NoteService::create(
-            &db,
-            &NoteInput {
-                title: "新文档".into(),
-                content: "mergetoken 新数据".into(),
-                folder_id: None,
-            },
-        )
-        .unwrap();
-        // 未建 chunk 的旧数据（模拟旧挂载影子文档）
-        let legacy = db
-            .create_note(&NoteInput {
-                title: "旧影子".into(),
-                content: "mergetoken 旧数据".into(),
-                folder_id: None,
-            })
-            .unwrap();
-        assert_eq!(db.count_note_chunks(legacy.id).unwrap(), 0);
-        assert!(db.has_notes_without_chunks().unwrap());
-
-        let hits =
-            SearchService::search_filtered_unified(&db, &app_data, "mergetoken", Some(10), None)
-                .unwrap();
-        let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-        assert!(ids.contains(&chunked.id), "chunk 命中应保留: {:?}", ids);
-        assert!(ids.contains(&legacy.id), "旧数据也应合并进来: {:?}", ids);
-
-        let _ = std::fs::remove_dir_all(&app_data);
-    }
 }

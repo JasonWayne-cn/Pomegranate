@@ -312,10 +312,26 @@ impl DocIndexService {
         })
     }
 
+    /// 内部笔记切块来源：白板取 `search_text`（画布纯文字），其余取正文。
+    pub fn internal_note_text(
+        db: &Database,
+        note: &crate::models::Note,
+    ) -> Result<(String, String), AppError> {
+        if note.note_type == crate::models::note_type::WHITEBOARD {
+            Ok((
+                "txt".to_string(),
+                db.get_note_search_text(note.id)?.unwrap_or_default(),
+            ))
+        } else {
+            Ok(("md".to_string(), note.content.clone()))
+        }
+    }
+
     /// 为内部笔记（正文在 `notes.content`）重建 chunk / FTS。
     ///
     /// - 外部文档（存在 `documents` 行）走 `index_file`，这里直接跳过；
     /// - 加密笔记正文是占位符/密文，清掉旧 chunk 不索引；
+    /// - 白板笔记切 `notes.search_text`（画布纯文字），而非 Excalidraw JSON；
     /// - 返回切出的 chunk 数。
     pub fn index_internal_note(db: &Database, note_id: i64) -> Result<usize, AppError> {
         if db.get_document(note_id)?.is_some() {
@@ -329,7 +345,8 @@ impl DocIndexService {
             let _ = db.delete_note_chunks(note_id);
             return Ok(0);
         }
-        let chunks = Chunker::chunk("md", &note.content);
+        let (source_type, text) = Self::internal_note_text(db, &note)?;
+        let chunks = Chunker::chunk(&source_type, &text);
         let count = chunks.len();
         db.replace_note_chunks(note_id, &note.title, &chunks)?;
         Ok(count)
@@ -582,6 +599,62 @@ mod tests {
         assert_eq!(row.status.as_deref(), Some("ok"));
 
         let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// 白板笔记按画布纯文字（search_text）建 chunk，而非 Excalidraw JSON
+    #[test]
+    fn whiteboard_note_chunks_canvas_search_text() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("wb-app");
+        let note = db
+            .create_note(&NoteInput {
+                title: "白板".into(),
+                content: r#"{"type":"excalidraw","elements":[]}"#.into(),
+                folder_id: None,
+            })
+            .unwrap();
+        db.set_note_type(
+            note.id,
+            crate::models::note_type::WHITEBOARD,
+            Some("canvasword 画布上的文字"),
+        )
+        .unwrap();
+
+        let n = DocIndexService::index_internal_note(&db, note.id).unwrap();
+        assert!(n >= 1);
+        let hits = crate::services::chunk_search::ChunkSearchService::search(
+            &db,
+            &app_data,
+            "canvasword",
+            Some(10),
+        )
+        .unwrap();
+        assert!(
+            hits.iter().any(|h| h.note_id == note.id),
+            "白板应按画布文字可检索"
+        );
+
+        // NoteService::update（如改标题）后仍保留画布文字 chunk
+        crate::services::note::NoteService::update(
+            &db,
+            note.id,
+            &NoteInput {
+                title: "白板改名".into(),
+                content: r#"{"type":"excalidraw","elements":[]}"#.into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        let hits2 = crate::services::chunk_search::ChunkSearchService::search(
+            &db,
+            &app_data,
+            "canvasword",
+            Some(10),
+        )
+        .unwrap();
+        assert!(hits2.iter().any(|h| h.note_id == note.id));
+
         let _ = std::fs::remove_dir_all(&app_data);
     }
 

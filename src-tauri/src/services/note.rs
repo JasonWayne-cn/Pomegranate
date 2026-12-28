@@ -68,6 +68,13 @@ impl NoteService {
         }
     }
 
+    /// 直接 DB 写入路径（导入 / 同步 / 白板 / 快照恢复等）后的 chunk + 向量维护。
+    /// 走统一索引内核，失败只记日志不阻断写入。
+    pub fn after_note_write(db: &Database, note_id: i64) {
+        Self::sync_chunks_best_effort(db, note_id);
+        crate::services::index_queue::enqueue_note(note_id);
+    }
+
     /// 更新文档
     ///
     /// 仅做 DB 写入。外部 .md 写回由前端在保存成功后**显式调用** `write_back_source_md`，

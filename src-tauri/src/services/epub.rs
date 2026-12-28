@@ -139,6 +139,7 @@ impl EpubService {
         if let Err(e) = db.update_note_content(note.id, &html) {
             warnings.push(format!("正文保存失败: {e}"));
         }
+        crate::services::note::NoteService::after_note_write(db, note.id);
 
         if copy_source {
             if let Err(e) = Self::attach_source(app_data_dir, db, source, note.id) {

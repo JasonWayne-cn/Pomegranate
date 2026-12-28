@@ -120,7 +120,7 @@ impl TrashService {
         let source = db.get_note_source_path(id)?;
 
         // 删 DB 行（外键 ON DELETE CASCADE 会自动清 note_tags/note_links，
-        // FTS 触发器会清 notes_fts）
+        // 外键级联会清理 note_chunks / chunk_fts / chunk_embeddings）
         let deleted = db.permanent_delete_note(id)?;
         if !deleted {
             return Err(AppError::NotFound(format!(

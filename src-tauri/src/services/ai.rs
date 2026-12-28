@@ -1821,32 +1821,12 @@ impl AiService {
                 }
             }
         }
-        // 关键词 RAG：优先统一 chunk 检索（覆盖内外部文档），失败/无命中回退旧检索
-        let filters = scope_ids.map(|ids| crate::models::SearchFilters {
-            folder_ids: Some(ids.to_vec()),
-            ..Default::default()
-        });
+        // 关键词 RAG：统一 chunk 检索（覆盖内外部文档 / 白板）+ 按文档取全文
         let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
             .unwrap_or_else(|| std::path::Path::new(""));
-        if let Ok(hits) = crate::services::search::SearchService::search_filtered_unified(
-            db,
-            data_dir,
-            query,
-            Some(top_n.max(15)),
-            filters,
-        ) {
-            if !hits.is_empty() {
-                let mut out = Vec::with_capacity(top_n);
-                for h in hits.into_iter().take(top_n) {
-                    let content =
-                        crate::services::doc_text::DocTextService::full_text_anywhere(db, h.id)
-                            .unwrap_or(h.snippet);
-                    out.push((h.id, h.title, content));
-                }
-                return Ok(out);
-            }
-        }
-        db.search_notes_for_rag(query, top_n, scope_ids)
+        crate::services::search::SearchService::rag_search(
+            db, data_dir, query, top_n, scope_ids,
+        )
     }
 
     /// 构建发送给 AI 的消息列表

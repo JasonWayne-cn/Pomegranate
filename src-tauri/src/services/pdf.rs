@@ -287,6 +287,7 @@ impl PdfService {
             content: text_to_simple_html(&text),
             folder_id,
         })?;
+        crate::services::note::NoteService::after_note_write(db, note.id);
 
         let mut image_paths = HashMap::new();
         let mut image_count = 0usize;
@@ -320,6 +321,7 @@ impl PdfService {
                             if let Err(e) = db.update_note_content(note.id, &html) {
                                 warnings.push(format!("图片已保存，但文档正文更新失败: {e}"));
                             }
+                            crate::services::note::NoteService::after_note_write(db, note.id);
                         }
                     }
                 }

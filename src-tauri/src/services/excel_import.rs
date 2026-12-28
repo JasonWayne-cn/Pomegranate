@@ -95,6 +95,7 @@ impl ExcelImportService {
             content,
             folder_id,
         })?;
+        crate::services::note::NoteService::after_note_write(db, note.id);
 
         // 按设置决定是否复制原文件；原文件落盘失败不让导入失败
         // （文档已建好，只是少了「打开源文件」入口，同 PDF 导入）。

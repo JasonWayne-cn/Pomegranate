@@ -1368,15 +1368,6 @@ mod tests {
         assert_eq!(same_id, note_id);
         assert!(!was_new);
 
-        // 影子文档必须能被全文搜索命中（FTS 触发器自动同步）
-        let hits = db
-            .search_notes_filtered("hello", 10, &Default::default())
-            .unwrap();
-        assert!(
-            hits.iter().any(|r| r.id == note_id),
-            "外部影子文档应参与全文搜索"
-        );
-
         // 标记缺失后再出现
         let missing = db.mark_external_missing_except(mount.id, &[]).unwrap();
         assert_eq!(missing, 1);
@@ -1450,29 +1441,6 @@ mod tests {
             with_docs.iter().any(|n| n.id == pdf_id),
             "PDF 影子文档应出现在文档树数据里"
         );
-
-        // 全文搜索仍能命中二进制文档
-        let hits = db
-            .search_notes_filtered("hello", 10, &Default::default())
-            .unwrap();
-        let pdf_hit = hits
-            .iter()
-            .find(|r| r.id == pdf_id)
-            .expect("索引-only 文档仍应参与全文搜索");
-        assert!(pdf_hit.ext_index_only, "搜索结果应带 index-only 标记");
-        assert!(
-            pdf_hit
-                .abs_path
-                .as_deref()
-                .unwrap_or_default()
-                .replace('\\', "/")
-                .ends_with("docs/b.pdf"),
-            "搜索结果应带原文件绝对路径; got = {:?}",
-            pdf_hit.abs_path
-        );
-        assert!(!pdf_hit.read_only, "默认可写挂载不应标记只读");
-        let md_hit = hits.iter().find(|r| r.id == md_id).expect("md 也应命中");
-        assert!(!md_hit.ext_index_only, "文本类外部文档不应标记 index-only");
 
         // 挂载文件树仍展示全部条目，并带原文件绝对路径
         let entries = db.list_external_entries(mount.id).unwrap();

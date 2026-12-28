@@ -868,6 +868,7 @@ pub fn archive_ai_conversation_to_note(
         .map_err(|e| e.to_string())?;
     db.set_note_from_ai_conversation(note.id, Some(conversation_id))
         .map_err(|e| e.to_string())?;
+    crate::services::note::NoteService::after_note_write(db, note.id);
 
     // 重新拉一次拿带 from_ai_conversation_id 的完整 Note
     db.get_note(note.id)
