@@ -189,12 +189,18 @@ pub fn scan_root(
     }
 
     // 对账：库里有、磁盘上已消失的文档 → 标记 missing
+    // 被类型开关/同步范围过滤掉的文档按「暂停」语义保留，不标缺失。
     let docs = db.list_all_documents()?;
     for rec in docs {
         if rec.root_id != root_id {
             continue;
         }
         if rec.status == "ok" && !seen.contains(&rec.rel_path) {
+            if let Some(f) = &filter {
+                if !f.allows_rel(&rec.rel_path) {
+                    continue;
+                }
+            }
             if DocIndexService::mark_missing(db, root_id, &rec.rel_path).is_ok() {
                 report.missing += 1;
             }
@@ -286,6 +292,38 @@ fn push_unique(p: PathBuf, pending: &mut Vec<PathBuf>, seen: &mut HashSet<PathBu
     }
 }
 
+/// 单条路径事件的处理动作
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathEventAction {
+    Ignore,
+    IndexFile,
+    ScanRoot,
+}
+
+/// 根据路径元数据与挂载过滤决定事件处理动作。
+///
+/// 同步范围/类型过滤只作用于文件；目录没有扩展名，不能被过滤掉，
+/// 否则目录删除/重命名事件会被丢弃，子文档不会标缺失。
+fn path_event_action(
+    meta: &std::fs::Metadata,
+    path: &Path,
+    filter: Option<&MountPathFilter>,
+) -> PathEventAction {
+    if meta.is_file() {
+        if !doc_indexer::is_indexable_path(path) {
+            return PathEventAction::Ignore;
+        }
+        if filter.map(|f| !f.allows_path(path)).unwrap_or(false) {
+            return PathEventAction::Ignore;
+        }
+        PathEventAction::IndexFile
+    } else if meta.is_dir() {
+        PathEventAction::ScanRoot
+    } else {
+        PathEventAction::Ignore
+    }
+}
+
 /// 处理单条路径事件：存在则增量索引/扫描目录，不存在则标记缺失
 #[allow(clippy::too_many_arguments)]
 fn reconcile_path(
@@ -298,19 +336,24 @@ fn reconcile_path(
     filter: Option<&MountPathFilter>,
     path: &Path,
 ) {
+    // 挂载可能已被移除（停止监听前在途事件）→ 不再创建孤儿文档
+    if !db.external_mount_exists(root_id).unwrap_or(true) {
+        return;
+    }
     let rel = doc_indexer::relative_path(root_path, path);
     if rel.is_empty() || ignore.is_ignored(path) {
         return;
     }
-    if filter.map(|f| !f.allows_path(path)).unwrap_or(false) {
-        return;
+
+    let meta = std::fs::metadata(path);
+    if let Ok(m) = &meta {
+        if path_event_action(m, path, filter) == PathEventAction::Ignore {
+            return;
+        }
     }
 
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            if !doc_indexer::is_indexable_path(path) {
-                return;
-            }
+    match meta {
+        Ok(m) if m.is_file() => {
             match DocIndexService::index_file(
                 db,
                 data_dir,
@@ -344,7 +387,7 @@ fn reconcile_path(
                 }
             }
         }
-        Ok(meta) if meta.is_dir() => {
+        Ok(_) => {
             if let Err(e) = scan_and_emit(app, db, data_dir, root_id, root_path, false) {
                 let _ = app.emit(
                     "fs:error",
@@ -352,8 +395,13 @@ fn reconcile_path(
                 );
             }
         }
-        _ => {
-            // 文件或目录已不存在
+        Err(_) => {
+            // 文件或目录已不存在：目录被删/改名时同时清理旧挂载镜像目录与影子文档
+            if let Ok(Some(mount)) = db.get_external_mount_by_id(root_id) {
+                let _ = crate::services::mount::MountService::purge_vanished_external_dirs(
+                    db, &mount,
+                );
+            }
             if let Ok(Some(_)) = DocIndexService::mark_missing(db, Some(root_id), &rel) {
                 let _ = app.emit(
                     "fs:changed",
@@ -456,8 +504,19 @@ async fn run_poll_worker(
     }
 }
 
+/// 串行化监听启动/停止，避免并发 start_watch 互相覆盖 registry 泄漏旧 controller
+fn watch_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 停止某个根的监听（若未启动则无操作）
 pub fn stop_watch(root_id: i64) {
+    let _guard = watch_lock().lock();
+    stop_watch_inner(root_id);
+}
+
+fn stop_watch_inner(root_id: i64) {
     let controller = registry().lock().ok().and_then(|mut m| m.remove(&root_id));
     if let Some(c) = controller {
         c.shutdown();
@@ -472,7 +531,8 @@ pub fn start_watch(
     root_id: i64,
     root_path: PathBuf,
 ) -> Result<(), AppError> {
-    stop_watch(root_id);
+    let _guard = watch_lock().lock();
+    stop_watch_inner(root_id);
 
     if !root_path.is_dir() {
         let _ = db.set_external_mount_status(root_id, "error");
@@ -749,6 +809,107 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// 关闭同步的类型不应被扫描对账误标为 missing（旧挂载语义为 paused）
+    #[test]
+    fn scan_root_does_not_mark_disabled_types_missing() {
+        use crate::models::{
+            ExternalMountInput, MountSyncScope, SyncTypeSettings,
+        };
+
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("mount-disabled");
+        let app_data = temp_dir("app");
+        std::fs::write(root.join("a.md"), "# A\nalpha").unwrap();
+
+        let mut types = SyncTypeSettings::default();
+        types.text = false;
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "禁用文本".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: types,
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        // 假设此前已建过该文档（例如关闭类型前索引过）
+        let file = root.join("a.md");
+        let out = DocIndexService::index_file(
+            &db,
+            &app_data,
+            Some(mount.id),
+            &root,
+            &file,
+            false,
+        )
+        .unwrap();
+
+        let report = scan_root(
+            &db,
+            &app_data,
+            Some(mount.id),
+            &root,
+            false,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.files, 0, "禁用类型不应进入索引列表");
+        assert_eq!(report.missing, 0, "禁用类型不应被标为缺失");
+        let rec = db.get_document(out.note_id).unwrap().unwrap();
+        assert_eq!(rec.status, "ok");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// 目录事件不能被挂载同步范围/类型过滤掉（目录无扩展名）
+    #[test]
+    fn directory_events_are_not_dropped_by_mount_filter() {
+        use crate::models::{MountSyncScope, SyncTypeSettings};
+
+        let root = temp_dir("dir-event");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let filter = MountPathFilter {
+            root: root.clone(),
+            scope: MountSyncScope::default(),
+            types: SyncTypeSettings::default(),
+        };
+        let meta = std::fs::metadata(&sub).unwrap();
+        assert_eq!(
+            path_event_action(&meta, &sub, Some(&filter)),
+            PathEventAction::ScanRoot,
+            "目录事件应进入扫描，而非被过滤丢弃"
+        );
+        // 已存在文件按过滤判定
+        let kept = root.join("a.md");
+        let skipped = root.join("b.pdf");
+        std::fs::write(&kept, "a").unwrap();
+        std::fs::write(&skipped, "b").unwrap();
+        let mut types = SyncTypeSettings::default();
+        types.pdf = false;
+        let mut filter2 = MountPathFilter {
+            root: root.clone(),
+            scope: MountSyncScope::default(),
+            types,
+        };
+        filter2.scope = MountSyncScope::default();
+        assert_eq!(
+            path_event_action(&std::fs::metadata(&kept).unwrap(), &kept, Some(&filter2)),
+            PathEventAction::IndexFile
+        );
+        assert_eq!(
+            path_event_action(&std::fs::metadata(&skipped).unwrap(), &skipped, Some(&filter2)),
+            PathEventAction::Ignore
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

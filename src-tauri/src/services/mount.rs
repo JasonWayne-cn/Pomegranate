@@ -454,18 +454,27 @@ impl MountPathFilter {
 
     /// 路径是否应被新内核索引（类型开关 + 同步范围）
     pub fn allows_path(&self, path: &Path) -> bool {
-        let ext = ext_lower(path);
+        let rel = rel_path_of(path, &self.root);
+        if rel.is_empty() {
+            return false;
+        }
+        self.allows_rel(&rel)
+    }
+
+    /// 相对路径是否符合同步范围与类型开关（不看磁盘存在性，用于对账缺失判定）
+    pub fn allows_rel(&self, rel: &str) -> bool {
+        let ext = Path::new(rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
         let Some(kind) = classify_ext(&ext) else {
             return false;
         };
         if !type_enabled(&self.types, kind) {
             return false;
         }
-        let rel = rel_path_of(path, &self.root);
-        if rel.is_empty() {
-            return false;
-        }
-        scope_file_allowed(&self.scope, &rel)
+        scope_file_allowed(&self.scope, rel.trim_matches('/'))
     }
 }
 
@@ -1945,6 +1954,14 @@ impl MountService {
         db.update_document_fingerprint(rec.note_id, &hash, mtime, size)?;
         db.mark_document_indexed(rec.note_id)?;
         db.sync_external_note_hash(rec.note_id, &hash)?;
+        // 双写：同步 legacy ext_* 元数据（旧挂载 UI 读取）
+        if let Some(rid) = rec.root_id {
+            if !db.is_builtin_root(rid).unwrap_or(false) {
+                let _ = db.sync_note_external_index_meta(
+                    rec.note_id, &hash, mtime, size, "ok", None, false,
+                );
+            }
+        }
         let _ = db.set_writeback_mtime(rec.note_id, mtime);
 
         let title = db
@@ -2162,8 +2179,14 @@ impl MountService {
     }
 
     /// 打开文档前刷新外部内容（供 NoteService::get 调用）。
-    pub fn refresh_if_external(db: &Database, note_id: i64) {
-        let _ = Self::open_note(db, note_id);
+    ///
+    /// documents 外部文档返回最新正文，避免调用方二次读盘/二次转换；
+    /// 内部笔记/旧链路返回 None（旧链路刷新结果已写回 notes.content）。
+    pub fn refresh_if_external(db: &Database, note_id: i64) -> Option<String> {
+        match Self::open_note(db, note_id) {
+            Ok(res) if db.get_document(note_id).ok().flatten().is_some() => Some(res.content),
+            _ => None,
+        }
     }
 }
 
@@ -2477,7 +2500,7 @@ mod tests {
             "kb_mount_doc_save_app_{}",
             uuid::Uuid::new_v4()
         ));
-        let (_mount, note_id) =
+        let (mount, note_id) =
             setup_document_mount(&db, &root, &app_data, "a.md", "# 旧\noldtoken 内容\n");
 
         let new_content = "# 新\nnewtoken 内容\n";
@@ -2489,6 +2512,14 @@ mod tests {
         );
         let expected_hash = sha256_hex(new_content);
         assert_eq!(res.hash, expected_hash);
+
+        // 旧挂载 UI 兼容元数据同步
+        let legacy = db.find_external_note(mount.id, "a.md").unwrap().unwrap();
+        assert_eq!(legacy.source_hash.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(legacy.source_size, Some(res.size as i64));
+        let entries = db.list_external_entries(mount.id).unwrap();
+        let entry = entries.iter().find(|e| e.note_id == note_id).unwrap();
+        assert!(!entry.user_edited, "保存后旧挂载 UI 不应显示 user_edited");
 
         let rec = db.get_document(note_id).unwrap().unwrap();
         assert_eq!(rec.source_hash, expected_hash, "documents 指纹应更新");
@@ -2555,6 +2586,72 @@ mod tests {
         let st2 = MountService::note_status(&db, note_id).unwrap();
         assert!(!st2.stale, "刷新后应恢复同步");
         assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// 清理正文镜像不得覆盖用户未写回的编辑（content_hash 偏离抽取基线）
+    #[test]
+    fn clear_external_mirror_skips_user_edited_notes() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_clear_skip_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_clear_skip_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        let file = root.join("edited.md");
+        std::fs::write(&file, "# 磁盘\ndisk body\n").unwrap();
+        let disk_hash = sha256_hex("# 磁盘\ndisk body\n");
+
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "编辑过".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        // 用户在数据库里改了影子正文（冲突时“仅停留在数据库里”的编辑）
+        let edited_content = "用户本地编辑的内容";
+        let edited_hash = sha256_hex(edited_content);
+        let (shadow_id, _) = db
+            .upsert_external_note(
+                mount.id,
+                "edited.md",
+                mount.root_folder_id,
+                "edited",
+                edited_content,
+                &disk_hash,
+                &edited_hash,
+                &disk_hash, // 抽取基线仍是磁盘原内容
+                1,
+                edited_content.len() as i64,
+                Some(&file.to_string_lossy()),
+                Some("md"),
+                Some("ok"),
+                None,
+                false,
+            )
+            .unwrap();
+        MountService::reconcile_mount_index(&db, &app_data, &mount).unwrap();
+        assert!(db.get_document(shadow_id).unwrap().is_some());
+
+        let cleared = db.clear_external_mirror_content(Some(mount.id)).unwrap();
+        assert_eq!(cleared, 0, "用户编辑过的镜像不应被清理");
+        assert_eq!(
+            db.get_note(shadow_id).unwrap().unwrap().content,
+            edited_content
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);

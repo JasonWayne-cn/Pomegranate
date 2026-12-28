@@ -45,15 +45,27 @@ pub fn mount_update(
     input: ExternalMountUpdate,
 ) -> Result<ExternalMount, String> {
     let mount = MountService::update_mount(&state.db, id, &input).map_err(|e| e.to_string())?;
-    // M3：监听配置变化后重启监听（范围/类型开关即时生效）
+    // M3：监听配置变化后重启监听（范围/类型开关即时生效），并补一次增量对账
     if mount.index_enabled && mount.available {
+        let root_path = std::path::PathBuf::from(&mount.root_path);
         let _ = crate::services::file_watch::start_watch(
-            app,
+            app.clone(),
             state.db.clone(),
             state.data_dir.clone(),
             mount.id,
-            std::path::PathBuf::from(&mount.root_path),
+            root_path.clone(),
         );
+        let app_scan = app.clone();
+        let db = state.db.clone();
+        let data_dir = state.data_dir.clone();
+        let id = mount.id;
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(e) = crate::services::file_watch::scan_and_emit(
+                &app_scan, &db, &data_dir, id, &root_path, false,
+            ) {
+                log::warn!("[mount] 更新后对账失败 {}: {}", id, e);
+            }
+        });
     } else {
         crate::services::file_watch::stop_watch(mount.id);
     }

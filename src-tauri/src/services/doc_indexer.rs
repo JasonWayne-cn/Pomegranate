@@ -118,21 +118,33 @@ impl DocIndexService {
             .map_err(|e| AppError::Custom(format!("读取文件元数据失败 {}: {}", file_path.display(), e)))?;
         let size = meta.len() as i64;
         let mtime = read_file_mtime(file_path).unwrap_or(0);
-        let source_hash = sha256_file_hex(file_path)
-            .map_err(|e| AppError::Custom(format!("计算文件哈希失败 {}: {}", file_path.display(), e)))?;
         let rel_path = rel_path_of(root_path, file_path);
 
         let existing = db.find_document_by_root_rel(root_id, &rel_path)?;
+        // 快速路径：mtime/size 未变且已建有效索引 → 无需再算哈希（大库启动对账省大量 I/O）
+        if let Some(rec) = &existing {
+            if !force
+                && rec.index_status == "ok"
+                && rec.status == "ok"
+                && !rec.source_hash.is_empty()
+                && rec.mtime == mtime
+                && rec.size == size
+            {
+                return Ok(IndexOutcome {
+                    action: "skipped",
+                    note_id: rec.note_id,
+                    chunks: 0,
+                });
+            }
+        }
+
+        let source_hash = sha256_file_hex(file_path)
+            .map_err(|e| AppError::Custom(format!("计算文件哈希失败 {}: {}", file_path.display(), e)))?;
+
         if let Some(rec) = existing {
             let unchanged_hash = rec.source_hash == source_hash && !force;
             if unchanged_hash && rec.index_status == "ok" {
-                if rec.mtime == mtime && rec.size == size && rec.status == "ok" {
-                    return Ok(IndexOutcome {
-                        action: "skipped",
-                        note_id: rec.note_id,
-                        chunks: 0,
-                    });
-                }
+                // hash 未变，仅 mtime/size 变 → 只更新元数据
                 db.touch_document_fingerprint(rec.note_id, mtime, size)?;
                 return Ok(IndexOutcome {
                     action: "touched",
@@ -176,10 +188,12 @@ impl DocIndexService {
             note.id
         };
         if let Some(rid) = root_id {
-            // 双写：回填 legacy 挂载身份列，旧挂载扫描/文件树可定位同一行
-            let _ = db.set_note_mount_identity(note_id, rid, &rel_path);
-            // M3：挂载根下的新文档归入镜像文件夹，保持旧文档树结构
+            // 内置托管根（导入资料）不写 legacy 挂载身份/镜像文件夹，
+            // 避免被旧挂载 UI 当成外部影子文档（标签写回等会被误拒）。
             if !db.is_builtin_root(rid).unwrap_or(false) {
+                // 双写：回填 legacy 挂载身份列，旧挂载扫描/文件树可定位同一行
+                let _ = db.set_note_mount_identity(note_id, rid, &rel_path);
+                // M3：挂载根下的新文档归入镜像文件夹，保持旧文档树结构
                 if let Ok(Some(mount)) = db.get_external_mount_by_id(rid) {
                     if let Some(root_folder) = mount.root_folder_id {
                         let parent = rel_path

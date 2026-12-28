@@ -1522,7 +1522,8 @@ function DesktopNoteEditorPage({
       setLinkRefreshTick((n) => n + 1);
 
       // 外部 .md 双向同步：若该文档是从 .md 文件打开来的，把当前内容写回原文件
-      if (updated.source_file_type === "md" && updated.source_file_path) {
+      // （新内核挂载文档可能没有 legacy source_file_path，后端会按 documents 解析路径）
+      if (updated.source_file_type === "md") {
         try {
           const r = await sourceWritebackApi.writeBack(noteId, false);
           if (r.kind === "conflict") {

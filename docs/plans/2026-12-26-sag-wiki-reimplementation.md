@@ -531,6 +531,15 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ⏸ 统一检索移除 legacy 合并（`has_notes_without_chunks` 退场）：待 chunk 回填覆盖全创建路径后执行。
 - ⏸ 只读连接池：按计划先 benchmark 真实库 IPC 卡顿再决定，本轮未做压测。
 
+### 最终审查修复（M1–M4）
+- ✅ 写回路径：`WriteBackService` 在 legacy `source_file_path` 缺失时回退 `documents.source_path`；前端编辑器写回门槛放宽为 `source_file_type === "md"`（修复 watcher 新建挂载文档编辑后无法写回）。
+- ✅ 镜像清理保护：`clear_external_mirror_content` 跳过 `content_hash <> ext_indexed_hash` 的用户未写回编辑，不覆盖也不擦除分歧证据。
+- ✅ 目录事件：`path_event_action` 只对文件应用 `MountPathFilter`，目录事件照常进入扫描/缺失处理；删除事件触发 `purge_vanished_external_dirs` 清理镜像目录。
+- ✅ 内置托管根不回填 legacy 挂载身份/镜像目录；`scan_root` 对账跳过被类型/范围过滤的文档（保留 paused 语义，不误标 missing）。
+- ✅ 保存/写回同步 legacy `ext_*` 元数据与 `ext_indexed_hash`；`NoteService::get` 复用 `open_note` 结果避免二次读盘；`mount_update` 重启监听后补一次对账；监听 start/stop 串行化并在事件处理中校验挂载仍存在。
+- ✅ 索引快速路径：`mtime`/`size` 未变且索引有效时跳过文件哈希（大库启动对账降 I/O）。
+- ⏸ 冲突检测仍以 `documents.source_hash`（最近索引版本）为基线，未引入客户端打开版本 hash；需后续携带 base hash 的 API 改造。
+
 ### 验收标准
 - 挂载目录文件增删改 < 1s 反映到索引与 UI；`notes.content` 不再承载挂载文档正文。
 - 挂载 md 编辑保存写盘成功且 chunks/FTS 同步；二进制打开走源文件/转换产物。

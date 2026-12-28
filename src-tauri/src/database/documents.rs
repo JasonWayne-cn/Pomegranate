@@ -214,6 +214,17 @@ impl Database {
         Ok(())
     }
 
+    /// 挂载根是否存在（轻量判定，避免在途事件向已删除挂载写孤儿文档）
+    pub fn external_mount_exists(&self, root_id: i64) -> Result<bool, AppError> {
+        let conn = self.conn_lock()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_mounts WHERE id = ?1)",
+            [root_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     /// 该挂载根是否为内置托管根（导入资料落盘目录）
     pub fn is_builtin_root(&self, root_id: i64) -> Result<bool, AppError> {
         let conn = self.conn_lock()?;
@@ -374,6 +385,12 @@ impl Database {
             "UPDATE notes
                 SET content = '', content_hash = COALESCE(ext_hash, content_hash)
               WHERE TRIM(COALESCE(content, '')) <> ''
+                -- 用户编辑过的影子（content_hash 偏离抽取基线）保留，不覆盖未写回编辑
+                AND NOT (
+                    content_hash IS NOT NULL AND content_hash <> ''
+                    AND ext_indexed_hash IS NOT NULL AND ext_indexed_hash <> ''
+                    AND content_hash <> ext_indexed_hash
+                )
                 AND EXISTS (
                     SELECT 1 FROM documents d
                      WHERE d.note_id = notes.id
@@ -390,6 +407,7 @@ impl Database {
         conn.execute(
             "UPDATE notes
                 SET content = '', content_hash = ?2,
+                    ext_indexed_hash = ?2,
                     updated_at = datetime('now','localtime')
               WHERE id = ?1",
             params![note_id, hash],

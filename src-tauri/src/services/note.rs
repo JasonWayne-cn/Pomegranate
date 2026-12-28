@@ -213,15 +213,20 @@ impl NoteService {
     ///
     /// 外部挂载文档先从磁盘刷新一次影子缓存，保证打开时看到的是最新内容。
     pub fn get(db: &Database, id: i64) -> Result<Note, AppError> {
-        crate::services::mount::MountService::refresh_if_external(db, id);
+        let refreshed = crate::services::mount::MountService::refresh_if_external(db, id);
         let mut note = db
             .get_note(id)?
             .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", id)))?;
         // M2：外部文档正文唯一真相在磁盘/转换产物，统一经 DocTextService 读取
         if db.get_document(id)?.is_some() {
-            match crate::services::doc_text::DocTextService::full_text_anywhere(db, id) {
-                Ok(text) => note.content = text,
-                Err(e) => log::warn!("[note] 读取外部文档正文失败 id={}: {}", id, e),
+            match refreshed {
+                Some(text) => note.content = text,
+                None => {
+                    match crate::services::doc_text::DocTextService::full_text_anywhere(db, id) {
+                        Ok(text) => note.content = text,
+                        Err(e) => log::warn!("[note] 读取外部文档正文失败 id={}: {}", id, e),
+                    }
+                }
             }
         }
         Ok(note)

@@ -202,6 +202,12 @@ mod tests {
         assert_eq!(rec.root_id, Some(out.root_id));
         assert_eq!(rec.index_status, "ok");
         assert_eq!(rec.rel_path, out.rel_path);
+        assert!(
+            db.find_external_note(out.root_id, &out.rel_path)
+                .unwrap()
+                .is_none(),
+            "内置托管根导入文档不应回填 legacy 挂载身份（避免旧挂载 UI 误判为挂载影子）"
+        );
 
         assert!(db.count_note_chunks(out.note_id).unwrap() >= 1);
 
