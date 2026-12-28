@@ -705,10 +705,7 @@ impl Database {
 
     /// 获取所有文件夹（平铺查询，含每个文件夹的文档数），构建为树形结构
     pub fn list_folders_tree(&self) -> Result<Vec<Folder>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         let ext_only = super::external_index_only_sql("n.id");
         let tree_sql = format!(
@@ -745,6 +742,7 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(build_folder_tree(&rows))
+        })
     }
 }
 

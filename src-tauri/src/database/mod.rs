@@ -49,7 +49,8 @@ pub mod url_mapping;
 pub mod whiteboard;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
@@ -61,6 +62,33 @@ pub struct Database {
     conn: Mutex<Connection>,
     /// 当前连接对应的磁盘文件路径（内存库 / 释放期间为 None）。
     path: Mutex<Option<String>>,
+    /// 只读连接池（仅磁盘库；内存库为空，读回退主连接）。
+    read_pool: Mutex<Vec<Arc<Mutex<Connection>>>>,
+    /// 读连接轮询游标
+    read_rr: AtomicUsize,
+}
+
+/// 只读连接池大小（与写连接分离，缓解扫描/索引期间读 IPC 被单连接锁阻塞）
+const READ_POOL_SIZE: usize = 4;
+
+/// 打开只读连接池：WAL 下多读连接并发；`query_only=ON` 防止任何写入。
+fn open_read_pool(db_path: &str) -> Vec<Arc<Mutex<Connection>>> {
+    let mut pool = Vec::with_capacity(READ_POOL_SIZE);
+    for _ in 0..READ_POOL_SIZE {
+        match Connection::open(db_path) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                let _ = conn.pragma_update(None, "query_only", "ON");
+                let _ = conn.pragma_update(None, "cache_size", -32000i64);
+                let _ = conn.pragma_update(None, "mmap_size", 33_554_432i64);
+                let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+                let _ = kb_core::plain_text::register_sql_functions(&conn);
+                pool.push(Arc::new(Mutex::new(conn)));
+            }
+            Err(e) => log::warn!("[db] 打开只读连接失败（读池降级）: {}", e),
+        }
+    }
+    pool
 }
 
 /// 外部二进制挂载文档判定 SQL（旧 `ext_index_only = 1` 语义）：
@@ -201,9 +229,16 @@ impl Database {
         // 执行 Schema 迁移
         schema::migrate(&conn)?;
 
+        let read_pool = if file_backed(db_path).is_some() {
+            open_read_pool(db_path)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             conn: Mutex::new(conn),
             path: Mutex::new(file_backed(db_path)),
+            read_pool: Mutex::new(read_pool),
+            read_rr: AtomicUsize::new(0),
         })
     }
 
@@ -217,6 +252,35 @@ impl Database {
         self.conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))
+    }
+
+    /// 通过只读连接池执行读查询；内存库或池为空时回退主连接。
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let arc = {
+            let pool = self
+                .read_pool
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            if pool.is_empty() {
+                None
+            } else {
+                let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                Some(pool[idx].clone())
+            }
+        };
+        match arc {
+            Some(arc) => {
+                let conn = arc.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+                f(&conn)
+            }
+            None => {
+                let conn = self.conn_lock()?;
+                f(&conn)
+            }
+        }
     }
 
     /// 临时释放对 db 文件的所有占用：把 Connection 切到 `:memory:`，
@@ -237,6 +301,9 @@ impl Database {
         *guard = Connection::open_in_memory()?;
         if let Ok(mut p) = self.path.lock() {
             *p = None;
+        }
+        if let Ok(mut pool) = self.read_pool.lock() {
+            pool.clear();
         }
         log::info!("[db] 临时释放真实 db 连接（已切到 :memory:）");
         Ok(())
@@ -277,6 +344,11 @@ impl Database {
         if let Ok(mut p) = self.path.lock() {
             *p = file_backed(db_path);
         }
+        if let Ok(mut pool) = self.read_pool.lock() {
+            *pool = file_backed(db_path)
+                .map(|p| open_read_pool(&p))
+                .unwrap_or_default();
+        }
         log::info!("[db] 已热重载数据库连接: {}", db_path);
         Ok(())
     }
@@ -303,13 +375,11 @@ impl Database {
 
     /// 获取单个配置
     pub fn get_config(&self, key: &str) -> Result<Option<String>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
         let mut stmt = conn.prepare("SELECT value FROM app_config WHERE key = ?1")?;
         let result = stmt.query_row([key], |row| row.get::<_, String>(0)).ok();
         Ok(result)
+        })
     }
 
     /// 批量获取配置（仅返回已存在的键）
@@ -321,10 +391,7 @@ impl Database {
             return Ok(HashMap::new());
         }
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         let placeholders = std::iter::repeat("?")
             .take(keys.len())
@@ -344,6 +411,7 @@ impl Database {
             result.insert(key, value);
         }
         Ok(result)
+        })
     }
 
     /// 设置配置（upsert）
@@ -686,6 +754,102 @@ mod upgrade_backup_tests {
             "版本已最新不应产生备份: {names:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod read_pool_bench {
+    use super::*;
+    use crate::models::NoteInput;
+    use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn measure(db: &Arc<Database>, with_writer: bool) -> Vec<Duration> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let lat = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let writer = if with_writer {
+            let db = db.clone();
+            let stop = stop.clone();
+            Some(std::thread::spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(AOrd::Relaxed) {
+                    let _ = db.update_note(
+                        (i % 200) as i64 + 1,
+                        &NoteInput {
+                            title: format!("w{}", i % 50),
+                            content: format!("updated {} lorem ipsum", i),
+                            folder_id: None,
+                        },
+                    );
+                    i += 1;
+                }
+            }))
+        } else {
+            None
+        };
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = db.clone();
+            let lat = lat.clone();
+            handles.push(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < deadline {
+                    let t = Instant::now();
+                    let _ = db.list_notes(
+                        None, None, 1, 50, false, true, None, None, true, false, None, true,
+                    );
+                    lat.lock().unwrap().push(t.elapsed());
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        stop.store(true, AOrd::Relaxed);
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        let v = lat.lock().unwrap().clone();
+        v
+    }
+
+    fn pct(v: &[Duration], p: f64) -> Duration {
+        let mut s = v.to_vec();
+        s.sort();
+        s[((s.len().saturating_sub(1)) as f64 * p) as usize]
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_read_latency_under_write_contention() {
+        let dir = std::env::temp_dir().join(format!("kb_read_pool_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.db").to_string_lossy().to_string();
+        let db = Arc::new(Database::init(&db_path).unwrap());
+        for i in 0..300 {
+            db.create_note(&NoteInput {
+                title: format!("n{i}"),
+                content: format!("body {i} lorem ipsum"),
+                folder_id: None,
+            })
+            .unwrap();
+        }
+        let base = measure(&db, false);
+        let cont = measure(&db, true);
+        println!(
+            "[bench] reads={}/{} baseline p50={:?} p95={:?} max={:?} | contended p50={:?} p95={:?} max={:?}",
+            base.len(),
+            cont.len(),
+            pct(&base, 0.50),
+            pct(&base, 0.95),
+            pct(&base, 1.0),
+            pct(&cont, 0.50),
+            pct(&cont, 0.95),
+            pct(&cont, 1.0),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

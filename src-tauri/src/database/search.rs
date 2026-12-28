@@ -129,7 +129,7 @@ impl Database {
         filters: &SearchFilters,
     ) -> Result<Vec<ChunkSearchRow>, AppError> {
         let (filter_sql, filter_binds) = build_filter_clause(filters, 3);
-        let conn = self.conn_lock()?;
+        self.with_read_conn(|conn| {
         let match_expr = if filters.title_only == Some(true) {
             format!("title : ({})", fts_query)
         } else {
@@ -183,6 +183,7 @@ impl Database {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+        })
     }
 }
 

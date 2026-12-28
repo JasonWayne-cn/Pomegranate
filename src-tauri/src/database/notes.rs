@@ -560,10 +560,7 @@ impl Database {
     /// 不过滤 `is_hidden`：wiki link [[...]] 点击跳转需要能打开隐藏文档；
     /// 主列表/搜索等入口由各自的 DAO 方法负责过滤。
     pub fn get_note(&self, id: i64) -> Result<Option<Note>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         let mut stmt = conn.prepare(
             "SELECT id, title, content, folder_id, is_daily, daily_date, is_pinned, is_hidden, is_encrypted, word_count, created_at, updated_at, source_file_path, source_file_type, sort_order, note_type
@@ -594,6 +591,7 @@ impl Database {
             .ok();
 
         Ok(result)
+        })
     }
 
     /// 批量查询若干文档的 folder_id（轻量：只取 id+folder_id，不加载正文）。
@@ -662,10 +660,7 @@ impl Database {
             None
         };
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         // 构建 WHERE 条件（始终过滤已删除 + 隐藏 + 临时 + 日记）
         // T-003: is_hidden=0 在所有主列表入口强制过滤；隐藏文档只能从 /hidden 专用页访问
@@ -894,6 +889,7 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok((notes, total))
+        })
     }
 
     /// 按 id 批量查询文档正文（卡片视图 / 移动端预览等按需调用）。
@@ -1369,10 +1365,7 @@ impl Database {
             None
         };
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         // 与 list_notes 的过滤口径必须完全一致：这里算的是"拖拽排序时的 ID 序列"，
         // 少过滤一个条件就会让排序序列比列表多出条目，落库的 sort_order 全部错位
@@ -1460,6 +1453,7 @@ impl Database {
             .query_map(params_ref.as_slice(), |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ids)
+        })
     }
 
     /// 批量重排文档的 sort_order（同 folder 内一次性按给定顺序赋值 0/1000/2000…）
