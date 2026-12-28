@@ -812,17 +812,24 @@ pub fn run() {
             // SAG 统一文本读取：注入 data_dir（AI / 上下文等外围业务读取外部文档用）
             services::doc_text::DocTextService::init_data_dir(&state.data_dir);
 
-            // 向量层已切 chunk_embeddings：旧表有向量而新表为空时后台全量重建
-            if let Ok(Some(cfg)) = state.db.get_embedding_config() {
-                if cfg.is_enabled
-                    && cfg.dim > 0
-                    && matches!(state.db.count_all_chunk_embeddings(), Ok(0))
-                    && matches!(state.db.has_legacy_note_embeddings(), Ok(true))
-                {
-                    log::info!(
-                        "[index-queue] 检测到旧 note_embeddings 数据，触发全量重建到 chunk_embeddings"
-                    );
-                    services::index_queue::enqueue_all();
+            // 向量层已切 chunk_embeddings：v113 迁移若丢弃了旧 note_embeddings 向量，
+            // 在 embedding 已启用时自动全量重建（旧数据不做迁移，可完全重建）。
+            if state
+                .db
+                .get_config("sag_vectors_need_reindex")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("1")
+            {
+                if let Ok(Some(cfg)) = state.db.get_embedding_config() {
+                    if cfg.is_enabled && cfg.dim > 0 {
+                        log::info!(
+                            "[index-queue] 升级后旧向量表已移除，触发全量重建到 chunk_embeddings"
+                        );
+                        services::index_queue::enqueue_all();
+                        let _ = state.db.set_config("sag_vectors_need_reindex", "0");
+                    }
                 }
             }
 

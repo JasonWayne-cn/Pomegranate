@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 112;
+pub const SCHEMA_VERSION: i32 = 113;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -149,6 +149,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             109 => migrate_v109_to_v110(conn)?,
             110 => migrate_v110_to_v111(conn)?,
             111 => migrate_v111_to_v112(conn)?,
+            112 => migrate_v112_to_v113(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4722,6 +4723,36 @@ fn migrate_v111_to_v112(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// v112 -> v113：移除旧 `note_embeddings` 向量表（向量已切 `chunk_embeddings`）
+///
+/// 若旧表仍有数据，写入 `app_config.sag_vectors_need_reindex = 1`，
+/// 启动时在 embedding 已启用的情况下自动全量重建 chunk 向量（旧数据不做迁移）。
+fn migrate_v112_to_v113(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v112 -> v113 (移除 note_embeddings，向量层切 chunk_embeddings)");
+    let table_exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_embeddings')",
+        [],
+        |r| r.get(0),
+    )?;
+    if table_exists != 0 {
+        let has_rows: i64 = conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM note_embeddings LIMIT 1)", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        if has_rows != 0 {
+            let _ = conn.execute(
+                "INSERT INTO app_config (key, value) VALUES ('sag_vectors_need_reindex', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now','localtime')",
+                [],
+            );
+        }
+        conn.execute_batch("DROP TABLE IF EXISTS note_embeddings;")?;
+    }
+    set_version(conn, 113)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod word_count_v90_tests {
     //! v90：notes.word_count 与编辑器状态栏同口径
@@ -4773,3 +4804,88 @@ mod word_count_v90_tests {
 }
 
 
+
+#[cfg(test)]
+mod migrate_v112_to_v113_tests {
+    //! v113：移除旧 note_embeddings 向量表
+
+    use super::*;
+
+    fn conn_at_112(with_legacy_row: bool) -> Connection {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+             );
+             CREATE TABLE note_embeddings (
+                note_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                vector BLOB NOT NULL,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                PRIMARY KEY (note_id, chunk_index)
+             );",
+        )
+        .unwrap();
+        if with_legacy_row {
+            conn.execute(
+                "INSERT INTO note_embeddings (note_id, chunk_index, vector, model, dim)
+                 VALUES (1, 0, X'00000000', 'm', 4)",
+                [],
+            )
+            .unwrap();
+        }
+        conn.pragma_update(None, "user_version", 112).unwrap();
+        conn
+    }
+
+    #[test]
+    fn drops_table_and_marks_reindex_when_legacy_rows_exist() {
+        let conn = conn_at_112(true);
+        migrate_v112_to_v113(&conn).unwrap();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_embeddings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0, "旧 note_embeddings 表应已删除");
+        let flag: String = conn
+            .query_row(
+                "SELECT value FROM app_config WHERE key = 'sag_vectors_need_reindex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, "1", "有旧向量时应标记启动后全量重建");
+        assert_eq!(get_version(&conn).unwrap(), 113);
+    }
+
+    #[test]
+    fn drops_table_without_flag_when_empty() {
+        let conn = conn_at_112(false);
+        migrate_v112_to_v113(&conn).unwrap();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_embeddings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM app_config WHERE key = 'sag_vectors_need_reindex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "无旧向量不应写重建标记");
+        assert_eq!(get_version(&conn).unwrap(), 113);
+    }
+}

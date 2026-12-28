@@ -131,7 +131,6 @@ impl TrashService {
 
         // DB 成功后再清理文件（失败仅 warn）
         Self::cleanup_note_assets(data_dir, id, &source);
-        let _ = db.delete_note_embeddings(id);
         Ok(())
     }
 
@@ -196,7 +195,6 @@ impl TrashService {
             let source = db.get_note_source_path(*id).unwrap_or(None);
             if db.permanent_delete_note(*id)? {
                 Self::cleanup_note_assets(data_dir, *id, &source);
-                let _ = db.delete_note_embeddings(*id);
                 count += 1;
             }
         }
@@ -273,7 +271,6 @@ impl TrashService {
         // DB 成功后逐个清文件
         for (id, source) in &items {
             Self::cleanup_note_assets(data_dir, *id, source);
-            let _ = db.delete_note_embeddings(*id);
         }
 
         log::info!(

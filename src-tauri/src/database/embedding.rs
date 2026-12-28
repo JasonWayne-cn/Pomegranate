@@ -78,16 +78,6 @@ impl Database {
         Ok(())
     }
 
-    /// 删除 legacy `note_embeddings` 中一篇文档的全部向量（旧表清理，trash 永久删除时用）
-    pub fn delete_note_embeddings(&self, note_id: i64) -> Result<(), AppError> {
-        let conn = self.conn_lock()?;
-        conn.execute(
-            "DELETE FROM note_embeddings WHERE note_id = ?1",
-            params![note_id],
-        )?;
-        Ok(())
-    }
-
     /// 笔记是否可参与向量索引（未删除 / 未隐藏 / 未加密）
     pub fn note_is_embeddable(&self, note_id: i64) -> Result<bool, AppError> {
         let conn = self.conn_lock()?;
@@ -165,11 +155,10 @@ impl Database {
         Ok(())
     }
 
-    /// 清空所有 chunk 向量（全量重建前调用；同时清理 legacy note_embeddings 遗留数据）
+    /// 清空所有 chunk 向量（全量重建前调用）
     pub fn clear_all_chunk_embeddings(&self) -> Result<(), AppError> {
         let conn = self.conn_lock()?;
         conn.execute("DELETE FROM chunk_embeddings", [])?;
-        let _ = conn.execute("DELETE FROM note_embeddings", []);
         Ok(())
     }
 
@@ -188,25 +177,6 @@ impl Database {
         let conn = self.conn_lock()?;
         let n: i64 = conn.query_row("SELECT COUNT(*) FROM chunk_embeddings", [], |r| r.get(0))?;
         Ok(n)
-    }
-
-    /// 旧表 note_embeddings 是否仍有遗留向量（升级后触发自动重建用）
-    pub fn has_legacy_note_embeddings(&self) -> Result<bool, AppError> {
-        let conn = self.conn_lock()?;
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='note_embeddings')",
-            [],
-            |r| r.get(0),
-        )?;
-        if exists == 0 {
-            return Ok(false);
-        }
-        let any: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM note_embeddings LIMIT 1)",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(any != 0)
     }
 
     /// chunk 级向量检索：每个文档取最相似 chunk。
