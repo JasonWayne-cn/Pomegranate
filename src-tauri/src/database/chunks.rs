@@ -142,6 +142,27 @@ impl Database {
         Ok(n)
     }
 
+    /// 列出可参与向量索引的 chunk：仅未删除 / 未隐藏 / 未加密的笔记
+    pub fn list_note_chunks_for_embedding(
+        &self,
+        note_id: i64,
+    ) -> Result<Vec<DocumentChunk>, AppError> {
+        let conn = self.conn_lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.note_id, c.chunk_index, c.source_type, c.heading, c.locator,
+                    c.start_line, c.end_line, c.content_hash
+               FROM note_chunks c
+               JOIN notes n ON n.id = c.note_id
+              WHERE c.note_id = ?1
+                AND n.is_deleted = 0 AND n.is_hidden = 0 AND n.is_encrypted = 0
+              ORDER BY c.chunk_index",
+        )?;
+        let rows = stmt
+            .query_map([note_id], row_to_chunk)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// FTS 命中 chunk id 列表（按 BM25 排序，过滤回收站/隐藏文档）。
     /// 查询串须为合法 FTS5 语法（可用 `cjk::build_fts_match_query` 构造）。
     pub fn search_chunk_ids(&self, fts_query: &str, limit: usize) -> Result<Vec<i64>, AppError> {

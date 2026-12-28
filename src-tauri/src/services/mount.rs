@@ -1970,6 +1970,7 @@ impl MountService {
             .unwrap_or_default();
         let chunks = super::chunker::Chunker::chunk(&rec.source_type, content);
         db.replace_note_chunks(rec.note_id, &title, &chunks)?;
+        crate::services::index_queue::enqueue_note(rec.note_id);
 
         let (fm, body) = parse_frontmatter(content);
         Self::refresh_tags_and_links(db, rec.note_id, fm.as_ref().map(|f| f.tags.clone()), &body);
@@ -2125,6 +2126,7 @@ impl MountService {
                 .unwrap_or_default();
             let chunks = super::chunker::Chunker::chunk("md", &updated);
             let _ = db.replace_note_chunks(note_id, &title, &chunks);
+            crate::services::index_queue::enqueue_note(note_id);
         } else {
             db.update_external_note_cache(
                 note_id,

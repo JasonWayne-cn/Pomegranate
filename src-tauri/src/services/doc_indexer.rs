@@ -302,6 +302,8 @@ impl DocIndexService {
         db.replace_note_chunks(note_id, &title, &chunks)?;
         db.update_document_fingerprint(note_id, source_hash, mtime, size)?;
         db.mark_document_indexed(note_id)?;
+        // chunk 已替换：重新排队 chunk 级向量（未启用 embedding 时静默忽略）
+        crate::services::index_queue::enqueue_note(note_id);
 
         Ok(IndexOutcome {
             action,

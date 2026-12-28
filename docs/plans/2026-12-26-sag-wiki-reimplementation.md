@@ -540,6 +540,14 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ✅ 索引快速路径：`mtime`/`size` 未变且索引有效时跳过文件哈希（大库启动对账降 I/O）。
 - ⏸ 冲突检测仍以 `documents.source_hash`（最近索引版本）为基线，未引入客户端打开版本 hash；需后续携带 base hash 的 API 改造。
 
+### P2 收尾：向量层切 `chunk_embeddings`（已完成）
+- ✅ 向量索引改为 chunk 级：`index_queue` / `reindex_notes` 统一走 `embedding::index_note_chunks`（`prepare_chunk_texts` 按 chunk locator 经 `DocTextService` 现切文本，不落库副本；先全部 embed 成功再事务替换 `chunk_embeddings`）。
+- ✅ 向量检索改为 `Database::search_chunks_vector`（`chunk_embeddings` join `note_chunks`，按文档聚合最相似 chunk）；RAG（`ai.rs`）与 `skills` 的 `search_notes` 向量分支按 chunk 现切片段作为上下文/摘要。
+- ✅ 全量重建目标 `list_note_ids_for_embedding` 覆盖有正文的内部笔记与已有 chunk 的外部文档；`clear_all_chunk_embeddings` 同时清理 legacy `note_embeddings` 遗留数据。
+- ✅ 升级衔接：启动时若 embedding 已启用、新表为空而旧 `note_embeddings` 有数据，自动 `enqueue_all` 后台重建（旧数据可完全重建，不做迁移）。
+- ✅ 向量维护：外部文档 `index_file` / `save_note` / `write_tags_to_markdown` / 写回成功后重新 `enqueue_note`；内部笔记仅在现有 chunk 与正文切块不一致时重建 chunk（避免无谓替换级联删除旧向量，保持「失败保留旧向量」）；回收站/隐藏文档不做 chunk 重建，加密笔记清理旧 chunk。
+- ⏸ 旧 `note_embeddings` 表本身（及 trash 清理调用）暂留：待新向量层稳定后随 M4 一起删表/删列。
+
 ### 验收标准
 - 挂载目录文件增删改 < 1s 反映到索引与 UI；`notes.content` 不再承载挂载文档正文。
 - 挂载 md 编辑保存写盘成功且 chunks/FTS 同步；二进制打开走源文件/转换产物。

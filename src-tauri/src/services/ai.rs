@@ -1770,7 +1770,7 @@ impl AiService {
         if let Some(cfg) = db.get_embedding_config()? {
             if cfg.is_enabled && cfg.dim > 0 {
                 match crate::services::embedding::embed(&cfg, query).await {
-                    Ok(vec) => match db.search_notes_vector(
+                    Ok(vec) => match db.search_chunks_vector(
                         &vec,
                         &cfg.model_id,
                         cfg.dim,
@@ -1778,15 +1778,41 @@ impl AiService {
                         scope_ids,
                     ) {
                         Ok(hits) if !hits.is_empty() => {
-                            log::info!(
-                                "[RAG] 向量检索命中 {} 条 (model={})",
-                                hits.len(),
-                                cfg.model_id
-                            );
-                            return Ok(hits
-                                .into_iter()
-                                .map(|(id, title, content, _)| (id, title, content))
-                                .collect());
+                            let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+                                .unwrap_or_else(|| std::path::Path::new(""));
+                            let mut out = Vec::with_capacity(hits.len());
+                            for (id, title, chunk_id, _) in hits {
+                                let content = db
+                                    .get_chunk(chunk_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|c| {
+                                        crate::services::doc_text::DocTextService::chunk_text(
+                                            db, data_dir, &c,
+                                        )
+                                        .ok()
+                                    })
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        crate::services::doc_text::DocTextService::full_text_anywhere(
+                                            db, id,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or_default();
+                                if !content.trim().is_empty() {
+                                    out.push((id, title, content));
+                                }
+                            }
+                            if !out.is_empty() {
+                                log::info!(
+                                    "[RAG] 向量检索命中 {} 条 (model={})",
+                                    out.len(),
+                                    cfg.model_id
+                                );
+                                return Ok(out);
+                            }
+                            log::debug!("[RAG] 向量命中片段正文为空，回退关键词");
                         }
                         Ok(_) => log::debug!("[RAG] 向量检索无命中，回退关键词"),
                         Err(e) => log::warn!("[RAG] 向量检索失败: {}，回退关键词", e),

@@ -201,6 +201,7 @@ impl WriteBackService {
             );
             let chunks = crate::services::chunker::Chunker::chunk("md", &rewritten);
             let _ = db.replace_note_chunks(note_id, &title, &chunks);
+            crate::services::index_queue::enqueue_note(note_id);
             // M3：写回成功清空 notes.content 镜像，cached hash 对齐源指纹
             let _ = db.sync_external_note_hash(note_id, &new_hash);
             if let Some(rid) = doc.as_ref().and_then(|d| d.root_id) {

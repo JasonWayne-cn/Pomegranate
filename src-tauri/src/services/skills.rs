@@ -1203,19 +1203,45 @@ async fn dispatch_search_notes_hybrid(
         if cfg.is_enabled && cfg.dim > 0 {
             if let Ok(vec) = crate::services::embedding::embed(&cfg, &a.query).await {
                 if let Ok(hits) =
-                    db.search_notes_vector(&vec, &cfg.model_id, cfg.dim, limit, scope_ids)
+                    db.search_chunks_vector(&vec, &cfg.model_id, cfg.dim, limit, scope_ids)
                 {
                     if !hits.is_empty() {
-                        log::info!("[RAG] search_notes 向量命中 {} 条", hits.len());
+                        let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+                            .unwrap_or_else(|| std::path::Path::new(""));
                         let hits_json: Vec<Value> = hits
                             .into_iter()
-                            .map(|(id, title, content, _)| {
+                            .filter_map(|(id, title, chunk_id, _)| {
+                                let content = db
+                                    .get_chunk(chunk_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|c| {
+                                        crate::services::doc_text::DocTextService::chunk_text(
+                                            db, data_dir, &c,
+                                        )
+                                        .ok()
+                                    })
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        crate::services::doc_text::DocTextService::full_text_anywhere(
+                                            db, id,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or_default();
                                 let snippet = summarize_content(&content, 250);
-                                json!({ "id": id, "title": title, "snippet": snippet })
+                                if snippet.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(json!({ "id": id, "title": title, "snippet": snippet }))
+                                }
                             })
                             .collect();
-                        return Ok(serde_json::to_string(&json!({ "hits": hits_json }))
-                            .unwrap_or_else(|_| "[]".to_string()));
+                        if !hits_json.is_empty() {
+                            log::info!("[RAG] search_notes 向量命中 {} 条", hits_json.len());
+                            return Ok(serde_json::to_string(&json!({ "hits": hits_json }))
+                                .unwrap_or_else(|_| "[]".to_string()));
+                        }
                     }
                 }
             }
