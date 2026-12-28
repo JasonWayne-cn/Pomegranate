@@ -493,18 +493,21 @@ fn walk_entry_allowed(scope: &MountSyncScope, root: &Path, entry: &walkdir::DirE
     scope_dir_allowed(scope, &rel_path_of(entry.path(), root))
 }
 
-/// 删除当前范围之外的影子文档（只删数据库行，不动磁盘文件）。
+/// 删除当前范围之外的挂载文档（只删数据库业务行，不动磁盘文件）。
 fn delete_out_of_scope_notes(
     db: &Database,
     mount_id: i64,
     scope: &MountSyncScope,
 ) -> Result<usize, AppError> {
-    let rows = db.list_external_path_index(mount_id)?;
-    let ids: Vec<i64> = rows
-        .into_iter()
-        .filter(|row| !scope_file_allowed(scope, &row.rel_path))
-        .map(|row| row.id)
+    let docs = db.list_documents_by_root(mount_id)?;
+    let ids: Vec<i64> = docs
+        .iter()
+        .filter(|d| !scope_file_allowed(scope, &d.rel_path))
+        .map(|d| d.note_id)
         .collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
     db.delete_notes_by_ids(&ids)
 }
 
@@ -651,8 +654,7 @@ impl MountService {
             normalized.sync_scope = Some(normalize_scope(scope.clone())?);
         }
 
-        let old = db
-            .get_external_mount_by_id(id)?
+        db.get_external_mount_by_id(id)?
             .ok_or_else(|| AppError::NotFound(format!("挂载点 {} 不存在", id)))?;
 
         db.update_external_mount_settings(id, &normalized)?;
@@ -666,18 +668,6 @@ impl MountService {
                 ),
                 Ok(_) => {}
                 Err(e) => log::warn!("[mount] 清理范围外影子文档失败: {}", e),
-            }
-        }
-
-        // 类型开关变化：关闭时把已索引文档标记 paused；重新开启时清空状态等待重抽
-        if let Some(new_types) = normalized.sync_types.as_ref() {
-            for category in ["text", "pdf", "epub", "word", "slide", "sheet"] {
-                let was = old.sync_types.enabled_category(category);
-                let now = new_types.enabled_category(category);
-                if was != now {
-                    let exts = extensions_for_category(category);
-                    db.set_external_notes_paused(id, exts, !now)?;
-                }
             }
         }
 
@@ -907,7 +897,9 @@ impl MountService {
         Ok((indexed, failed))
     }
 
-    /// 扫描一个挂载点，增量更新影子文档
+    /// 扫描一个挂载点（新索引内核）：按同步范围/类型开关增量索引并标记缺失。
+    ///
+    /// 保留旧命令返回结构与 `mount:scan-progress` 进度事件供前端挂载页使用。
     pub fn scan_mount<R: Runtime, E: Emitter<R>>(
         db: &Database,
         data_dir: &Path,
@@ -932,13 +924,10 @@ impl MountService {
             return Ok(result);
         }
 
-        // 先清掉磁盘上已经不存在的镜像目录，避免它们以"空壳 + 缺失文档"
-        // 的形式继续留在文档树里（手动扫描 / 轮询扫描都会走到这里）。
-        match Self::purge_vanished_external_dirs(db, mount) {
-            Ok(_) => {}
-            Err(e) => result
+        if let Err(e) = Self::purge_vanished_external_dirs(db, mount) {
+            result
                 .errors
-                .push(format!("清理已删除的外部目录失败: {}", e)),
+                .push(format!("清理已删除的外部目录失败: {}", e));
         }
 
         let files: Vec<PathBuf> = WalkDir::new(&root)
@@ -950,107 +939,23 @@ impl MountService {
                 e.file_type().is_file()
                     && !should_skip_file(e.path())
                     && classify_ext(&ext_lower(e.path())).is_some()
-                    && scope_file_allowed(
-                        &mount.sync_scope,
-                        &rel_path_of(e.path(), &root),
-                    )
+                    && scope_file_allowed(&mount.sync_scope, &rel_path_of(e.path(), &root))
             })
             .map(|e| e.path().to_path_buf())
             .collect();
 
         let total = files.len();
-        let mut seen_ids: Vec<i64> = Vec::with_capacity(total);
-
-        // 本轮磁盘上仍然存在的相对路径（含被类型开关暂停的文件）。
-        // 用于判断某条影子文档的旧路径是否已经消失，从而参与"移动匹配"。
-        let disk_rels: HashSet<String> = files
-            .iter()
-            .filter_map(|f| {
-                let rel = rel_path_of(f, &root);
-                if rel.is_empty() {
-                    None
-                } else {
-                    Some(rel)
-                }
-            })
-            .collect();
-
-        // 外部移动/归档识别：按 (mtime, size) 给"磁盘上已不存在的旧路径文档"建索引。
-        // 同指纹只对应一条文档时才认定为移动，避免把同大小同时间的多份文件配错。
-        // Office 临时/锁文件曾在旧版本被按扩展名误索引，这里清掉这些影子文档，
-        // 否则它们会以"缺失"状态留在挂载文件树里。
-        let (path_index, stale_temp_rows): (Vec<_>, Vec<_>) = db
-            .list_external_path_index(mount.id)
-            .unwrap_or_default()
-            .into_iter()
-            .partition(|row| !should_skip_rel(&row.rel_path));
-
-        // 范围外文档：本轮不扫描，且要从程序里删除（磁盘原文件不动）。
-        // 先算出来，避免它们进入"移动匹配"被误当成被移动的文档。
-        let out_of_scope_ids: Vec<i64> = path_index
-            .iter()
-            .filter(|row| !scope_file_allowed(&mount.sync_scope, &row.rel_path))
-            .map(|row| row.id)
-            .collect();
-        let path_index: Vec<_> = path_index
-            .into_iter()
-            .filter(|row| scope_file_allowed(&mount.sync_scope, &row.rel_path))
-            .collect();
-
-        for row in stale_temp_rows {
-            match db.delete_note(row.id) {
-                Ok(_) => log::info!("[mount] 清理临时文件索引: {}", row.rel_path),
-                Err(e) => result
-                    .errors
-                    .push(format!("清理临时文件索引失败 {}: {}", row.rel_path, e)),
-            }
-        }
-        let mut movable_by_fingerprint: HashMap<(i64, i64), Vec<_>> = HashMap::new();
-        // 内容指纹相同的旧路径文档（用于 mtime 被外部复制/归档工具刷新的场景）
-        let mut movable_by_hash: HashMap<String, Vec<_>> = HashMap::new();
-        for row in path_index {
-            if disk_rels.contains(&row.rel_path) {
-                continue;
-            }
-            if let (Some(mtime), Some(size)) = (row.mtime, row.size) {
-                movable_by_fingerprint
-                    .entry((mtime, size))
-                    .or_default()
-                    .push(row.clone());
-            }
-            if let Some(hash) = row.source_hash.as_deref().filter(|h| !h.is_empty()) {
-                movable_by_hash
-                    .entry(hash.to_string())
-                    .or_default()
-                    .push(row);
-            }
-        }
-        let mut relocated_ids: HashSet<i64> = HashSet::new();
-
+        let mut disk_rels: HashSet<String> = HashSet::with_capacity(total);
         for (idx, file) in files.iter().enumerate() {
-            let ext = ext_lower(file);
-            let kind = match classify_ext(&ext) {
-                Some(k) => k,
-                None => continue,
-            };
-            // 类型被关闭：跳过索引；已索引的 paused 文档不会被 mark_missing 标记缺失
-            if !type_enabled(&mount.sync_types, kind) {
-                continue;
-            }
             let rel = rel_path_of(file, &root);
             if rel.is_empty() {
                 continue;
             }
-            let file_name = file
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let stem = file
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "未命名".to_string());
-
+            disk_rels.insert(rel.clone());
+            let ext = ext_lower(file);
+            let Some(kind) = classify_ext(&ext) else {
+                continue;
+            };
             if emit_progress {
                 let _ = emitter.emit(
                     "mount:scan-progress",
@@ -1058,358 +963,70 @@ impl MountService {
                         mount_id: mount.id,
                         current: idx + 1,
                         total,
-                        file_name: file_name.clone(),
+                        file_name: file
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default(),
                     },
                 );
             }
-
-            let meta = match std::fs::metadata(file) {
-                Ok(m) => m,
-                Err(e) => {
-                    result.errors.push(format!("{}: 读取元数据失败 - {}", rel, e));
-                    continue;
-                }
-            };
-            let mtime = read_file_mtime(file).unwrap_or(0);
-            let size = meta.len() as i64;
-
-            let existing = match db.find_external_note(mount.id, &rel) {
-                Ok(v) => v,
-                Err(e) => {
-                    result.errors.push(format!("{}: 去重查询失败 - {}", rel, e));
-                    continue;
-                }
-            };
-
-            // 外部归档/改名：新路径查不到影子文档时，用 (size, mtime) 匹配
-            // 磁盘上已不存在的旧路径文档。命中即沿用原 note id，并把镜像文件夹
-            // 挪到新位置；内容没变，不需要重新抽取。
-            if existing.is_none() {
-                if let Some(candidate) = movable_by_fingerprint
-                    .get(&(mtime, size))
-                    .and_then(|list| {
-                        let mut iter = list
-                            .iter()
-                            .filter(|r| !relocated_ids.contains(&r.id))
-                            .filter(|r| {
-                                // 文件类型变了（如 pdf → docx）不算移动
-                                r.source_type
-                                    .as_deref()
-                                    .and_then(|t| classify_ext(&t.to_ascii_lowercase()))
-                                    .map(|k| k == kind)
-                                    .unwrap_or(true)
-                            });
-                        let first = iter.next()?;
-                        // 多份同指纹文件同时移动时无法判断对应关系 → 放弃匹配
-                        if iter.next().is_some() {
-                            None
-                        } else {
-                            Some(first.clone())
-                        }
-                    })
-                {
-                    let folder_id = db
-                        .ensure_external_folder(
-                            mount.id,
-                            mount.root_folder_id,
-                            &parent_rel(&rel),
-                        )
-                        .unwrap_or(mount.root_folder_id);
-                    if db
-                        .relocate_external_note(candidate.id, &rel, folder_id)
-                        .is_ok()
-                    {
-                        relocated_ids.insert(candidate.id);
-                        seen_ids.push(candidate.id);
-                        result.updated += 1;
-                        result.scanned += 1;
-                        continue;
-                    }
-                }
+            if !type_enabled(&mount.sync_types, kind) {
+                continue;
             }
-
-            // 源文件 size/mtime 未变 → 跳过抽取
-            if let Some(row) = &existing {
-                if row.source_hash.is_some()
-                    && row.source_mtime == Some(mtime)
-                    && row.source_size == Some(size)
-                {
-                    seen_ids.push(row.id);
-                    result.unchanged += 1;
-                    continue;
-                }
-                // 二进制文档：影子文档被用户编辑过 + 原文件变了 → 不覆盖，标记陈旧
-                if kind.is_binary() && row.user_edited() {
-                    let _ = db.mark_external_stale(
-                        row.id,
-                        Some("原文件已更新，但影子文档有本地编辑，未自动覆盖"),
-                    );
-                    seen_ids.push(row.id);
-                    result.stale += 1;
-                    result.scanned += 1;
-                    continue;
-                }
-            }
-
-            let folder_id = db
-                .ensure_external_folder(mount.id, mount.root_folder_id, &parent_rel(&rel))
-                .unwrap_or(mount.root_folder_id);
-            let abs_path = file.to_string_lossy().to_string();
-
-            // 抽取正文 + 原文件指纹
-            let (_content, source_hash, title, fm_tags, body) = match kind {
-                MountFileKind::Text => {
-                    let content = match read_text_auto_encoding(file) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            result.errors.push(format!("{}: 读取失败 - {}", rel, e));
-                            if let Some(row) = &existing {
-                                seen_ids.push(row.id);
-                            }
-                            continue;
-                        }
-                    };
-                    let source_hash = sha256_hex(&content);
-                    let (fm, body) = parse_frontmatter(&content);
-                    let title = fm
-                        .as_ref()
-                        .and_then(|f| f.title.clone())
-                        .or_else(|| extract_title(&body))
-                        .unwrap_or_else(|| stem.clone());
-                    let tags = fm.as_ref().map(|f| f.tags.clone());
-                    (content, source_hash, title, tags, body)
-                }
-                _ => {
-                    let source_hash = match sha256_file_hex(file) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            result
-                                .errors
-                                .push(format!("{}: 计算文件指纹失败 - {}", rel, e));
-                            if let Some(row) = &existing {
-                                seen_ids.push(row.id);
-                            }
-                            continue;
-                        }
-                    };
-                    match extract_binary_content(file, kind, &mount.sync_types) {
-                        Ok(content) => (content, source_hash, stem.clone(), None, String::new()),
-                        Err(e) => {
-                            let err_msg = e.to_string();
-                            result
-                                .errors
-                                .push(format!("{}: 抽取失败 - {}", rel, err_msg));
-                            result.stale += 1;
-                            if let Some(row) = &existing {
-                                // 记录本轮指纹，避免每 10 秒重复解析坏文件；
-                                // 用户可在编辑器里手动「重新抽取」。
-                                let _ = db.set_external_source_fingerprint(
-                                    row.id,
-                                    &source_hash,
-                                    mtime,
-                                    size,
-                                );
-                                let _ = db.set_external_index_status(
-                                    row.id,
-                                    "failed",
-                                    Some(&err_msg),
-                                    true,
-                                );
-                                seen_ids.push(row.id);
-                            } else {
-                                // 建一条空占位，让文件在树里可见并显示错误
-                                let empty = String::new();
-                                let empty_hash = sha256_hex(&empty);
-                                if let Ok((id, _)) = db.upsert_external_note(
-                                    mount.id,
-                                    &rel,
-                                    folder_id,
-                                    &stem,
-                                    &empty,
-                                    &source_hash,
-                                    &empty_hash,
-                                    &empty_hash,
-                                    mtime,
-                                    size,
-                                    Some(&abs_path),
-                                    Some(&ext),
-                                    Some("failed"),
-                                    Some(&err_msg),
-                                    true,
-                                ) {
-                                    seen_ids.push(id);
-                                    result.added += 1;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-            };
-
-            // M3：不再写 notes.content 镜像；cached hash 对齐源指纹
-            let indexed_hash = source_hash.clone();
-
-            // 外部归档/改名后若 mtime 被工具刷新（(mtime, size) 指纹已变），
-            // 但文件内容未变：再按内容指纹匹配旧路径的缺失影子文档，沿用原 note id。
-            if existing.is_none() {
-                if let Some(candidate) = movable_by_hash
-                    .get(&source_hash)
-                    .and_then(|list| {
-                        let mut iter = list
-                            .iter()
-                            .filter(|r| !relocated_ids.contains(&r.id))
-                            .filter(|r| {
-                                r.source_type
-                                    .as_deref()
-                                    .and_then(|t| classify_ext(&t.to_ascii_lowercase()))
-                                    .map(|k| k == kind)
-                                    .unwrap_or(true)
-                            });
-                        let first = iter.next()?;
-                        if iter.next().is_some() {
-                            None
-                        } else {
-                            Some(first.clone())
-                        }
-                    })
-                {
-                    let folder_id = db
-                        .ensure_external_folder(
-                            mount.id,
-                            mount.root_folder_id,
-                            &parent_rel(&rel),
-                        )
-                        .unwrap_or(mount.root_folder_id);
-                    if db
-                        .relocate_external_note(candidate.id, &rel, folder_id)
-                        .is_ok()
-                    {
-                        let _ = db.set_external_source_fingerprint(
-                            candidate.id,
-                            &source_hash,
-                            mtime,
-                            size,
-                        );
-                        relocated_ids.insert(candidate.id);
-                        seen_ids.push(candidate.id);
-                        result.updated += 1;
-                        result.scanned += 1;
-                        continue;
-                    }
-                }
-            }
-
-            let src_type = if kind.is_binary() {
-                // 二进制文档始终保留类型，供 PDF/Word/Excel 预览；
-                // 不会被现有写回逻辑处理（写回只认 "md"）
-                Some(ext.as_str())
-            } else if mount.read_only {
-                None
-            } else if ext == "txt" || ext == "text" {
-                Some("txt")
-            } else {
-                Some("md")
-            };
-
-            match db.upsert_external_note(
-                mount.id,
-                &rel,
-                folder_id,
-                &title,
-                // M3：正文唯一真相是磁盘文件，不再镜像进 notes.content
-                "",
-                &source_hash,
-                &source_hash,
-                &indexed_hash,
-                mtime,
-                size,
-                Some(&abs_path),
-                src_type,
-                Some("ok"),
-                None,
-                kind.is_binary(),
+            match super::doc_indexer::DocIndexService::index_file(
+                db,
+                data_dir,
+                Some(mount.id),
+                &root,
+                file,
+                false,
             ) {
-                Ok((note_id, was_new)) => {
-                    seen_ids.push(note_id);
-                    if was_new {
-                        result.added += 1;
-                    } else {
-                        result.updated += 1;
-                    }
+                Ok(out) => {
                     result.scanned += 1;
-
-                    let _ = db.set_writeback_mtime(note_id, mtime);
-                    Self::refresh_tags_and_links(db, note_id, fm_tags, &body);
+                    match out.action {
+                        "indexed" => result.added += 1,
+                        "updated" => result.updated += 1,
+                        _ => {}
+                    }
                 }
                 Err(e) => {
-                    result.errors.push(format!("{}: 写入索引失败 - {}", rel, e));
-                    if let Some(row) = &existing {
-                        seen_ids.push(row.id);
-                    }
+                    result.errors.push(format!("{}: 索引失败 - {}", rel, e));
                 }
             }
         }
 
-        if !out_of_scope_ids.is_empty() {
-            match db.delete_notes_by_ids(&out_of_scope_ids) {
-                Ok(n) => log::info!(
-                    "[mount] {}: 删除 {} 篇移出同步范围的影子文档",
-                    mount.name,
-                    n
-                ),
-                Err(e) => result
-                    .errors
-                    .push(format!("清理范围外影子文档失败: {}", e)),
-            }
-        }
-
-        match db.mark_external_missing_except(mount.id, &seen_ids) {
-            Ok(n) => result.missing = n,
-            Err(e) => result.errors.push(format!("标记缺失文件失败: {}", e)),
-        }
-
-        // 清理归档/移动后残留的重复缺失行（历史遗留、扫描间隙产生的新旧并存等）：
-        // 仅当同挂载内已有活跃影子文档与其内容或文件名+标题一致时才删除，避免误删。
-        match db.purge_replaced_missing_external_notes(mount.id) {
-            Ok(n) => {
-                if n > 0 {
-                    result.missing = result.missing.saturating_sub(n);
-                    log::info!("[mount] {}: 清理被替代的缺失影子文档 {} 篇", mount.name, n);
+        // 缺失对账：文档存在、磁盘已无该文件、且类型未被关闭
+        let filter = MountPathFilter {
+            root: root.clone(),
+            scope: mount.sync_scope.clone(),
+            types: mount.sync_types.clone(),
+        };
+        if let Ok(docs) = db.list_documents_by_root(mount.id) {
+            for d in docs {
+                if d.status != "ok" || disk_rels.contains(&d.rel_path) {
+                    continue;
+                }
+                if !filter.allows_rel(&d.rel_path) {
+                    continue;
+                }
+                if super::doc_indexer::DocIndexService::mark_missing(
+                    db,
+                    Some(mount.id),
+                    &d.rel_path,
+                )
+                .is_ok()
+                {
+                    result.missing += 1;
                 }
             }
-            Err(e) => result
-                .errors
-                .push(format!("清理重复缺失文档失败: {}", e)),
         }
 
-        // 文件被移动/归档后，旧目录会变成空壳；清掉它们让文档目录树与磁盘一致。
-        // 仍挂着缺失文档或暂停文档的文件夹不会被删除，内容可恢复。
-        match db.prune_empty_external_folders(mount.id) {
-            Ok(n) if n > 0 => {
-                log::info!("[mount] {}: 清理空镜像文件夹 {} 个", mount.name, n);
-            }
-            Ok(_) => {}
-            Err(e) => result.errors.push(format!("清理空镜像文件夹失败: {}", e)),
-        }
-
-        // M1 双写过渡：本轮磁盘文件同步进新索引内核（documents / chunks / FTS）
-        let (idx_synced, idx_failed, idx_missing) =
-            Self::sync_mount_documents_index(db, data_dir, mount, &root, &files);
-        if idx_failed > 0 || idx_missing > 0 {
-            log::info!(
-                "[mount] {}: 双写索引 synced={} failed={} missing={}",
-                mount.name,
-                idx_synced,
-                idx_failed,
-                idx_missing
-            );
+        if let Err(e) = db.prune_empty_external_folders(mount.id) {
+            result.errors.push(format!("清理空镜像文件夹失败: {}", e));
         }
         // M3：新内核接管后清理本挂载的历史正文镜像
         let _ = db.clear_external_mirror_content(Some(mount.id));
-
         let _ = db.touch_external_mount_scan(mount.id);
-
         Ok(result)
     }
 
@@ -1424,59 +1041,6 @@ impl MountService {
         tags.extend(extract_inline_hashtags(body));
         let _ = db.sync_note_tags(note_id, &tags);
         let _ = db.rebuild_note_links_from_content(note_id, body);
-    }
-
-    /// 用当前磁盘文件重新抽取并更新影子缓存
-    fn extract_and_update(
-        db: &Database,
-        meta: &crate::database::mounts::ExternalNoteMeta,
-        path: &Path,
-        mtime: i64,
-        size: i64,
-    ) -> Result<String, AppError> {
-        let ext = meta
-            .source_type
-            .clone()
-            .unwrap_or_else(|| ext_lower(path));
-        let kind = classify_ext(&ext).ok_or_else(|| {
-            AppError::Custom(format!("不支持的源文件类型: {}", ext))
-        })?;
-
-        let (content, source_hash, tags, body) = match kind {
-            MountFileKind::Text => {
-                let content = read_text_auto_encoding(path)?;
-                let source_hash = sha256_hex(&content);
-                let (fm, body) = parse_frontmatter(&content);
-                (content, source_hash, fm.map(|f| f.tags), body)
-            }
-            _ => {
-                let settings = db
-                    .list_external_mounts()
-                    .ok()
-                    .and_then(|mounts| mounts.into_iter().find(|m| m.id == meta.mount_id))
-                    .map(|m| m.sync_types)
-                    .unwrap_or_default();
-                let source_hash = sha256_file_hex(path)?;
-                let content = extract_binary_content(path, kind, &settings)?;
-                (content, source_hash, None, String::new())
-            }
-        };
-
-        let content_hash = sha256_hex(&content);
-        db.update_external_note_cache(
-            meta.note_id,
-            &content,
-            &source_hash,
-            &content_hash,
-            &content_hash,
-            mtime,
-            size,
-            Some("ok"),
-            None,
-        )?;
-        Self::refresh_tags_and_links(db, meta.note_id, tags, &body);
-        let _ = db.set_writeback_mtime(meta.note_id, mtime);
-        Ok(content)
     }
 
     /// M2：进程级 data_dir（二进制转换产物目录），运行时由 lib.rs 注入；
@@ -1603,174 +1167,17 @@ impl MountService {
         })
     }
 
-    /// 打开外部文件：读磁盘最新内容并同步影子缓存。
-    ///
-    /// - 原文件未变：直接返回缓存
-    /// - 原文件变了 + 影子文档未编辑：自动重新抽取
-    /// - 原文件变了 + 影子文档已编辑：标记 stale，保留本地编辑
+    /// 打开外部文件：正文经 DocTextService 读磁盘/转换产物，磁盘变化时增量重建索引。
     pub fn open_note(db: &Database, note_id: i64) -> Result<MountOpenResult, AppError> {
-        // M2：新模型 documents 优先，正文经 DocTextService 现读
-        if let Some(rec) = db.get_document(note_id)? {
-            return Self::open_document_note(db, &rec);
-        }
-        let meta = db
-            .get_external_note_meta(note_id)?
+        let rec = db
+            .get_document(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
-        let cached = db
-            .get_note(note_id)?
-            .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", note_id)))?
-            .content;
-        let user_edited = match (&meta.content_hash, &meta.indexed_hash) {
-            (Some(cur), Some(base)) => cur != base,
-            _ => false,
-        };
-        let ext_for_kind = meta
-            .source_type
-            .clone()
-            .unwrap_or_else(|| ext_lower(Path::new(&meta.abs_path)));
-        let is_binary = classify_ext(&ext_for_kind)
-            .map(|k| k.is_binary())
-            .unwrap_or(false);
-
-        let path = Path::new(&meta.abs_path);
-        if !path.is_file() {
-            return Ok(MountOpenResult {
-                note_id,
-                content: cached,
-                rel_path: meta.rel_path,
-                read_only: meta.read_only,
-                missing: true,
-                stale: meta.stale,
-                user_edited,
-                status: meta.status,
-                error: meta.error,
-                source_type: meta.source_type,
-            });
-        }
-
-        let mtime = read_file_mtime(path).unwrap_or(0);
-        let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-        let source_changed = mtime != meta.mtime || size != meta.size;
-
-        if !source_changed {
-            return Ok(MountOpenResult {
-                note_id,
-                content: cached,
-                rel_path: meta.rel_path,
-                read_only: meta.read_only,
-                missing: false,
-                stale: meta.stale,
-                user_edited,
-                status: meta.status,
-                error: meta.error,
-                source_type: meta.source_type,
-            });
-        }
-
-        // 文本文件的用户编辑会通过既有写回机制同步到磁盘；
-        // 只有二进制文档（PDF/Word/Excel）的本地编辑不会被写回，才需要冲突保护。
-        if is_binary && user_edited {
-            let _ = db.mark_external_stale(
-                note_id,
-                Some("原文件已更新，但影子文档有本地编辑，未自动覆盖"),
-            );
-            return Ok(MountOpenResult {
-                note_id,
-                content: cached,
-                rel_path: meta.rel_path,
-                read_only: meta.read_only,
-                missing: false,
-                stale: true,
-                user_edited: true,
-                status: Some("stale".into()),
-                error: Some("原文件已更新，但影子文档有本地编辑".into()),
-                source_type: meta.source_type,
-            });
-        }
-
-        match Self::extract_and_update(db, &meta, path, mtime, size) {
-            Ok(content) => Ok(MountOpenResult {
-                note_id,
-                content,
-                rel_path: meta.rel_path,
-                read_only: meta.read_only,
-                missing: false,
-                stale: false,
-                user_edited: false,
-                status: Some("ok".into()),
-                error: None,
-                source_type: meta.source_type,
-            }),
-            Err(e) => {
-                let err = e.to_string();
-                let _ = db.set_external_index_status(note_id, "failed", Some(&err), true);
-                Ok(MountOpenResult {
-                    note_id,
-                    content: cached,
-                    rel_path: meta.rel_path,
-                    read_only: meta.read_only,
-                    missing: false,
-                    stale: true,
-                    user_edited: false,
-                    status: Some("failed".into()),
-                    error: Some(err),
-                    source_type: meta.source_type,
-                })
-            }
-        }
+        Self::open_document_note(db, &rec)
     }
 
-    /// 查询影子文档是否落后于原文件
+    /// 查询外部文档状态：stale 对比磁盘 mtime/size，user_edited 对比缓存 hash
     pub fn note_status(db: &Database, note_id: i64) -> Result<MountNoteStatus, AppError> {
-        // M2：documents 模型优先，stale 对比磁盘 mtime/size，user_edited 对比缓存 hash
-        if let Some(rec) = db.get_document(note_id)? {
-            let mount = rec
-                .root_id
-                .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
-            let read_only = mount.as_ref().map(|m| m.read_only).unwrap_or(false);
-            let path = Path::new(&rec.source_path);
-            let exists = path.is_file();
-            let source_mtime = if exists {
-                read_file_mtime(path).unwrap_or(0)
-            } else {
-                0
-            };
-            let source_size = if exists {
-                std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
-            } else {
-                0
-            };
-            let failed = rec.index_status == "failed";
-            let stale = rec.status == "missing"
-                || !exists
-                || failed
-                || source_mtime != rec.mtime
-                || source_size != rec.size;
-            let user_edited = Self::document_user_edited(db, note_id, &rec.source_hash);
-            let ext = ext_lower(Path::new(&rec.source_path));
-            let status = if !exists || rec.status == "missing" {
-                "missing"
-            } else if failed {
-                "failed"
-            } else {
-                "ok"
-            };
-            return Ok(MountNoteStatus {
-                note_id,
-                external: true,
-                read_only,
-                stale,
-                user_edited,
-                status: Some(status.to_string()),
-                error: rec.index_error.clone(),
-                source_type: Some(rec.source_type.clone()),
-                source_ext: if ext.is_empty() { None } else { Some(ext) },
-                indexed_at: rec.indexed_at.clone(),
-                source_mtime,
-                indexed_mtime: Some(rec.mtime),
-            });
-        }
-        let Some(meta) = db.get_external_note_meta(note_id)? else {
+        let Some(rec) = db.get_document(note_id)? else {
             return Ok(MountNoteStatus {
                 note_id,
                 external: false,
@@ -1786,107 +1193,92 @@ impl MountService {
                 indexed_mtime: None,
             });
         };
-
-        let user_edited = match (&meta.content_hash, &meta.indexed_hash) {
-            (Some(cur), Some(base)) => cur != base,
-            _ => false,
-        };
-        let path = Path::new(&meta.abs_path);
-        let source_mtime = if path.is_file() {
+        let mount = rec
+            .root_id
+            .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
+        let read_only = mount.as_ref().map(|m| m.read_only).unwrap_or(false);
+        let path = Path::new(&rec.source_path);
+        let exists = path.is_file();
+        let source_mtime = if exists {
             read_file_mtime(path).unwrap_or(0)
         } else {
             0
         };
-        let source_size = if path.is_file() {
+        let source_size = if exists {
             std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
         } else {
             0
         };
-        let source_changed = meta.missing
-            || source_mtime != meta.mtime
-            || source_size != meta.size;
-
-        let ext = ext_lower(Path::new(&meta.abs_path));
+        let failed = rec.index_status == "failed";
+        let stale = rec.status == "missing"
+            || !exists
+            || failed
+            || source_mtime != rec.mtime
+            || source_size != rec.size;
+        let user_edited = Self::document_user_edited(db, note_id, &rec.source_hash);
+        let ext = ext_lower(Path::new(&rec.source_path));
+        let status = if !exists || rec.status == "missing" {
+            "missing"
+        } else if failed {
+            "failed"
+        } else {
+            "ok"
+        };
         Ok(MountNoteStatus {
             note_id,
             external: true,
-            read_only: meta.read_only,
-            stale: meta.stale || source_changed,
+            read_only,
+            stale,
             user_edited,
-            status: meta.status,
-            error: meta.error,
-            source_type: meta.source_type,
+            status: Some(status.to_string()),
+            error: rec.index_error.clone(),
+            source_type: Some(rec.source_type.clone()),
             source_ext: if ext.is_empty() { None } else { Some(ext) },
-            indexed_at: meta.indexed_at,
+            indexed_at: rec.indexed_at.clone(),
             source_mtime,
-            indexed_mtime: Some(meta.mtime),
+            indexed_mtime: Some(rec.mtime),
         })
     }
 
-    /// 强制重新抽取（会覆盖影子文档的本地编辑）
+    /// 强制重新抽取外部文档（重建 documents 指纹、转换产物与 chunks）
     pub fn reextract(db: &Database, note_id: i64) -> Result<MountOpenResult, AppError> {
-        if let Some(rec) = db.get_document(note_id)? {
-            let path = Path::new(&rec.source_path);
-            if !path.is_file() {
-                return Err(AppError::NotFound(format!(
-                    "源文件不存在: {}",
-                    rec.source_path
-                )));
-            }
-            let root_path = Self::doc_root_path(db, &rec);
-            let data_dir = Self::doc_data_dir();
-            super::doc_indexer::DocIndexService::index_file(
-                db,
-                &data_dir,
-                rec.root_id,
-                &root_path,
-                path,
-                true,
-            )?;
-            let rec2 = db.get_document(note_id)?.unwrap_or(rec);
-            let content =
-                crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
-                    .unwrap_or_default();
-            let mount = rec2
-                .root_id
-                .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
-            return Ok(MountOpenResult {
-                note_id,
-                content,
-                rel_path: rec2.rel_path.clone(),
-                read_only: mount.as_ref().map(|m| m.read_only).unwrap_or(false),
-                missing: false,
-                stale: false,
-                user_edited: false,
-                status: Some("ok".into()),
-                error: None,
-                source_type: Some(rec2.source_type.clone()),
-            });
-        }
-        let meta = db
-            .get_external_note_meta(note_id)?
+        let rec = db
+            .get_document(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
-        let path = Path::new(&meta.abs_path);
+        let path = Path::new(&rec.source_path);
         if !path.is_file() {
             return Err(AppError::NotFound(format!(
                 "源文件不存在: {}",
-                meta.abs_path
+                rec.source_path
             )));
         }
-        let mtime = read_file_mtime(path).unwrap_or(0);
-        let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-        let content = Self::extract_and_update(db, &meta, path, mtime, size)?;
+        let root_path = Self::doc_root_path(db, &rec);
+        let data_dir = Self::doc_data_dir();
+        super::doc_indexer::DocIndexService::index_file(
+            db,
+            &data_dir,
+            rec.root_id,
+            &root_path,
+            path,
+            true,
+        )?;
+        let rec2 = db.get_document(note_id)?.unwrap_or(rec);
+        let content = crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+            .unwrap_or_default();
+        let mount = rec2
+            .root_id
+            .and_then(|rid| db.get_external_mount_by_id(rid).ok().flatten());
         Ok(MountOpenResult {
             note_id,
             content,
-            rel_path: meta.rel_path,
-            read_only: meta.read_only,
+            rel_path: rec2.rel_path.clone(),
+            read_only: mount.as_ref().map(|m| m.read_only).unwrap_or(false),
             missing: false,
             stale: false,
             user_edited: false,
             status: Some("ok".into()),
             error: None,
-            source_type: meta.source_type,
+            source_type: Some(rec2.source_type.clone()),
         })
     }
 
@@ -1954,14 +1346,6 @@ impl MountService {
         db.update_document_fingerprint(rec.note_id, &hash, mtime, size)?;
         db.mark_document_indexed(rec.note_id)?;
         db.sync_external_note_hash(rec.note_id, &hash)?;
-        // 双写：同步 legacy ext_* 元数据（旧挂载 UI 读取）
-        if let Some(rid) = rec.root_id {
-            if !db.is_builtin_root(rid).unwrap_or(false) {
-                let _ = db.sync_note_external_index_meta(
-                    rec.note_id, &hash, mtime, size, "ok", None, false,
-                );
-            }
-        }
         let _ = db.set_writeback_mtime(rec.note_id, mtime);
 
         let title = db
@@ -1989,68 +1373,10 @@ impl MountService {
         note_id: i64,
         content: &str,
     ) -> Result<MountSaveResult, AppError> {
-        if let Some(rec) = db.get_document(note_id)? {
-            return Self::save_document_note(db, &rec, content);
-        }
-        let meta = db
-            .get_external_note_meta(note_id)?
+        let rec = db
+            .get_document(note_id)?
             .ok_or_else(|| AppError::NotFound(format!("外部文档 {} 不存在", note_id)))?;
-        let ext = meta
-            .source_type
-            .clone()
-            .unwrap_or_else(|| ext_lower(Path::new(&meta.abs_path)));
-        let is_binary = classify_ext(&ext).map(|k| k.is_binary()).unwrap_or(false);
-        if is_binary {
-            return Err(AppError::InvalidInput(
-                "PDF / Word / Excel 影子文档不能写回原文件；编辑仅保存在数据库".into(),
-            ));
-        }
-        if meta.read_only {
-            return Err(AppError::InvalidInput("该挂载点为只读，不能保存到原文件".into()));
-        }
-        if meta.missing {
-            return Err(AppError::NotFound("源文件已缺失，无法保存".into()));
-        }
-
-        let path = Path::new(&meta.abs_path);
-        if !path.is_file() {
-            return Err(AppError::NotFound(format!("源文件不存在: {}", meta.abs_path)));
-        }
-
-        // mtime 冲突检测（秒级；与现有写回语义一致）
-        let disk_mtime = read_file_mtime(path).unwrap_or(0);
-        if meta.mtime > 0 && disk_mtime != meta.mtime {
-            return Err(AppError::InvalidInput(
-                "外部文件已被其他程序修改，请重新打开确认后再保存".into(),
-            ));
-        }
-
-        std::fs::write(path, content)?;
-        let mtime = read_file_mtime(path).unwrap_or(0);
-        let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
-        let hash = sha256_hex(content);
-        db.update_external_note_cache(
-            note_id,
-            content,
-            &hash,
-            &hash,
-            &hash,
-            mtime,
-            size,
-            Some("ok"),
-            None,
-        )?;
-        let _ = db.set_writeback_mtime(note_id, mtime);
-
-        let (fm, body) = parse_frontmatter(content);
-        Self::refresh_tags_and_links(db, note_id, fm.as_ref().map(|f| f.tags.clone()), &body);
-
-        Ok(MountSaveResult {
-            note_id,
-            mtime,
-            size,
-            hash,
-        })
+        Self::save_document_note(db, &rec, content)
     }
 
     /// 把标签写回挂载 Markdown 源文件的 frontmatter。
@@ -2115,31 +1441,17 @@ impl MountService {
         let mtime = read_file_mtime(path).unwrap_or(0);
         let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
         let hash = sha256_hex(&updated);
-        if db.get_document(note_id)?.is_some() {
-            // M2：documents 模型不写正文镜像，只更新指纹并重建 chunks
-            db.update_document_fingerprint(note_id, &hash, mtime, size)?;
-            db.mark_document_indexed(note_id)?;
-            db.sync_external_note_hash(note_id, &hash)?;
-            let title = db
-                .get_note(note_id)?
-                .map(|n| n.title)
-                .unwrap_or_default();
-            let chunks = super::chunker::Chunker::chunk("md", &updated);
-            let _ = db.replace_note_chunks(note_id, &title, &chunks);
-            crate::services::index_queue::enqueue_note(note_id);
-        } else {
-            db.update_external_note_cache(
-                note_id,
-                &updated,
-                &hash,
-                &hash,
-                &hash,
-                mtime,
-                size,
-                Some("ok"),
-                None,
-            )?;
-        }
+        // documents 模型不写正文镜像，只更新指纹并重建 chunks
+        db.update_document_fingerprint(note_id, &hash, mtime, size)?;
+        db.mark_document_indexed(note_id)?;
+        db.sync_external_note_hash(note_id, &hash)?;
+        let title = db
+            .get_note(note_id)?
+            .map(|n| n.title)
+            .unwrap_or_default();
+        let chunks = super::chunker::Chunker::chunk("md", &updated);
+        let _ = db.replace_note_chunks(note_id, &title, &chunks);
+        crate::services::index_queue::enqueue_note(note_id);
         let _ = db.set_writeback_mtime(note_id, mtime);
         Ok(())
     }
@@ -2172,9 +1484,9 @@ impl MountService {
             if rel.is_empty() {
                 continue;
             }
-            if let Some(row) = db.find_external_note(mount.id, &rel)? {
-                Self::reextract(db, row.id)?;
-                return Ok(Some(row.id));
+            if let Some(rec) = db.find_document_by_root_rel(Some(mount.id), &rel)? {
+                Self::reextract(db, rec.note_id)?;
+                return Ok(Some(rec.note_id));
             }
         }
         Ok(None)
@@ -2593,7 +1905,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&app_data);
     }
 
-    /// 清理正文镜像不得覆盖用户未写回的编辑（content_hash 偏离抽取基线）
+    /// 清理正文镜像不得覆盖用户未写回的编辑（content_hash 偏离源指纹）
     #[test]
     fn clear_external_mirror_skips_user_edited_notes() {
         let db = Database::init(":memory:").unwrap();
@@ -2608,8 +1920,9 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&app_data).unwrap();
         let file = root.join("edited.md");
-        std::fs::write(&file, "# 磁盘\ndisk body\n").unwrap();
-        let disk_hash = sha256_hex("# 磁盘\ndisk body\n");
+        std::fs::write(&file, "# 磁盘
+disk body
+").unwrap();
 
         let mount = db
             .create_external_mount(&ExternalMountInput {
@@ -2623,35 +1936,28 @@ mod tests {
                 sync_scope: MountSyncScope::default(),
             })
             .unwrap();
+        MountService::reconcile_mount_index(&db, &app_data, &mount).unwrap();
+        let rec = db
+            .find_document_by_root_rel(Some(mount.id), "edited.md")
+            .unwrap()
+            .unwrap();
+
         // 用户在数据库里改了影子正文（冲突时“仅停留在数据库里”的编辑）
         let edited_content = "用户本地编辑的内容";
         let edited_hash = sha256_hex(edited_content);
-        let (shadow_id, _) = db
-            .upsert_external_note(
-                mount.id,
-                "edited.md",
-                mount.root_folder_id,
-                "edited",
-                edited_content,
-                &disk_hash,
-                &edited_hash,
-                &disk_hash, // 抽取基线仍是磁盘原内容
-                1,
-                edited_content.len() as i64,
-                Some(&file.to_string_lossy()),
-                Some("md"),
-                Some("ok"),
-                None,
-                false,
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2, content_hash = ?3 WHERE id = ?1",
+                rusqlite::params![rec.note_id, edited_content, edited_hash],
             )
             .unwrap();
-        MountService::reconcile_mount_index(&db, &app_data, &mount).unwrap();
-        assert!(db.get_document(shadow_id).unwrap().is_some());
+        }
 
         let cleared = db.clear_external_mirror_content(Some(mount.id)).unwrap();
         assert_eq!(cleared, 0, "用户编辑过的镜像不应被清理");
         assert_eq!(
-            db.get_note(shadow_id).unwrap().unwrap().content,
+            db.get_note(rec.note_id).unwrap().unwrap().content,
             edited_content
         );
 

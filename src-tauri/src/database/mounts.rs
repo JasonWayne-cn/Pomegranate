@@ -191,10 +191,14 @@ impl Database {
             "SELECT m.id, m.name, m.root_path, m.root_folder_id,
                     m.read_only, m.index_enabled, m.daily_mode, m.scan_interval,
                     m.created_at, m.last_scan_at,
-                    (SELECT COUNT(*) FROM notes n
-                       WHERE n.mount_id = m.id AND n.is_deleted = 0 AND n.ext_missing = 0) AS note_count,
-                    (SELECT COUNT(*) FROM notes n
-                       WHERE n.mount_id = m.id AND n.is_deleted = 0 AND n.ext_missing = 1) AS missing_count,
+                    (SELECT COUNT(*) FROM documents d
+                       JOIN notes n ON n.id = d.note_id
+                       WHERE d.root_id = m.id AND n.is_deleted = 0
+                         AND d.status <> 'missing') AS note_count,
+                    (SELECT COUNT(*) FROM documents d
+                       JOIN notes n ON n.id = d.note_id
+                       WHERE d.root_id = m.id AND n.is_deleted = 0
+                         AND d.status = 'missing') AS missing_count,
                     m.sync_types, m.sync_scope
              FROM external_mounts m
              ORDER BY m.created_at, m.id",
@@ -316,48 +320,6 @@ impl Database {
 
     /// 按文件类别暂停/恢复已索引文档。
     ///
-    /// 暂停时保留正文，只把状态改为 `paused`；恢复时清空状态，等下一轮扫描重抽。
-    pub fn set_external_notes_paused(
-        &self,
-        mount_id: i64,
-        extensions: &[&str],
-        paused: bool,
-    ) -> Result<usize, AppError> {
-        if extensions.is_empty() {
-            return Ok(0);
-        }
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let placeholders = (0..extensions.len())
-            .map(|i| format!("?{}", i + 4))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "UPDATE notes
-             SET ext_index_status = ?1,
-                 ext_stale = CASE WHEN ?2 = 1 THEN 0 ELSE ext_stale END
-             WHERE mount_id = ?3 AND source_file_type IN ({})",
-            placeholders
-        );
-        let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        values.push(Box::new(if paused {
-            Some("paused")
-        } else {
-            None::<&str>
-        }));
-        values.push(Box::new(paused as i32));
-        values.push(Box::new(mount_id));
-        for ext in extensions {
-            values.push(Box::new(ext.to_string()));
-        }
-        let refs: Vec<&dyn rusqlite::types::ToSql> =
-            values.iter().map(|v| v.as_ref()).collect();
-        let affected = conn.execute(&sql, refs.as_slice())?;
-        Ok(affected)
-    }
-
     /// 永久删除一批影子文档（只删数据库行，不动磁盘原文件）。
     ///
     /// 用于同步范围变更：被移出范围的挂载文档应从程序里消失，而不是留在回收站。
@@ -445,42 +407,7 @@ impl Database {
         Ok(current_parent)
     }
 
-    /// 扫描前读取该挂载点的影子文档路径快照。
-    ///
-    /// Service 层用它识别"外部把文件移动/归档到别的目录"：
-    /// 同一份文件在新路径出现时，应沿用原 note id，而不是新建后把旧文档标记缺失。
-    pub fn list_external_path_index(
-        &self,
-        mount_id: i64,
-    ) -> Result<Vec<ExternalPathRow>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let mut stmt = conn.prepare(
-            "SELECT id, ext_rel_path, folder_id, ext_mtime, ext_size, source_file_type,
-                    ext_hash, COALESCE(title_normalized, ''), ext_missing
-             FROM notes
-             WHERE mount_id = ?1 AND is_deleted = 0 AND ext_rel_path IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![mount_id], |row| {
-            Ok(ExternalPathRow {
-                id: row.get(0)?,
-                rel_path: row.get(1)?,
-                folder_id: row.get(2)?,
-                mtime: row.get(3)?,
-                size: row.get(4)?,
-                source_type: row.get(5)?,
-                source_hash: row.get(6)?,
-                title_normalized: row.get(7)?,
-                missing: row.get::<_, i32>(8)? != 0,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(AppError::from)
-    }
-
-    /// 外部文件移动/改名后，把影子文档挂到新路径与新镜像文件夹。
+    /// 外部文件移动/改名后，把文档挂到新路径与新镜像文件夹。
     ///
     /// 只改定位信息，不动正文，因此标签、双链、历史版本都跟着原 note id 保留。
     pub fn relocate_external_note(
@@ -495,75 +422,16 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         conn.execute(
             "UPDATE notes
-             SET ext_rel_path = ?1, folder_id = ?2, ext_missing = 0,
+             SET ext_rel_path = ?1, folder_id = ?2,
                  updated_at = datetime('now', 'localtime')
              WHERE id = ?3",
             params![rel_path, folder_id, note_id],
         )?;
+        conn.execute(
+            "UPDATE documents SET rel_path = ?1, status = 'ok' WHERE note_id = ?2",
+            params![rel_path, note_id],
+        )?;
         Ok(())
-    }
-
-    /// 清理归档/移动后残留的重复缺失影子文档。
-    ///
-    /// 若同一挂载内存在活跃影子文档，其内容指纹（`ext_hash`）或
-    /// （源文件类型 + 文件名 + 标题）与某条缺失行一致，说明缺失行只是旧路径残留，
-    /// 直接删除，避免库里长期保留重复文档。
-    ///
-    /// 返回删除的缺失文档数量。
-    pub fn purge_replaced_missing_external_notes(
-        &self,
-        mount_id: i64,
-    ) -> Result<usize, AppError> {
-        let rows = self.list_external_path_index(mount_id)?;
-        let mut active_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut active_keys: std::collections::HashSet<(String, String, String)> =
-            std::collections::HashSet::new();
-
-        let file_name_lower = |rel: &str| -> String {
-            rel.rsplit('/')
-                .next()
-                .unwrap_or(rel)
-                .trim()
-                .to_lowercase()
-        };
-        let key_of = |row: &ExternalPathRow| -> (String, String, String) {
-            (
-                row.source_type.clone().unwrap_or_default().to_lowercase(),
-                file_name_lower(&row.rel_path),
-                row.title_normalized.clone(),
-            )
-        };
-
-        for row in &rows {
-            if row.missing {
-                continue;
-            }
-            if let Some(h) = row.source_hash.as_deref().filter(|h| !h.is_empty()) {
-                active_hashes.insert(h.to_string());
-            }
-            active_keys.insert(key_of(row));
-        }
-
-        let stale_ids: Vec<i64> = rows
-            .iter()
-            .filter(|row| {
-                if !row.missing {
-                    return false;
-                }
-                let hash_matched = row
-                    .source_hash
-                    .as_deref()
-                    .filter(|h| !h.is_empty())
-                    .is_some_and(|h| active_hashes.contains(h));
-                hash_matched || active_keys.contains(&key_of(row))
-            })
-            .map(|row| row.id)
-            .collect();
-
-        if stale_ids.is_empty() {
-            return Ok(0);
-        }
-        self.delete_notes_by_ids(&stale_ids)
     }
 
     /// 查询文件夹的挂载归属（删除判断用）。
@@ -714,7 +582,7 @@ impl Database {
 
     // ─── 影子文档 ───────────────────────────────
 
-    /// 查找挂载内某个相对路径对应的活跃影子文档
+    /// 查找挂载内某个相对路径对应的活跃文档（兼容旧影子 note：可能尚无 documents 行）
     pub fn find_external_note(
         &self,
         mount_id: i64,
@@ -726,11 +594,14 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let row = conn
             .query_row(
-                "SELECT id, ext_hash, ext_mtime, ext_size, content_hash,
-                        ext_indexed_hash, ext_indexed_at, ext_stale,
-                        ext_index_status, ext_index_error, source_file_type
-                 FROM notes
-                 WHERE mount_id = ?1 AND ext_rel_path = ?2 AND is_deleted = 0",
+                "SELECT n.id, d.source_hash, d.mtime, d.size, n.content_hash,
+                        d.source_hash, d.indexed_at,
+                        CASE WHEN d.index_status = 'failed' THEN 1 ELSE 0 END,
+                        COALESCE(d.index_status, 'ok'), d.index_error,
+                        COALESCE(d.source_type, n.source_file_type)
+                   FROM notes n
+                   LEFT JOIN documents d ON d.note_id = n.id
+                  WHERE n.mount_id = ?1 AND n.ext_rel_path = ?2 AND n.is_deleted = 0",
                 params![mount_id, rel_path],
                 |row| {
                     Ok(ExternalNoteRow {
@@ -777,7 +648,7 @@ impl Database {
              FROM notes n
              JOIN external_mounts m ON n.mount_id = m.id
              WHERE n.id IN ({}) AND n.is_deleted = 0
-               AND n.storage_kind = 'external' AND n.ext_rel_path IS NOT NULL",
+               AND n.kind = 'external' AND n.ext_rel_path IS NOT NULL",
             placeholders
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -814,12 +685,15 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let row = conn
             .query_row(
-                "SELECT n.id, n.title, n.ext_rel_path, n.source_file_type, n.ext_index_only,
+                "SELECT n.id, n.title, n.ext_rel_path, n.source_file_type,
+                        CASE WHEN lower(COALESCE(n.source_file_type, '')) IN
+                            ('pdf','epub','docx','docm','doc','pptx','pptm',
+                             'xlsx','xls','xlsm','xlsb','ods','csv','tsv') THEN 1 ELSE 0 END,
                         m.id, m.name, m.root_path, m.read_only
                  FROM notes n
                  JOIN external_mounts m ON n.mount_id = m.id
                  WHERE n.mount_id = ?1 AND n.ext_rel_path = ?2
-                   AND n.is_deleted = 0 AND n.storage_kind = 'external'
+                   AND n.is_deleted = 0 AND n.kind = 'external'
                  LIMIT 1",
                 params![mount_id, rel_path],
                 |row| {
@@ -854,11 +728,10 @@ impl Database {
         Ok(row)
     }
 
-    /// 插入或更新影子文档；返回 (note_id, 是否新建)
+    /// 插入或更新挂载文档（business note + documents 元数据）；返回 (note_id, 是否新建)
     ///
-    /// - `source_hash`：原文件指纹（二进制文件是二进制哈希，文本是内容哈希）
-    /// - `content_hash`：本次抽取出的影子正文哈希
-    /// - `indexed_hash`：抽取基线，用于判断用户是否编辑过影子文档
+    /// 新模型下正文不镜像进 `notes.content`（保留参数仅为兼容旧调用方/测试）；
+    /// 元数据落 `documents`，旧挂载身份落 `notes.mount_id/ext_rel_path`。
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_external_note(
         &self,
@@ -868,248 +741,171 @@ impl Database {
         title: &str,
         content: &str,
         source_hash: &str,
-        content_hash: &str,
-        indexed_hash: &str,
+        _content_hash: &str,
+        _indexed_hash: &str,
         mtime: i64,
         size: i64,
         source_path: Option<&str>,
         source_type: Option<&str>,
         status: Option<&str>,
         error: Option<&str>,
-        index_only: bool,
+        _index_only: bool,
     ) -> Result<(i64, bool), AppError> {
         let existing = self.find_external_note(mount_id, rel_path)?.map(|r| r.id);
         let normalized = crate::database::links::normalize_title(title);
-
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
-        if let Some(id) = existing {
-            conn.execute(
-                "UPDATE notes
-                 SET title = ?1, content = ?2, folder_id = ?3, title_normalized = ?4,
-                     content_hash = ?5, ext_mtime = ?6, ext_size = ?7, ext_hash = ?8,
-                     ext_indexed_hash = ?9,
-                     ext_indexed_at = datetime('now', 'localtime'),
-                     ext_stale = 0, ext_index_status = ?10, ext_index_error = ?11,
-                     ext_missing = 0, source_file_path = ?12, source_file_type = ?13,
-                     ext_index_only = ?14,
-                     updated_at = datetime('now', 'localtime')
-                 WHERE id = ?15",
-                params![
-                    title,
-                    content,
-                    folder_id,
-                    normalized,
-                    content_hash,
-                    mtime,
-                    size,
-                    source_hash,
-                    indexed_hash,
-                    status,
-                    error,
-                    source_path,
-                    source_type,
-                    index_only,
-                    id
-                ],
-            )?;
-            Ok((id, false))
-        } else {
-            let stable_uuid = uuid::Uuid::new_v4().to_string();
-            conn.execute(
-                "INSERT INTO notes
-                    (title, content, folder_id, title_normalized, content_hash, stable_uuid,
-                     storage_kind, mount_id, ext_rel_path, ext_mtime, ext_size, ext_hash,
-                     ext_indexed_hash, ext_indexed_at, ext_stale,
-                     ext_index_status, ext_index_error,
-                     ext_missing, source_file_path, source_file_type,
-                     ext_index_only, sort_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                         'external', ?7, ?8, ?9, ?10, ?11,
-                         ?12, datetime('now', 'localtime'), 0,
-                         ?13, ?14,
-                         0, ?15, ?16, ?17,
-                         COALESCE(
-                             (SELECT MAX(sort_order) FROM notes
-                              WHERE COALESCE(folder_id, -1) = COALESCE(?3, -1) AND is_deleted = 0),
-                             -1000
-                         ) + 1000)",
-                params![
-                    title,
-                    content,
-                    folder_id,
-                    normalized,
-                    content_hash,
-                    stable_uuid,
-                    mount_id,
-                    rel_path,
-                    mtime,
-                    size,
-                    source_hash,
-                    indexed_hash,
-                    status,
-                    error,
-                    source_path,
-                    source_type,
-                    index_only
-                ],
-            )?;
-            Ok((conn.last_insert_rowid(), true))
-        }
-    }
+        let (note_id, was_new) = match existing {
+            Some(id) => {
+                conn.execute(
+                    "UPDATE notes
+                     SET title = ?1, content = ?2, folder_id = ?3, title_normalized = ?4,
+                         source_file_path = COALESCE(?5, source_file_path),
+                         source_file_type = COALESCE(?6, source_file_type),
+                         updated_at = datetime('now', 'localtime')
+                     WHERE id = ?7",
+                    params![title, content, folder_id, normalized, source_path, source_type, id],
+                )?;
+                (id, false)
+            }
+            None => {
+                let stable_uuid = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO notes
+                        (title, content, folder_id, title_normalized, stable_uuid,
+                         kind, mount_id, ext_rel_path, source_file_path, source_file_type, sort_order)
+                     VALUES (?1, ?2, ?3, ?4, ?5,
+                             'external', ?6, ?7, ?8, ?9,
+                             COALESCE(
+                                 (SELECT MAX(sort_order) FROM notes
+                                  WHERE COALESCE(folder_id, -1) = COALESCE(?3, -1) AND is_deleted = 0),
+                                 -1000
+                             ) + 1000)",
+                    params![
+                        title, content, folder_id, normalized, stable_uuid,
+                        mount_id, rel_path, source_path, source_type
+                    ],
+                )?;
+                (conn.last_insert_rowid(), true)
+            }
+        };
 
-    /// 原文件已更新，但影子文档有本地编辑：只标记 stale，不覆盖正文
-    pub fn mark_external_stale(&self, note_id: i64, error: Option<&str>) -> Result<(), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        // documents 元数据 upsert
+        let st = source_type.map(|t| t.to_ascii_lowercase());
+        let abs = match source_path {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => {
+                let root: Option<String> = conn
+                    .query_row(
+                        "SELECT root_path FROM external_mounts WHERE id = ?1",
+                        [mount_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match root {
+                    Some(root) => Path::new(&root)
+                        .join(native_rel_path(rel_path))
+                        .to_string_lossy()
+                        .to_string(),
+                    None => rel_path.to_string(),
+                }
+            }
+        };
+        let st_final = st.unwrap_or_else(|| "md".to_string());
+        let doc_status = if status == Some("missing") { "missing" } else { "ok" };
+        let doc_index_status = match status {
+            Some("failed") => "failed",
+            Some("paused") => "paused",
+            _ => "ok",
+        };
         conn.execute(
-            "UPDATE notes
-             SET ext_stale = 1, ext_index_status = 'stale', ext_index_error = ?1
-             WHERE id = ?2",
-            params![error, note_id],
+            "INSERT INTO documents
+                (note_id, root_id, rel_path, source_path, source_type, source_hash,
+                 mtime, size, status, index_status, index_error, indexed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now','localtime'))
+             ON CONFLICT(note_id) DO UPDATE SET
+                root_id = excluded.root_id,
+                rel_path = excluded.rel_path,
+                source_path = excluded.source_path,
+                source_type = excluded.source_type,
+                source_hash = excluded.source_hash,
+                mtime = excluded.mtime,
+                size = excluded.size,
+                status = excluded.status,
+                index_status = excluded.index_status,
+                index_error = excluded.index_error,
+                indexed_at = excluded.indexed_at",
+            params![
+                note_id, mount_id, rel_path, abs, st_final, source_hash,
+                mtime, size, doc_status, doc_index_status, error
+            ],
         )?;
-        Ok(())
+
+        Ok((note_id, was_new))
     }
 
-    /// 记录源文件指纹（抽取失败时用，避免每轮轮询都重试昂贵解析）
-    pub fn set_external_source_fingerprint(
-        &self,
-        note_id: i64,
-        source_hash: &str,
-        mtime: i64,
-        size: i64,
-    ) -> Result<(), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "UPDATE notes SET ext_hash = ?1, ext_mtime = ?2, ext_size = ?3 WHERE id = ?4",
-            params![source_hash, mtime, size, note_id],
-        )?;
-        Ok(())
-    }
-
-    /// 抽取失败：保留已有正文，记录错误状态
-    pub fn set_external_index_status(
-        &self,
-        note_id: i64,
-        status: &str,
-        error: Option<&str>,
-        stale: bool,
-    ) -> Result<(), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "UPDATE notes
-             SET ext_index_status = ?1, ext_index_error = ?2, ext_stale = ?3
-             WHERE id = ?4",
-            params![status, error, stale as i32, note_id],
-        )?;
-        Ok(())
-    }
-
-    /// 把本轮未见到的文件标记为缺失（不删除影子行，保留标签/反链）
-    ///
-    /// 实现注意：不能把几千个 seen id 拼进一条 `NOT IN (...)`（SQLite 变量数有上限），
-    /// 先全量标记缺失，再分批把本轮见到的 id 恢复为 0。
-    /// 返回操作后该挂载点的缺失总数。
-    pub fn mark_external_missing_except(
-        &self,
-        mount_id: i64,
-        seen_note_ids: &[i64],
-    ) -> Result<usize, AppError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let tx = conn.transaction()?;
-
-        tx.execute(
-            "UPDATE notes SET ext_missing = 1
-             WHERE mount_id = ?1 AND is_deleted = 0 AND ext_missing = 0
-               AND COALESCE(ext_index_status, '') <> 'paused'",
-            params![mount_id],
-        )?;
-
-        for chunk in seen_note_ids.chunks(500) {
-            let placeholders: String = (1..=chunk.len())
-                .map(|i| format!("?{}", i))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "UPDATE notes SET ext_missing = 0 WHERE id IN ({})",
-                placeholders
-            );
-            let refs: Vec<&dyn rusqlite::types::ToSql> = chunk
-                .iter()
-                .map(|id| id as &dyn rusqlite::types::ToSql)
-                .collect();
-            tx.execute(&sql, refs.as_slice())?;
-        }
-
-        let missing: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM notes
-             WHERE mount_id = ?1 AND is_deleted = 0 AND ext_missing = 1",
-            params![mount_id],
-            |r| r.get(0),
-        )?;
-        tx.commit()?;
-        Ok(missing as usize)
-    }
-
-    /// 列出挂载内的文件条目（前端构建树用）
+    /// 列出挂载内的文件条目（前端构建树用；以 documents 为准）
     pub fn list_external_entries(&self, mount_id: i64) -> Result<Vec<ExternalEntry>, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT n.id, n.ext_rel_path, n.title, n.ext_missing, COALESCE(n.ext_mtime, 0),
-                    n.ext_stale, n.ext_index_status, n.ext_index_error, n.source_file_type,
-                    COALESCE(n.ext_size, 0), n.ext_indexed_at, n.content_hash, n.ext_indexed_hash,
-                    m.root_path
-             FROM notes n
-             JOIN external_mounts m ON m.id = n.mount_id
-             WHERE n.mount_id = ?1 AND n.is_deleted = 0 AND n.ext_rel_path IS NOT NULL
-             ORDER BY n.ext_rel_path",
+            "SELECT n.id, d.rel_path, n.title,
+                    CASE WHEN d.status = 'missing' THEN 1 ELSE 0 END,
+                    d.mtime,
+                    CASE WHEN d.index_status = 'failed' THEN 1 ELSE 0 END,
+                    d.index_status, d.index_error, d.source_type,
+                    d.size, d.indexed_at, n.content_hash, d.source_hash,
+                    d.source_path, m.root_path
+             FROM documents d
+             JOIN notes n ON n.id = d.note_id
+             JOIN external_mounts m ON m.id = d.root_id
+             WHERE d.root_id = ?1 AND n.is_deleted = 0
+             ORDER BY d.rel_path",
         )?;
         let rows = stmt.query_map(params![mount_id], |row| {
             let rel_path: String = row.get(1)?;
-            let missing = row.get::<_, i32>(3)? != 0;
-            let stale = row.get::<_, i32>(5)? != 0;
+            let missing = row.get::<_, Option<i32>>(3)?.unwrap_or(0) != 0;
+            let stale = row.get::<_, Option<i32>>(5)?.unwrap_or(0) != 0;
             let status: Option<String> = row.get(6)?;
             let source_type: Option<String> = row.get(8)?;
             let content_hash: Option<String> = row.get(11)?;
-            let indexed_hash: Option<String> = row.get(12)?;
-            let root_path: String = row.get(13)?;
-            let abs_path = Path::new(&root_path)
-                .join(native_rel_path(&rel_path))
-                .to_string_lossy()
-                .into_owned();
-            let user_edited = match (&content_hash, &indexed_hash) {
-                (Some(cur), Some(base)) => cur != base,
+            let source_hash: Option<String> = row.get(12)?;
+            let source_path: Option<String> = row.get(13)?;
+            let root_path: Option<String> = row.get(14)?;
+            let abs_path = source_path
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    root_path.map(|root| {
+                        Path::new(&root)
+                            .join(native_rel_path(&rel_path))
+                            .to_string_lossy()
+                            .to_string()
+                    })
+                })
+                .unwrap_or_else(|| rel_path.clone());
+            let user_edited = match (&content_hash, &source_hash) {
+                (Some(cur), Some(base)) if !cur.is_empty() && !base.is_empty() => cur != base,
                 _ => false,
             };
-            let ext_for_category = source_type
-                .clone()
-                .unwrap_or_else(|| {
-                    Path::new(&rel_path)
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .unwrap_or_default()
-                });
-            let type_category =
-                category_for_ext(&ext_for_category).map(|s| s.to_string());
-            let sync_state = if status.as_deref() == Some("paused") {
+            let ext_for_category = source_type.clone().unwrap_or_else(|| {
+                Path::new(&rel_path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default()
+            });
+            let type_category = category_for_ext(&ext_for_category).map(|s| s.to_string());
+            let mapped_status = if status.as_deref() == Some("missing") {
+                Some("missing".to_string())
+            } else {
+                status.clone()
+            };
+            let sync_state = if mapped_status.as_deref() == Some("paused") {
                 "paused"
             } else if missing {
                 "missing"
@@ -1125,12 +921,12 @@ impl Database {
                 rel_path,
                 title: row.get(2)?,
                 missing,
-                mtime: row.get(4)?,
+                mtime: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
                 stale,
-                status,
+                status: mapped_status,
                 error: row.get(7)?,
                 source_type,
-                size: row.get(9)?,
+                size: row.get::<_, Option<i64>>(9)?.unwrap_or(0),
                 user_edited,
                 last_synced_at: row.get(10)?,
                 sync_state: sync_state.to_string(),
@@ -1141,7 +937,7 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
-    /// 读取影子文档的挂载定位信息
+    /// 读取外部文档的挂载定位信息（以 documents 为准；内置托管根视作普通文档）
     pub fn get_external_note_meta(
         &self,
         note_id: i64,
@@ -1152,60 +948,56 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         let row = conn
             .query_row(
-                "SELECT n.id, n.ext_rel_path, n.ext_mtime, n.ext_missing,
+                "SELECT n.id, d.rel_path, d.mtime,
+                        CASE WHEN d.status = 'missing' THEN 1 ELSE 0 END,
                         m.id, m.name, m.root_path, m.read_only,
-                        n.source_file_type, n.content_hash, n.ext_indexed_hash,
-                        n.ext_indexed_at, n.ext_stale, n.ext_index_status, n.ext_index_error,
-                        n.ext_size
-                 FROM notes n
-                 JOIN external_mounts m ON m.id = n.mount_id
-                 WHERE n.id = ?1 AND n.is_deleted = 0 AND n.storage_kind = 'external'",
+                        d.source_type, n.content_hash, d.source_hash,
+                        d.indexed_at,
+                        CASE WHEN d.index_status = 'failed' THEN 1 ELSE 0 END,
+                        d.index_status, d.index_error,
+                        d.size, d.source_path
+                   FROM documents d
+                   JOIN notes n ON n.id = d.note_id
+                   JOIN external_mounts m ON m.id = d.root_id
+                  WHERE d.note_id = ?1 AND n.is_deleted = 0 AND m.builtin = 0",
                 params![note_id],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
                         row.get::<_, i32>(3)? != 0,
                         row.get::<_, i64>(4)?,
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, i32>(7)? != 0,
-                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, String>(8)?,
                         row.get::<_, Option<String>>(9)?,
-                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, String>(10)?,
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, i32>(12)? != 0,
                         row.get::<_, Option<String>>(13)?,
                         row.get::<_, Option<String>>(14)?,
-                        row.get::<_, Option<i64>>(15)?,
+                        row.get::<_, i64>(15)?,
+                        row.get::<_, String>(16)?,
                     ))
                 },
             )
             .optional()?;
 
-        Ok(row.and_then(
-            |(id, rel, mtime, missing, mount_id, mount_name, root_path, read_only,
-              source_type, content_hash, indexed_hash, indexed_at, stale, status, error, size)| {
-                let rel_path = rel?;
-                // 防御 DB 被篡改：只允许挂载根内的相对路径
-                if Path::new(&rel_path).is_absolute()
-                    || rel_path
-                        .split('/')
-                        .any(|p| p == ".." || p == ".")
-                {
-                    log::warn!(
-                        "[mount] 拒绝可疑的外部相对路径: note={} rel={}",
-                        id,
-                        rel_path
-                    );
-                    return None;
-                }
-                let abs_path = Path::new(&root_path)
-                    .join(native_rel_path(&rel_path))
-                    .to_string_lossy()
-                    .to_string();
-                Some(ExternalNoteMeta {
+        Ok(row.map(
+            |(id, rel_path, mtime, missing, mount_id, mount_name, root_path, read_only,
+              source_type, content_hash, source_hash, indexed_at, stale, status, error,
+              size, source_path)| {
+                let abs_path = if source_path.is_empty() {
+                    Path::new(&root_path)
+                        .join(native_rel_path(&rel_path))
+                        .to_string_lossy()
+                        .to_string()
+                } else {
+                    source_path
+                };
+                ExternalNoteMeta {
                     note_id: id,
                     mount_id,
                     mount_name,
@@ -1214,75 +1006,20 @@ impl Database {
                     abs_path,
                     read_only,
                     missing,
-                    mtime: mtime.unwrap_or(0),
-                    size: size.unwrap_or(0),
-                    source_type,
+                    mtime,
+                    size,
+                    source_type: Some(source_type),
                     content_hash,
-                    indexed_hash,
+                    indexed_hash: Some(source_hash),
                     indexed_at,
                     stale,
                     status,
                     error,
-                })
+                }
             },
         ))
     }
 
-    /// 写回/外部变更后更新影子文档缓存
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_external_note_cache(
-        &self,
-        note_id: i64,
-        content: &str,
-        source_hash: &str,
-        content_hash: &str,
-        indexed_hash: &str,
-        mtime: i64,
-        size: i64,
-        status: Option<&str>,
-        error: Option<&str>,
-    ) -> Result<(), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        conn.execute(
-            "UPDATE notes
-             SET content = ?1, content_hash = ?2, ext_mtime = ?3, ext_size = ?4,
-                 ext_hash = ?5, ext_indexed_hash = ?6,
-                 ext_indexed_at = datetime('now', 'localtime'),
-                 ext_stale = 0, ext_index_status = ?7, ext_index_error = ?8,
-                 ext_missing = 0,
-                 updated_at = datetime('now', 'localtime')
-             WHERE id = ?9",
-            params![
-                content, content_hash, mtime, size, source_hash, indexed_hash,
-                status, error, note_id
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// 扫描统计（供 Service 汇总）
-    pub fn external_mount_stats(&self, mount_id: i64) -> Result<(usize, usize), AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM notes
-             WHERE mount_id = ?1 AND is_deleted = 0 AND ext_missing = 0",
-            params![mount_id],
-            |r| r.get(0),
-        )?;
-        let missing: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM notes
-             WHERE mount_id = ?1 AND is_deleted = 0 AND ext_missing = 1",
-            params![mount_id],
-            |r| r.get(0),
-        )?;
-        Ok((total as usize, missing as usize))
-    }
 }
 
 /// 供 Service 层复用的空扫描结果
@@ -1368,16 +1105,14 @@ mod tests {
         assert_eq!(same_id, note_id);
         assert!(!was_new);
 
-        // 标记缺失后再出现
-        let missing = db.mark_external_missing_except(mount.id, &[]).unwrap();
-        assert_eq!(missing, 1);
+        // 标记缺失后再恢复
+        db.set_document_status(note_id, "missing").unwrap();
         let meta = db.get_external_note_meta(note_id).unwrap().unwrap();
         assert!(meta.missing);
 
-        let missing = db
-            .mark_external_missing_except(mount.id, &[note_id])
-            .unwrap();
-        assert_eq!(missing, 0);
+        db.set_document_status(note_id, "ok").unwrap();
+        let meta = db.get_external_note_meta(note_id).unwrap().unwrap();
+        assert!(!meta.missing);
     }
 
     #[test]
@@ -1501,7 +1236,7 @@ mod tests {
             )
             .unwrap();
 
-        db.set_external_index_status(note_id, "failed", Some("boom"), true)
+        db.set_document_index_status(note_id, "failed", Some("boom"))
             .unwrap();
         let meta = db.get_external_note_meta(note_id).unwrap().unwrap();
         assert!(meta.stale);
@@ -1509,9 +1244,10 @@ mod tests {
         assert_eq!(meta.error.as_deref(), Some("boom"));
         assert_eq!(meta.source_type.as_deref(), Some("pdf"));
 
-        db.mark_external_stale(note_id, Some("changed")).unwrap();
+        db.mark_document_indexed(note_id).unwrap();
         let meta = db.get_external_note_meta(note_id).unwrap().unwrap();
-        assert!(meta.stale);
+        assert!(!meta.stale);
+        assert_eq!(meta.status.as_deref(), Some("ok"));
     }
 
 
@@ -1563,68 +1299,6 @@ mod tests {
         let root = tree.into_iter().find(|f| f.id == root_id).unwrap();
         assert!(root.children.iter().all(|c| c.name != "merge"));
         assert!(root.children.iter().any(|c| c.name == "archive"));
-    }
-
-    /// Windows 混用 `/` 时，`\\?\` 扩展路径会被 File::open 拒绝（os error 123）。
-    #[test]
-    fn purge_replaced_missing_notes_removes_archive_duplicates() {
-        let db = Database::init(":memory:").unwrap();
-        let mount = db.create_external_mount(&test_input()).unwrap();
-
-        // 旧路径（已缺失，与归档后内容相同）
-        let (old_same, _) = db
-            .upsert_external_note(
-                mount.id, "active/a.md", mount.root_folder_id, "A", "body",
-                "hash-a", "hash-a", "hash-a", 1, 4,
-                Some("C:\\tmp\\kb-mount-test\\active\\a.md"), Some("md"),
-                Some("ok"), None, false,
-            )
-            .unwrap();
-        // 旧路径（已缺失，归档后内容有改动，但文件名+标题+类型一致）
-        let (old_edited, _) = db
-            .upsert_external_note(
-                mount.id, "active/b.md", mount.root_folder_id, "B", "old body",
-                "hash-b-old", "hash-b-old", "hash-b-old", 1, 8,
-                Some("C:\\tmp\\kb-mount-test\\active\\b.md"), Some("md"),
-                Some("ok"), None, false,
-            )
-            .unwrap();
-        // 仍存在且未被替代的缺失文档（应保留）
-        let (old_only, _) = db
-            .upsert_external_note(
-                mount.id, "active/c.md", mount.root_folder_id, "C", "only",
-                "hash-c", "hash-c", "hash-c", 1, 4,
-                Some("C:\\tmp\\kb-mount-test\\active\\c.md"), Some("md"),
-                Some("ok"), None, false,
-            )
-            .unwrap();
-        db.mark_external_missing_except(mount.id, &[]).unwrap();
-
-        // 新归档路径（活跃）
-        let (new_same, _) = db
-            .upsert_external_note(
-                mount.id, "archive/a.md", mount.root_folder_id, "A", "body",
-                "hash-a", "hash-a", "hash-a", 1, 4,
-                Some("C:\\tmp\\kb-mount-test\\archive\\a.md"), Some("md"),
-                Some("ok"), None, false,
-            )
-            .unwrap();
-        let (new_edited, _) = db
-            .upsert_external_note(
-                mount.id, "archive/b.md", mount.root_folder_id, "B", "new body!",
-                "hash-b-new", "hash-b-new", "hash-b-new", 2, 9,
-                Some("C:\\tmp\\kb-mount-test\\archive\\b.md"), Some("md"),
-                Some("ok"), None, false,
-            )
-            .unwrap();
-
-        let removed = db.purge_replaced_missing_external_notes(mount.id).unwrap();
-        assert_eq!(removed, 2);
-        assert!(db.get_note(old_same).unwrap().is_none());
-        assert!(db.get_note(old_edited).unwrap().is_none());
-        assert!(db.get_note(old_only).unwrap().is_some());
-        assert!(db.get_note(new_same).unwrap().is_some());
-        assert!(db.get_note(new_edited).unwrap().is_some());
     }
 
     /// Windows 混用 `/` 时，`\\?\` 扩展路径会被 File::open 拒绝（os error 123）。

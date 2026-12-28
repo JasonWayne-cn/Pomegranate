@@ -522,14 +522,13 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ✅ `mount_scan` 不再写 `notes.content`（统一传空正文 + 源指纹作 cached hash），扫完调用 `clear_external_mirror_content`；启动对账后按根一次性清理历史影子正文镜像（cached hash 对齐 `ext_hash`）。编辑器写回成功后同样清空镜像。
 - 说明：本阶段保留旧 `ext_*` 列作为旧 UI 兼容的双写镜像，物理删列与旧代码退场留到 M4。
 
-### M4 旧模型清理 + 并发（部分完成，破坏性清理待条件满足）
+### M4 旧模型清理 + 并发（进行中）
 - ✅ 删除旧轮询代码：`mount::run_mount_watch_loop`、`services/folder_watch.rs`（模块与 lib.rs 注释调度）。
-- ⏸ 旧 `notes_fts` 表/触发器、`note_embeddings.content`、废弃列（`ext_*` / `storage_kind` / `source_file_path*` / `pdf_path` 等）：**暂缓**——
-  - `notes_fts` 仍是统一检索的兜底（`has_notes_without_chunks` 旧数据合并、RAG / skills / plugin_proxy 回退），且仍有不建 chunk 的创建路径（AI 归档 `commands/ai.rs`、同步/日记导入等），需先把这些路径接入 chunk 与向量层切换；
-  - `note_embeddings.content` 依赖 P2 向量层切 `chunk_embeddings`（尚未实施）；
-  - `source_file_path` / `source_file_type` / `storage_kind` / `ext_*` 仍被写回、查看器路由、导出、旧挂载 UI 兼容读取；删除前需完成前端与外围业务全部切到 `documents`。
-- ⏸ 统一检索移除 legacy 合并（`has_notes_without_chunks` 退场）：待 chunk 回填覆盖全创建路径后执行。
-- ⏸ 只读连接池：按计划先 benchmark 真实库 IPC 卡顿再决定，本轮未做压测。
+- ✅ v113：删除旧 `note_embeddings` 向量表；有旧向量时写 `sag_vectors_need_reindex` 标记，启动自动全量重建 `chunk_embeddings`。
+- ✅ v114：删除旧 `notes_fts` 表与触发器；生产检索 / RAG / skills / agent 全部切统一 `chunk_fts`（白板按 `search_text` 建 chunk），各直接写入路径补 chunk 索引与向量排队；移除 legacy 检索合并（`has_notes_without_chunks` 退场）。
+- ✅ v115：为 legacy 挂载影子回填 `documents` 行；清空未编辑正文镜像（用户未写回编辑保留）；删除旧同步模型列 `ext_hash` / `ext_mtime` / `ext_size` / `ext_indexed_hash` / `ext_indexed_at` / `ext_stale` / `ext_index_status` / `ext_index_error` / `ext_missing` / `ext_index_only` / `storage_kind` 并重建性能索引；挂载条目/元数据/列表过滤/统计/搜索改由 `documents` 派生，旧 `scan_mount` 改写为新索引内核。
+- 说明（保留的兼容列，后续随前端完全切 `documents` 再删）：`mount_id` / `ext_rel_path`（旧挂载 UI 身份）、`source_file_path` / `source_file_type`（前端查看器/只读路由/写回兼容）、`last_writeback_mtime`（打开外部 md 写回的冲突基线）；`pdf_path` 已在 v9 重命名为 `source_file_path`。
+- ⏸ 只读连接池：按计划先 benchmark 真实库 IPC 卡顿再决定。
 
 ### 最终审查修复（M1–M4）
 - ✅ 写回路径：`WriteBackService` 在 legacy `source_file_path` 缺失时回退 `documents.source_path`；前端编辑器写回门槛放宽为 `source_file_type === "md"`（修复 watcher 新建挂载文档编辑后无法写回）。

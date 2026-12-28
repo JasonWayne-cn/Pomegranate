@@ -135,9 +135,12 @@ impl Database {
         } else {
             fts_query.to_string()
         };
+        let ext_only_expr = super::external_index_only_sql("n.id");
+        let missing_expr = super::external_missing_sql("n.id");
         let sql = format!(
             "SELECT chunk_fts.rowid, n.id, n.title, n.updated_at, n.folder_id, n.note_type,
-                    n.ext_index_only, n.ext_rel_path, m.root_path, m.read_only
+                    {ext_only_expr} AS ext_index_only,
+                    n.ext_rel_path, m.root_path, m.read_only
                FROM chunk_fts
                JOIN note_chunks c ON c.id = chunk_fts.rowid
                JOIN notes n ON n.id = c.note_id
@@ -145,11 +148,11 @@ impl Database {
               WHERE chunk_fts MATCH ?1
                 AND n.is_deleted = 0
                 AND n.is_hidden = 0
-                AND n.ext_missing = 0{}
+                AND NOT {missing_expr}{filter}
               ORDER BY bm25(chunk_fts)
                      + (julianday('now') - julianday(n.updated_at)) * 0.005
               LIMIT ?2",
-            filter_sql
+            filter = filter_sql
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut binds: Vec<Box<dyn rusqlite::types::ToSql>> = vec![

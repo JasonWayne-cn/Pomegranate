@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 114;
+pub const SCHEMA_VERSION: i32 = 115;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -151,6 +151,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             111 => migrate_v111_to_v112(conn)?,
             112 => migrate_v112_to_v113(conn)?,
             113 => migrate_v113_to_v114(conn)?,
+            114 => migrate_v114_to_v115(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4767,6 +4768,126 @@ fn migrate_v113_to_v114(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// v114 -> v115：清理旧模型列与残留数据
+///
+/// 1. 为尚无 `documents` 行的 legacy 挂载影子文档回填元数据；
+/// 2. 清空未编辑（`content_hash == ext_indexed_hash`）的正文镜像，cached hash 对齐
+///    `documents.source_hash`；用户未写回的编辑（hash 偏离）保留；
+/// 3. 删除仅服务旧同步模型的列（`ext_*` 同步字段、`storage_kind`）及引用它们的索引；
+/// 4. 按新列集重建性能索引并 ANALYZE。
+///
+/// 保留 `mount_id` / `ext_rel_path`（旧挂载 UI 身份兼容）、`source_file_path` /
+/// `source_file_type`（前端查看器/写回兼容）、`last_writeback_mtime`（打开外部 md 写回冲突基线）。
+fn migrate_v114_to_v115(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v114 -> v115 (清理旧外部同步模型字段)");
+
+    let cols = list_columns(conn, "notes")?;
+    // 幂等：全部旧列都在时才做回填/清理（重复跑迁移或已升级库安全）
+    let has_legacy_cols = [
+        "ext_rel_path",
+        "ext_hash",
+        "ext_mtime",
+        "ext_size",
+        "ext_missing",
+        "ext_index_status",
+        "ext_index_error",
+        "ext_indexed_at",
+        "ext_indexed_hash",
+    ]
+    .iter()
+    .all(|c| cols.iter().any(|x| x == c));
+
+    // 1) 回填 legacy 影子文档的 documents 行
+    if has_legacy_cols {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO documents
+                (note_id, root_id, rel_path, source_path, source_type, source_hash,
+                 mtime, size, status, index_status, index_error, indexed_at)
+             SELECT n.id, n.mount_id, n.ext_rel_path,
+                    COALESCE(
+                        NULLIF(n.source_file_path, ''),
+                        rtrim(m.root_path, '/') || '/' || n.ext_rel_path
+                    ),
+                    COALESCE(NULLIF(n.source_file_type, ''), 'md'),
+                    COALESCE(n.ext_hash, n.content_hash, ''),
+                    COALESCE(n.ext_mtime, 0),
+                    COALESCE(n.ext_size, 0),
+                    CASE WHEN COALESCE(n.ext_missing, 0) = 1 THEN 'missing' ELSE 'ok' END,
+                    COALESCE(NULLIF(n.ext_index_status, ''), 'pending'),
+                    n.ext_index_error,
+                    n.ext_indexed_at
+               FROM notes n
+               JOIN external_mounts m ON m.id = n.mount_id
+              WHERE n.mount_id IS NOT NULL
+                AND n.ext_rel_path IS NOT NULL
+                AND n.is_deleted = 0
+                AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.note_id = n.id);",
+        )?;
+    }
+
+    // 2) 清空未编辑的正文镜像（用户未写回编辑保留）
+    if has_legacy_cols {
+        conn.execute(
+            "UPDATE notes
+                SET content = '',
+                    content_hash = COALESCE(
+                        (SELECT d.source_hash FROM documents d WHERE d.note_id = notes.id),
+                        content_hash
+                    )
+              WHERE TRIM(COALESCE(content, '')) <> ''
+                AND EXISTS (SELECT 1 FROM documents d WHERE d.note_id = notes.id)
+                AND NOT (
+                    content_hash IS NOT NULL AND content_hash <> ''
+                    AND ext_indexed_hash IS NOT NULL AND ext_indexed_hash <> ''
+                    AND content_hash <> ext_indexed_hash
+                )",
+            [],
+        )?;
+    }
+
+    // 3) 删除引用废弃列的索引并 DROP COLUMN
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_notes_storage_kind;
+         DROP INDEX IF EXISTS idx_notes_written;
+         DROP INDEX IF EXISTS idx_notes_active_pinned;
+         DROP INDEX IF EXISTS idx_notes_stats;",
+    )?;
+    for col in [
+        "ext_hash",
+        "ext_mtime",
+        "ext_size",
+        "ext_indexed_hash",
+        "ext_indexed_at",
+        "ext_stale",
+        "ext_index_status",
+        "ext_index_error",
+        "ext_missing",
+        "ext_index_only",
+        "storage_kind",
+    ] {
+        if cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("ALTER TABLE notes DROP COLUMN {col};"))?;
+        }
+    }
+
+    // 4) 重建去掉废弃列后的性能索引
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_notes_written
+            ON notes(updated_at, word_count)
+            WHERE is_deleted = 0;
+         CREATE INDEX IF NOT EXISTS idx_notes_active_pinned
+            ON notes(is_pinned DESC, updated_at DESC, id DESC)
+            WHERE is_deleted = 0 AND is_hidden = 0 AND is_daily = 0;
+         CREATE INDEX IF NOT EXISTS idx_notes_stats
+            ON notes(is_hidden, is_daily, word_count, updated_at)
+            WHERE is_deleted = 0;
+         ANALYZE notes;",
+    )?;
+
+    set_version(conn, 115)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod migrate_v113_to_v114_tests {
     use super::*;
@@ -4946,5 +5067,164 @@ mod migrate_v112_to_v113_tests {
             .unwrap();
         assert_eq!(n, 0, "无旧向量不应写重建标记");
         assert_eq!(get_version(&conn).unwrap(), 113);
+    }
+}
+
+#[cfg(test)]
+mod migrate_v114_to_v115_tests {
+    //! v115：回填 legacy 影子 documents、清空未编辑正文镜像、删除废弃列
+
+    use super::*;
+
+    fn conn_at_114() -> Connection {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                content_hash TEXT,
+                is_deleted INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                is_daily INTEGER NOT NULL DEFAULT 0,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                word_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL DEFAULT '',
+                mount_id INTEGER,
+                ext_rel_path TEXT,
+                source_file_path TEXT,
+                source_file_type TEXT,
+                ext_hash TEXT,
+                ext_mtime INTEGER,
+                ext_size INTEGER,
+                ext_indexed_hash TEXT,
+                ext_indexed_at TEXT,
+                ext_stale INTEGER NOT NULL DEFAULT 0,
+                ext_index_status TEXT,
+                ext_index_error TEXT,
+                ext_missing INTEGER NOT NULL DEFAULT 0,
+                ext_index_only INTEGER NOT NULL DEFAULT 0,
+                storage_kind TEXT NOT NULL DEFAULT 'db'
+             );
+             CREATE INDEX idx_notes_storage_kind ON notes(storage_kind);
+             CREATE INDEX idx_notes_written ON notes(updated_at, word_count)
+                WHERE is_deleted = 0 AND ext_index_only = 0;
+             CREATE INDEX idx_notes_active_pinned ON notes(is_pinned DESC, updated_at DESC, id DESC)
+                WHERE is_deleted = 0 AND is_hidden = 0 AND is_daily = 0 AND ext_missing = 0;
+             CREATE INDEX idx_notes_stats ON notes(is_hidden, is_daily, ext_missing, word_count, updated_at)
+                WHERE is_deleted = 0 AND ext_index_only = 0;
+             CREATE TABLE external_mounts (
+                id INTEGER PRIMARY KEY,
+                root_path TEXT NOT NULL,
+                builtin INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE documents (
+                note_id INTEGER PRIMARY KEY,
+                root_id INTEGER,
+                rel_path TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                mtime INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'ok',
+                index_status TEXT NOT NULL DEFAULT 'pending',
+                index_error TEXT,
+                indexed_at TEXT
+             );
+             INSERT INTO external_mounts (id, root_path, builtin) VALUES (1, 'C:/vault', 0);
+             INSERT INTO notes (id, title, content, content_hash, mount_id, ext_rel_path,
+                                source_file_type, ext_hash, ext_mtime, ext_size,
+                                ext_indexed_hash, ext_index_status, ext_index_only, storage_kind)
+             VALUES
+               (1, 'A', 'mirror A', 'sha-a', 1, 'sub/a.md', 'md', 'sha-a', 10, 20,
+                'sha-a', 'ok', 0, 'external'),
+               (2, 'B', 'edited B', 'edited-hash', 1, 'b.md', 'md', 'base-hash', 11, 30,
+                'base-hash', 'ok', 0, 'external'),
+               (3, 'C', 'mirror C', 'sha-c', NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, 0, 'db');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO documents (note_id, root_id, rel_path, source_path, source_type,
+                                    source_hash, mtime, size, status, index_status)
+             VALUES (3, NULL, 'internal.md', '/x/internal.md', 'md', 'sha-c', 1, 2, 'ok', 'ok')",
+            [],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 114).unwrap();
+        conn
+    }
+
+    #[test]
+    fn backfills_documents_clears_unedited_mirror_and_drops_columns() {
+        let conn = conn_at_114();
+        migrate_v114_to_v115(&conn).unwrap();
+
+        // 1) legacy 影子回填 documents
+        let doc_a: (i64, String, String, String, i64, i64, String) = conn
+            .query_row(
+                "SELECT root_id, rel_path, source_path, source_type, mtime, size, status
+                   FROM documents WHERE note_id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .unwrap();
+        assert_eq!(doc_a.0, 1);
+        assert_eq!(doc_a.1, "sub/a.md");
+        assert_eq!(doc_a.2, "C:/vault/sub/a.md");
+        assert_eq!(doc_a.3, "md");
+        assert_eq!(doc_a.4, 10);
+        assert_eq!(doc_a.5, 20);
+        assert_eq!(doc_a.6, "ok");
+        let doc_b_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM documents WHERE note_id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(doc_b_count, 1);
+
+        // 2) 未编辑镜像清空并同步 cached hash；用户未写回编辑保留
+        let (content_a, hash_a): (String, String) = conn
+            .query_row(
+                "SELECT content, content_hash FROM notes WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(content_a, "", "未编辑影子正文镜像应清空");
+        assert_eq!(hash_a, "sha-a");
+        let (content_b, hash_b): (String, String) = conn
+            .query_row(
+                "SELECT content, content_hash FROM notes WHERE id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(content_b, "edited B", "用户编辑过的镜像应保留");
+        assert_eq!(hash_b, "edited-hash");
+        let content_c: String = conn
+            .query_row("SELECT content FROM notes WHERE id = 3", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(content_c, "", "documents 内未编辑镜像也应清空");
+
+        // 3) 废弃列已删除
+        let cols = list_columns(&conn, "notes").unwrap();
+        for col in [
+            "ext_hash",
+            "ext_mtime",
+            "ext_size",
+            "ext_indexed_hash",
+            "ext_indexed_at",
+            "ext_stale",
+            "ext_index_status",
+            "ext_index_error",
+            "ext_missing",
+            "ext_index_only",
+            "storage_kind",
+        ] {
+            assert!(!cols.iter().any(|c| c == col), "列 {col} 应已删除");
+        }
+        assert!(cols.iter().any(|c| c == "mount_id"));
+        assert!(cols.iter().any(|c| c == "ext_rel_path"));
+        assert_eq!(get_version(&conn).unwrap(), 115);
     }
 }

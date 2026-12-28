@@ -266,7 +266,7 @@ impl Database {
     pub fn mark_note_external(&self, note_id: i64) -> Result<(), AppError> {
         let conn = self.conn_lock()?;
         conn.execute(
-            "UPDATE notes SET kind = 'external', storage_kind = 'external' WHERE id = ?1",
+            "UPDATE notes SET kind = 'external' WHERE id = ?1",
             [note_id],
         )?;
         Ok(())
@@ -312,7 +312,7 @@ impl Database {
     ) -> Result<(), AppError> {
         let conn = self.conn_lock()?;
         conn.execute(
-            "UPDATE notes SET mount_id = ?2, ext_rel_path = ?3, storage_kind = 'external' WHERE id = ?1",
+            "UPDATE notes SET mount_id = ?2, ext_rel_path = ?3 WHERE id = ?1",
             params![note_id, mount_id, rel_path],
         )?;
         Ok(())
@@ -331,70 +331,32 @@ impl Database {
         Ok(h.flatten())
     }
 
-    /// M3 双写：把新内核索引结果回填 legacy `ext_*` 指纹/状态列（旧挂载 UI 读取）。
-    /// 内置托管根（导入资料）不写 legacy 挂载语义。
-    #[allow(clippy::too_many_arguments)]
-    pub fn sync_note_external_index_meta(
-        &self,
-        note_id: i64,
-        source_hash: &str,
-        mtime: i64,
-        size: i64,
-        status: &str,
-        error: Option<&str>,
-        index_only: bool,
-    ) -> Result<(), AppError> {
-        let conn = self.conn_lock()?;
-        conn.execute(
-            "UPDATE notes
-                SET ext_hash = ?2, ext_mtime = ?3, ext_size = ?4,
-                    ext_index_status = ?5, ext_index_error = ?6,
-                    ext_missing = 0, ext_stale = 0, ext_index_only = ?7,
-                    ext_indexed_at = datetime('now','localtime')
-              WHERE id = ?1",
-            params![
-                note_id,
-                source_hash,
-                mtime,
-                size,
-                status,
-                error,
-                index_only as i32,
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// M3 双写：同步 legacy `ext_missing` 标记
-    pub fn set_note_ext_missing(&self, note_id: i64, missing: bool) -> Result<(), AppError> {
-        let conn = self.conn_lock()?;
-        conn.execute(
-            "UPDATE notes SET ext_missing = ?2 WHERE id = ?1",
-            params![note_id, missing as i32],
-        )?;
-        Ok(())
-    }
-
     /// M3：清空外部文档正文镜像（去「第二真相」），cached hash 对齐源指纹。
     ///
     /// 只清理已被新内核接管（存在 documents 行）的文档，避免未迁移的影子文档
     /// 在打开时丢失缓存正文。返回清理条数。
     pub fn clear_external_mirror_content(&self, root_id: Option<i64>) -> Result<usize, AppError> {
         let conn = self.conn_lock()?;
+        // 只清未编辑镜像（cached hash 与 documents.source_hash 一致或为空）；
+        // 用户未写回的编辑（hash 偏离）保留，避免覆盖本地修改。
         let n = conn.execute(
             "UPDATE notes
-                SET content = '', content_hash = COALESCE(ext_hash, content_hash)
+                SET content = '',
+                    content_hash = COALESCE(
+                        (SELECT d.source_hash FROM documents d WHERE d.note_id = notes.id),
+                        content_hash
+                    )
               WHERE TRIM(COALESCE(content, '')) <> ''
-                -- 用户编辑过的影子（content_hash 偏离抽取基线）保留，不覆盖未写回编辑
-                AND NOT (
-                    content_hash IS NOT NULL AND content_hash <> ''
-                    AND ext_indexed_hash IS NOT NULL AND ext_indexed_hash <> ''
-                    AND content_hash <> ext_indexed_hash
-                )
                 AND EXISTS (
                     SELECT 1 FROM documents d
                      WHERE d.note_id = notes.id
                        AND (?1 IS NULL OR d.root_id = ?1)
+                )
+                AND (
+                    content_hash IS NULL OR content_hash = ''
+                    OR content_hash = (
+                        SELECT d.source_hash FROM documents d WHERE d.note_id = notes.id
+                    )
                 )",
             params![root_id],
         )?;
@@ -407,7 +369,6 @@ impl Database {
         conn.execute(
             "UPDATE notes
                 SET content = '', content_hash = ?2,
-                    ext_indexed_hash = ?2,
                     updated_at = datetime('now','localtime')
               WHERE id = ?1",
             params![note_id, hash],

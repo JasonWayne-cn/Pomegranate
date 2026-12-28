@@ -63,6 +63,23 @@ pub struct Database {
     path: Mutex<Option<String>>,
 }
 
+/// 外部二进制挂载文档判定 SQL（旧 `ext_index_only = 1` 语义）：
+/// `documents` 属于非内置挂载根且源类型不是文本类。
+pub(crate) fn external_index_only_sql(note_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM documents d JOIN external_mounts m ON m.id = d.root_id \
+         WHERE d.note_id = {note_id_expr} AND m.builtin = 0 \
+           AND d.source_type NOT IN ('md','markdown','txt','text'))"
+    )
+}
+
+/// 外部文档缺失判定 SQL（旧 `ext_missing = 1` 语义）。
+pub(crate) fn external_missing_sql(note_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM documents d WHERE d.note_id = {note_id_expr} AND d.status = 'missing')"
+    )
+}
+
 fn file_backed(db_path: &str) -> Option<String> {
     if db_path.is_empty() || db_path == ":memory:" || db_path.starts_with("file::memory:") {
         None
@@ -394,30 +411,31 @@ impl Database {
         // 今日字数仍计入日记（属手写内容），只排除回收站 / 外部索引文档。
         // 四个聚合都要求 is_deleted=0 且 ext_index_only=0，把公共条件下推到 WHERE，
         // 才能命中部分覆盖索引 idx_notes_stats（index-only scan，不再全表回表）。
+        let missing_sql = external_missing_sql("notes.id");
+        let ext_only_sql = external_index_only_sql("notes.id");
+        let stats_sql = format!(
+            "SELECT
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND NOT {missing_sql}),
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND NOT {missing_sql}
+                                 AND substr(updated_at, 1, 10) = ?1),
+                COALESCE(SUM(word_count), 0),
+                MAX(updated_at)
+             FROM notes INDEXED BY idx_notes_stats
+             WHERE is_deleted = 0 AND NOT {ext_only_sql}"
+        );
         let (total_notes, today_updated, total_words, last_written_at): (
             usize,
             usize,
             usize,
             Option<String>,
-        ) = conn.query_row(
-            "SELECT
-                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0),
-                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0
-                                 AND substr(updated_at, 1, 10) = ?1),
-                COALESCE(SUM(word_count), 0),
-                MAX(updated_at)
-             FROM notes INDEXED BY idx_notes_stats
-             WHERE is_deleted = 0 AND ext_index_only = 0",
-            [&today],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get::<_, i64>(2)? as usize,
-                    row.get(3)?,
-                ))
-            },
-        )?;
+        ) = conn.query_row(&stats_sql, [&today], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, i64>(2)? as usize,
+                row.get(3)?,
+            ))
+        })?;
 
         let total_folders: usize =
             conn.query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))?;
@@ -457,15 +475,17 @@ impl Database {
             .and_then(|d| d.succ_opt())
             .map(|d| format!("{} 00:00:00", d.format("%Y-%m-%d")))
             .unwrap_or_else(|| format!("{} 23:59:59", date));
-        let mut stmt = conn.prepare(
+        let day_sql = format!(
             "SELECT id, title, word_count, is_daily, note_type, updated_at, is_hidden
              FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
-               AND ext_index_only = 0
+               AND NOT {}
                AND updated_at >= ?1
                AND updated_at < ?2
              ORDER BY updated_at DESC",
-        )?;
+            external_index_only_sql("notes.id")
+        );
+        let mut stmt = conn.prepare(&day_sql)?;
         let rows = stmt
             .query_map([&start, &end], |row| {
                 Ok((
@@ -504,15 +524,17 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         // 覆盖索引 idx_notes_written 让范围过滤 + SUM(word_count) 走 index-only；
         // GROUP BY 只对过滤后的少量行做临时排序。
-        let mut stmt = conn.prepare(
+        let trend_sql = format!(
             "SELECT DATE(updated_at) as d, COUNT(*) as cnt, COALESCE(SUM(word_count), 0) as wc
              FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
-               AND ext_index_only = 0
+               AND NOT {}
                AND updated_at >= DATE('now', 'localtime', ?1)
              GROUP BY d
              ORDER BY d",
-        )?;
+            external_index_only_sql("notes.id")
+        );
+        let mut stmt = conn.prepare(&trend_sql)?;
         let offset = format!("-{} days", days);
         let stats = stmt
             .query_map([&offset], |row| {

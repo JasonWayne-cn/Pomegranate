@@ -204,19 +204,6 @@ impl WriteBackService {
             crate::services::index_queue::enqueue_note(note_id);
             // M3：写回成功清空 notes.content 镜像，cached hash 对齐源指纹
             let _ = db.sync_external_note_hash(note_id, &new_hash);
-            if let Some(rid) = doc.as_ref().and_then(|d| d.root_id) {
-                if !db.is_builtin_root(rid).unwrap_or(false) {
-                    let _ = db.sync_note_external_index_meta(
-                        note_id,
-                        &new_hash,
-                        new_mtime.unwrap_or(0),
-                        new_size,
-                        "ok",
-                        None,
-                        false,
-                    );
-                }
-            }
         }
 
         log::info!(

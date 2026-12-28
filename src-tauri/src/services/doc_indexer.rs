@@ -271,11 +271,6 @@ impl DocIndexService {
             Err(e) => {
                 let err = e.to_string();
                 let _ = db.set_document_index_status(note_id, "failed", Some(&err));
-                if !is_builtin {
-                    let _ = db.sync_note_external_index_meta(
-                        note_id, source_hash, mtime, size, "failed", Some(&err), is_binary,
-                    );
-                }
                 return Err(e);
             }
         };
@@ -293,10 +288,6 @@ impl DocIndexService {
             );
         } else {
             let _ = db.set_note_source_file_type(note_id, source_type);
-            // M3 双写：回填 legacy ext_* 指纹/状态（旧挂载 UI 读取），二进制标记 index-only
-            let _ = db.sync_note_external_index_meta(
-                note_id, source_hash, mtime, size, "ok", None, is_binary,
-            );
         }
         sync_tags_and_links(db, note_id, &text);
         db.replace_note_chunks(note_id, &title, &chunks)?;
@@ -410,8 +401,6 @@ impl DocIndexService {
         };
         if rec.status != "missing" {
             db.set_document_status(rec.note_id, "missing")?;
-            // 双写：同步 legacy 缺失标记（旧挂载 UI 读取）
-            let _ = db.set_note_ext_missing(rec.note_id, true);
         }
         Ok(Some(rec.note_id))
     }
@@ -501,7 +490,9 @@ mod tests {
         let root = temp_dir("takeover-root");
         let app_data = temp_dir("app");
         let file = root.join("legacy.md");
-        std::fs::write(&file, "# 旧影子\nalpha 正文\n").unwrap();
+        std::fs::write(&file, "# 旧影子
+alpha 正文
+").unwrap();
 
         let mount = db
             .create_external_mount(&ExternalMountInput {
@@ -515,38 +506,29 @@ mod tests {
                 sync_scope: MountSyncScope::default(),
             })
             .unwrap();
-        // 旧挂载轮询产生的影子文档（notes.content 镜像 + ext_* 字段，无 documents 行）
-        let (shadow_id, _) = db
-            .upsert_external_note(
-                mount.id,
-                "legacy.md",
-                mount.root_folder_id,
-                "旧影子",
-                "# 旧影子\nalpha 正文",
-                "h",
-                "ch",
-                "ch",
-                1,
-                10,
-                Some(&file.to_string_lossy()),
-                Some("md"),
-                Some("ok"),
-                None,
-                false,
-            )
+        // 旧挂载轮询产生的影子文档（只有 mount_id + ext_rel_path 身份，无 documents 行）
+        let note = db
+            .create_note(&NoteInput {
+                title: "旧影子".into(),
+                content: String::new(),
+                folder_id: None,
+            })
             .unwrap();
-        assert!(db.get_document(shadow_id).unwrap().is_none());
+        db.mark_note_external(note.id).unwrap();
+        db.set_note_mount_identity(note.id, mount.id, "legacy.md")
+            .unwrap();
+        assert!(db.get_document(note.id).unwrap().is_none());
 
         let out =
             DocIndexService::index_file(&db, &app_data, Some(mount.id), &root, &file, false)
                 .unwrap();
 
-        assert_eq!(out.note_id, shadow_id, "应接管旧影子 note，而非新建 note");
+        assert_eq!(out.note_id, note.id, "应接管旧影子 note，而非新建 note");
         assert_eq!(out.action, "indexed");
-        let rec = db.get_document(shadow_id).unwrap().unwrap();
+        let rec = db.get_document(note.id).unwrap().unwrap();
         assert_eq!(rec.rel_path, "legacy.md");
         assert_eq!(rec.root_id, Some(mount.id));
-        assert!(db.count_note_chunks(shadow_id).unwrap() >= 1);
+        assert!(db.count_note_chunks(note.id).unwrap() >= 1);
         let note_count: i64 = {
             let conn = db.conn_lock().unwrap();
             conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap()

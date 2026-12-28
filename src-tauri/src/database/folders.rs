@@ -357,11 +357,11 @@ impl Database {
             params![id],
             |row| row.get(0),
         )?;
-        let active_notes: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM notes WHERE folder_id = ?1 AND is_deleted = 0 AND ext_index_only = 0",
-            params![id],
-            |row| row.get(0),
-        )?;
+        let active_sql = format!(
+            "SELECT COUNT(*) FROM notes WHERE folder_id = ?1 AND is_deleted = 0 AND NOT {}",
+            super::external_index_only_sql("notes.id")
+        );
+        let active_notes: i64 = conn.query_row(&active_sql, params![id], |row| row.get(0))?;
         Ok((sub_folders, active_notes))
     }
 
@@ -504,8 +504,9 @@ impl Database {
         let args: Vec<Value> = ids.iter().map(|id| Value::Integer(*id)).collect();
         let note_sql = format!(
             "SELECT COUNT(*) FROM notes
-             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND ext_index_only = 0",
-            placeholders
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND NOT {}",
+            placeholders,
+            super::external_index_only_sql("notes.id")
         );
         let active_notes: i64 =
             conn.query_row(&note_sql, params_from_iter(args.iter()), |row| row.get(0))?;
@@ -546,8 +547,9 @@ impl Database {
         // 1) 软删子树内未回收的普通笔记（日记不动）
         let note_sql = format!(
             "UPDATE notes SET is_deleted = 1, deleted_at = datetime('now', 'localtime') \
-             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND ext_index_only = 0",
-            placeholders
+             WHERE folder_id IN ({}) AND is_deleted = 0 AND is_daily = 0 AND NOT {}",
+            placeholders,
+            super::external_index_only_sql("notes.id")
         );
         let notes_trashed = tx.execute(&note_sql, params_from_iter(args.iter()))?;
 
@@ -708,20 +710,22 @@ impl Database {
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))?;
 
-        let mut stmt = conn.prepare(
+        let ext_only = super::external_index_only_sql("n.id");
+        let tree_sql = format!(
             "SELECT f.id, f.name, f.parent_id, f.sort_order,
                     (SELECT COUNT(*) FROM notes n
-                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND n.ext_index_only = 0) AS note_count,
+                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND NOT {ext_only}) AS note_count,
                     (SELECT COUNT(*) FROM notes n
-                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND n.ext_index_only = 1
+                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND {ext_only}
                          AND lower(COALESCE(n.source_file_type, '')) IN
                              ('docx','docm','doc','pptx','pptm','xlsx','xls','xlsm','xlsb','ods','csv','tsv')) AS office_count,
                     (SELECT COUNT(*) FROM notes n
-                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND n.ext_index_only = 1
+                       WHERE n.folder_id = f.id AND n.is_deleted = 0 AND {ext_only}
                          AND lower(COALESCE(n.source_file_type, '')) = 'pdf') AS pdf_count,
                     f.mount_id, f.is_encrypted, f.color
-             FROM folders f ORDER BY f.sort_order, f.name",
-        )?;
+             FROM folders f ORDER BY f.sort_order, f.name"
+        );
+        let mut stmt = conn.prepare(&tree_sql)?;
 
         let rows: Vec<FolderRow> = stmt
             .query_map([], |row| {

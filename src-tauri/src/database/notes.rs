@@ -680,10 +680,10 @@ impl Database {
             "is_deleted = 0".to_string(),
             "is_hidden = 0".to_string(),
             "is_daily = 0".to_string(),
-            "ext_missing = 0".to_string(),
+            format!("NOT {}", super::external_missing_sql("notes.id")),
         ];
         if !include_external_docs {
-            conditions.push("ext_index_only = 0".to_string());
+            conditions.push(format!("NOT {}", super::external_index_only_sql("notes.id")));
         }
         if let Some(cond) = file_kind_condition(file_kinds) {
             conditions.push(cond);
@@ -1380,10 +1380,10 @@ impl Database {
             "is_deleted = 0".to_string(),
             "is_hidden = 0".to_string(),
             "is_daily = 0".to_string(),
-            "ext_missing = 0".to_string(),
+            format!("NOT {}", super::external_missing_sql("notes.id")),
         ];
         if !include_external_docs {
-            conditions.push("ext_index_only = 0".to_string());
+            conditions.push(format!("NOT {}", super::external_index_only_sql("notes.id")));
         }
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
