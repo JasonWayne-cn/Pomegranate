@@ -507,7 +507,7 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 
 ### M1 双写接入新内核（已完成）
 - ✅ `DocIndexService::index_file` 支持**接管旧影子 note**：`find_document_by_root_rel` 未命中时查 `db.find_external_note(root_id, rel_path)`，命中则复用该 note_id 建 `documents` 行，不新建 note。
-- ✅ 启动后台对账：`lib.rs` setup 后台 `MountService::reconcile_mount_index`（按同步范围/类型开关遍历各根）补齐 `documents` / `note_chunks` / `chunk_fts`。
+- ✅ 启动后台对账：`lib.rs` setup 后台补齐 `documents` / `note_chunks` / `chunk_fts`（M3 起改为 `file_watch::start_mount_watches` 启动对账）。
 - ✅ 旧 `mount_scan` 扫完后调用 `MountService::sync_mount_documents_index`，保持 chunk 与影子同步（此时仍保留镜像，双写过渡）；磁盘消失文档标记 `documents.status = missing`。
 
 ### M2 读路径切换（已完成）
@@ -515,10 +515,12 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ✅ `mount_save_file`（documents 模式）：写前 hash 冲突检测 + 原子写（临时文件 + rename）→ 更新 `documents` 指纹 + 重建 chunks，`sync_external_note_hash` 清空 `notes.content` 镜像并同步 cached hash；标签/双链仍按 frontmatter 刷新。`write_tags_to_markdown` 同样不再写镜像。
 - ✅ `NoteService::get` 对 documents 外部文档正文统一经 `DocTextService` 读取；`reextract` / `refresh_path` 支持 documents 记录；`DocIndexService::index_file` 新建 external 文档时回填 legacy 挂载身份列（`mount_id` + `ext_rel_path`），`mount_open_file` / `mount_list_entries` 标题/路径读取保持兼容。
 
-### M3 退场镜像与轮询
-- 新挂载默认 `file_watch::start_watch`（notify）替代 `run_mount_watch_loop` 轮询；旧根下次启动迁移后切新监听，保留轮询降级。
-- `mount_scan` 不再写 `notes.content`；对历史影子文档执行一次性 `content = ''` 清理（注意 `notes_fts` 触发器会同步移除旧索引）。
-- 清理仅服务镜像的字段使用：`ext_indexed_hash` / `ext_indexed_at` / `ext_stale` / `ext_index_only` 等。
+### M3 退场镜像与轮询（已完成）
+- ✅ 启动时 `file_watch::start_mount_watches` 为每个非内置挂载根启动 `notify` 监听（失败降级轮询）+ 一次全量对账，替代 `run_mount_watch_loop` 轮询启动；`mount_add` / `mount_update` / `mount_remove` 同步启动/重启/停止监听。
+- ✅ `file_watch` 扫描/事件复用旧挂载 `sync_scope` + `sync_types`（`MountPathFilter`）；挂载根变化兼容广播 `external:changed` / `db:external-changed`，旧 UI 仍实时刷新。
+- ✅ 新内核索引回填 legacy 挂载身份与 `ext_*` 指纹/状态（`sync_note_external_index_meta`）、镜像文件夹归属、`ext_missing` 缺失标记；二进制挂载文档标记 `ext_index_only = 1`。
+- ✅ `mount_scan` 不再写 `notes.content`（统一传空正文 + 源指纹作 cached hash），扫完调用 `clear_external_mirror_content`；启动对账后按根一次性清理历史影子正文镜像（cached hash 对齐 `ext_hash`）。编辑器写回成功后同样清空镜像。
+- 说明：本阶段保留旧 `ext_*` 列作为旧 UI 兼容的双写镜像，物理删列与旧代码退场留到 M4。
 
 ### M4 旧模型清理 + 并发
 - 删除旧 `notes_fts` 表/触发器、`note_embeddings.content`、旧轮询代码与废弃列（`ext_*`、`storage_kind` 等）。

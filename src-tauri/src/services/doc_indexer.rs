@@ -178,6 +178,24 @@ impl DocIndexService {
         if let Some(rid) = root_id {
             // 双写：回填 legacy 挂载身份列，旧挂载扫描/文件树可定位同一行
             let _ = db.set_note_mount_identity(note_id, rid, &rel_path);
+            // M3：挂载根下的新文档归入镜像文件夹，保持旧文档树结构
+            if !db.is_builtin_root(rid).unwrap_or(false) {
+                if let Ok(Some(mount)) = db.get_external_mount_by_id(rid) {
+                    if let Some(root_folder) = mount.root_folder_id {
+                        let parent = rel_path
+                            .rsplit_once('/')
+                            .map(|(p, _)| p.to_string())
+                            .unwrap_or_default();
+                        if let Ok(folder_id) =
+                            db.ensure_external_folder(rid, Some(root_folder), &parent)
+                        {
+                            if folder_id.is_some() {
+                                let _ = db.move_note_to_folder(note_id, folder_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
         db.upsert_document(&DocumentRecord {
             note_id,
@@ -219,6 +237,15 @@ impl DocIndexService {
         size: i64,
         action: &'static str,
     ) -> Result<IndexOutcome, AppError> {
+        // 兼容字段：仅内置托管根（导入资料的副本）回填 legacy source_file_path，
+        // 避免永久删除文档时误删用户挂载目录里的原文件。
+        let is_builtin = db
+            .get_document(note_id)?
+            .and_then(|d| d.root_id)
+            .map(|rid| db.is_builtin_root(rid).unwrap_or(false))
+            .unwrap_or(false);
+        let is_binary = DocConversionService::is_binary_type(source_type);
+
         let text = match DocConversionService::load_text(
             db,
             app_data_dir,
@@ -228,7 +255,13 @@ impl DocIndexService {
         ) {
             Ok(t) => t,
             Err(e) => {
-                let _ = db.set_document_index_status(note_id, "failed", Some(&e.to_string()));
+                let err = e.to_string();
+                let _ = db.set_document_index_status(note_id, "failed", Some(&err));
+                if !is_builtin {
+                    let _ = db.sync_note_external_index_meta(
+                        note_id, source_hash, mtime, size, "failed", Some(&err), is_binary,
+                    );
+                }
                 return Err(e);
             }
         };
@@ -238,13 +271,6 @@ impl DocIndexService {
         let chunk_count = chunks.len();
 
         db.update_external_note_title(note_id, &title)?;
-        // 兼容字段：仅内置托管根（导入资料的副本）回填 legacy source_file_path，
-        // 避免永久删除文档时误删用户挂载目录里的原文件。
-        let is_builtin = db
-            .get_document(note_id)?
-            .and_then(|d| d.root_id)
-            .map(|rid| db.is_builtin_root(rid).unwrap_or(false))
-            .unwrap_or(false);
         if is_builtin {
             let _ = db.set_note_source_file_legacy(
                 note_id,
@@ -253,6 +279,10 @@ impl DocIndexService {
             );
         } else {
             let _ = db.set_note_source_file_type(note_id, source_type);
+            // M3 双写：回填 legacy ext_* 指纹/状态（旧挂载 UI 读取），二进制标记 index-only
+            let _ = db.sync_note_external_index_meta(
+                note_id, source_hash, mtime, size, "ok", None, is_binary,
+            );
         }
         sync_tags_and_links(db, note_id, &text);
         db.replace_note_chunks(note_id, &title, &chunks)?;
@@ -347,6 +377,8 @@ impl DocIndexService {
         };
         if rec.status != "missing" {
             db.set_document_status(rec.note_id, "missing")?;
+            // 双写：同步 legacy 缺失标记（旧挂载 UI 读取）
+            let _ = db.set_note_ext_missing(rec.note_id, true);
         }
         Ok(Some(rec.note_id))
     }
@@ -487,6 +519,51 @@ mod tests {
             conn.query_row("SELECT COUNT(*) FROM notes", [], |r| r.get(0)).unwrap()
         };
         assert_eq!(note_count, 1, "不应产生重复 note");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M3 双写：挂载根下新文档归入镜像文件夹，并回填 legacy ext_* 元数据
+    #[test]
+    fn mounting_index_mirrors_folder_and_legacy_meta() {
+        use crate::models::{ExternalMountInput, MountSyncScope, SyncTypeSettings};
+
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("mirror-root");
+        let app_data = temp_dir("app");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let file = root.join("sub/a.md");
+        std::fs::write(&file, "# 子文档\n正文\n").unwrap();
+
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "挂载".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+
+        let out =
+            DocIndexService::index_file(&db, &app_data, Some(mount.id), &root, &file, false)
+                .unwrap();
+        let note = db.get_note(out.note_id).unwrap().unwrap();
+        assert!(note.folder_id.is_some(), "应归入镜像文件夹");
+        assert_ne!(note.folder_id, mount.root_folder_id, "应归入 sub 子文件夹");
+
+        let row = db
+            .find_external_note(mount.id, "sub/a.md")
+            .unwrap()
+            .expect("legacy 挂载身份应可查到");
+        assert_eq!(row.id, out.note_id);
+        assert_eq!(row.source_type.as_deref(), Some("md"));
+        assert_eq!(row.source_size, Some(file.metadata().unwrap().len() as i64));
+        assert_eq!(row.status.as_deref(), Some("ok"));
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);

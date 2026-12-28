@@ -427,6 +427,48 @@ fn scope_file_allowed(scope: &MountSyncScope, rel_file: &str) -> bool {
     }
 }
 
+/// 旧挂载配置（同步范围 + 类型开关）对新内核扫描/监听的过滤适配（M3）。
+///
+/// 新内核 `file_watch` 扫挂载根时复用旧挂载的 `sync_scope` / `sync_types` 语义，
+/// 保证切换到事件驱动后不会把范围外或暂停同步的文件索引进库。
+pub struct MountPathFilter {
+    pub root: PathBuf,
+    pub scope: MountSyncScope,
+    pub types: SyncTypeSettings,
+}
+
+impl MountPathFilter {
+    /// root_id 对应一个非内置挂载根时返回过滤配置；内置托管根/未知根返回 None（不过滤）。
+    pub fn for_root(db: &Database, root_id: Option<i64>) -> Option<Self> {
+        let rid = root_id?;
+        if db.is_builtin_root(rid).unwrap_or(false) {
+            return None;
+        }
+        let mount = db.get_external_mount_by_id(rid).ok().flatten()?;
+        Some(Self {
+            root: PathBuf::from(mount.root_path),
+            scope: mount.sync_scope,
+            types: mount.sync_types,
+        })
+    }
+
+    /// 路径是否应被新内核索引（类型开关 + 同步范围）
+    pub fn allows_path(&self, path: &Path) -> bool {
+        let ext = ext_lower(path);
+        let Some(kind) = classify_ext(&ext) else {
+            return false;
+        };
+        if !type_enabled(&self.types, kind) {
+            return false;
+        }
+        let rel = rel_path_of(path, &self.root);
+        if rel.is_empty() {
+            return false;
+        }
+        scope_file_allowed(&self.scope, &rel)
+    }
+}
+
 /// WalkDir 剪枝谓词：目录按同步范围剪枝；文件不在剪枝阶段过滤。
 ///
 /// 文件必须留给后续 `scope_file_allowed` 判定。否则白名单（Include）模式下
@@ -1196,8 +1238,8 @@ impl MountService {
                 }
             };
 
-            let content_hash = sha256_hex(&content);
-            let indexed_hash = content_hash.clone();
+            // M3：不再写 notes.content 镜像；cached hash 对齐源指纹
+            let indexed_hash = source_hash.clone();
 
             // 外部归档/改名后若 mtime 被工具刷新（(mtime, size) 指纹已变），
             // 但文件内容未变：再按内容指纹匹配旧路径的缺失影子文档，沿用原 note id。
@@ -1266,9 +1308,10 @@ impl MountService {
                 &rel,
                 folder_id,
                 &title,
-                &content,
+                // M3：正文唯一真相是磁盘文件，不再镜像进 notes.content
+                "",
                 &source_hash,
-                &content_hash,
+                &source_hash,
                 &indexed_hash,
                 mtime,
                 size,
@@ -1353,6 +1396,8 @@ impl MountService {
                 idx_missing
             );
         }
+        // M3：新内核接管后清理本挂载的历史正文镜像
+        let _ = db.clear_external_mirror_content(Some(mount.id));
 
         let _ = db.touch_external_mount_scan(mount.id);
 
@@ -2510,6 +2555,75 @@ mod tests {
         let st2 = MountService::note_status(&db, note_id).unwrap();
         assert!(!st2.stale, "刷新后应恢复同步");
         assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M3：清理历史影子文档正文镜像，cached hash 对齐源指纹
+    #[test]
+    fn clears_external_mirror_content_and_aligns_cached_hash() {
+        let db = Database::init(":memory:").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "kb_mount_clear_mirror_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_data = std::env::temp_dir().join(format!(
+            "kb_mount_clear_mirror_app_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        let file = root.join("a.md");
+        let body = "# A\nalpha 正文\n";
+        std::fs::write(&file, body).unwrap();
+        let hash = sha256_hex(body);
+
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "清理".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        let (shadow_id, _) = db
+            .upsert_external_note(
+                mount.id,
+                "a.md",
+                mount.root_folder_id,
+                "A",
+                body,
+                &hash,
+                &hash,
+                &hash,
+                1,
+                body.len() as i64,
+                Some(&file.to_string_lossy()),
+                Some("md"),
+                Some("ok"),
+                None,
+                false,
+            )
+            .unwrap();
+        // M1 接管建 documents 行
+        MountService::reconcile_mount_index(&db, &app_data, &mount).unwrap();
+        assert!(
+            !db.get_note(shadow_id).unwrap().unwrap().content.is_empty(),
+            "接管阶段应保留镜像（双写过渡）"
+        );
+
+        let cleared = db.clear_external_mirror_content(Some(mount.id)).unwrap();
+        assert_eq!(cleared, 1);
+        assert_eq!(db.get_note(shadow_id).unwrap().unwrap().content, "");
+        let cached = db.get_note_cached_hash(shadow_id).unwrap().unwrap();
+        let rec = db.get_document(shadow_id).unwrap().unwrap();
+        assert_eq!(cached, rec.source_hash, "cached hash 应对齐源指纹");
+        assert_eq!(db.clear_external_mirror_content(Some(mount.id)).unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&app_data);

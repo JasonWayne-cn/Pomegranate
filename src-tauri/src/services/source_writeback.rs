@@ -196,6 +196,8 @@ impl WriteBackService {
             );
             let chunks = crate::services::chunker::Chunker::chunk("md", &rewritten);
             let _ = db.replace_note_chunks(note_id, &title, &chunks);
+            // M3：写回成功清空 notes.content 镜像，cached hash 对齐源指纹
+            let _ = db.sync_external_note_hash(note_id, &new_hash);
         }
 
         log::info!(
@@ -559,6 +561,42 @@ mod writeback_hash_tests {
             "写回后 documents.source_hash 应更新"
         );
         assert!(!db.search_chunk_ids("oldtoken", 10).unwrap().iter().any(|_| true));
+        assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M3：编辑器保存 + 写回成功后清空 notes.content 镜像，cached hash 对齐源指纹
+    #[test]
+    fn writeback_clears_mirror_content_after_document_sync() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("clear-root");
+        let app_data = temp_dir("clear-app");
+        let file = root.join("note.md");
+        std::fs::write(&file, "# note\nalpha\n").unwrap();
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        let note_id = out.note_id;
+
+        let edited = "# note\n编辑后的 newtoken\n";
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2, source_file_path = ?3, source_file_type = 'md' WHERE id = ?1",
+                rusqlite::params![note_id, edited, file.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        match WriteBackService::write_back(&db, note_id, false).unwrap() {
+            WriteBackResult::Ok { .. } => {}
+            other => panic!("写回应成功，实际: {:?}", other),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        let note = db.get_note(note_id).unwrap().unwrap();
+        assert_eq!(note.content, "", "写回成功后应清空 notes.content 镜像");
+        let cached = db.get_note_cached_hash(note_id).unwrap().unwrap();
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_eq!(cached, rec.source_hash);
         assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

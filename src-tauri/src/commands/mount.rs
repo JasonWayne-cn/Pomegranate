@@ -21,17 +21,43 @@ pub fn mount_add(
 ) -> Result<ExternalMount, String> {
     let mount = MountService::add_mount(&state.db, &input).map_err(|e| e.to_string())?;
     allow_asset_scope(&app, &mount.root_path);
+    // M3：新挂载默认走 notify 监听（失败降级轮询）
+    if mount.index_enabled && mount.available {
+        if let Err(e) = crate::services::file_watch::start_watch(
+            app.clone(),
+            state.db.clone(),
+            state.data_dir.clone(),
+            mount.id,
+            std::path::PathBuf::from(&mount.root_path),
+        ) {
+            log::warn!("[mount] 启动监听失败 {}: {}", mount.name, e);
+        }
+    }
     Ok(mount)
 }
 
 /// 更新挂载点设置（同步间隔 / 只读 / 自动索引 / 名称）
 #[tauri::command]
 pub fn mount_update(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: i64,
     input: ExternalMountUpdate,
 ) -> Result<ExternalMount, String> {
-    MountService::update_mount(&state.db, id, &input).map_err(|e| e.to_string())
+    let mount = MountService::update_mount(&state.db, id, &input).map_err(|e| e.to_string())?;
+    // M3：监听配置变化后重启监听（范围/类型开关即时生效）
+    if mount.index_enabled && mount.available {
+        let _ = crate::services::file_watch::start_watch(
+            app,
+            state.db.clone(),
+            state.data_dir.clone(),
+            mount.id,
+            std::path::PathBuf::from(&mount.root_path),
+        );
+    } else {
+        crate::services::file_watch::stop_watch(mount.id);
+    }
+    Ok(mount)
 }
 
 /// 列出全部挂载点
@@ -63,6 +89,7 @@ pub fn mount_list_subdirs_at(
 /// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）
 #[tauri::command]
 pub fn mount_remove(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    crate::services::file_watch::stop_watch(id);
     MountService::remove_mount(&state.db, id).map_err(|e| e.to_string())
 }
 

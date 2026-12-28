@@ -1041,12 +1041,12 @@ pub fn run() {
             //     });
             // }
 
-            // 外部目录挂载：多目录增量轮询
+            // M3：外部挂载根改用 notify 事件驱动监听（失败降级轮询）+ 启动全量对账
             #[cfg(desktop)]
             {
                 let app_handle_mount = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    services::mount::run_mount_watch_loop(app_handle_mount).await;
+                    services::file_watch::start_mount_watches(app_handle_mount).await;
                 });
             }
 
@@ -1087,43 +1087,6 @@ pub fn run() {
                                     log::warn!("[indexer] 内部笔记 chunk 后台重建失败: {}", e)
                                 }
                             }
-                        }
-                    }
-                });
-            }
-
-            // SAG 双轨索引 M1：启动后台对账外部挂载根（documents / chunks / FTS 补齐）
-            {
-                let app_handle_mount_index = app.handle().clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let Some(state) =
-                        app_handle_mount_index.try_state::<crate::state::AppState>()
-                    else {
-                        return;
-                    };
-                    let Ok(mounts) = state.db.list_external_mounts() else {
-                        return;
-                    };
-                    for mount in mounts {
-                        if !mount.index_enabled || !mount.available {
-                            continue;
-                        }
-                        match crate::services::mount::MountService::reconcile_mount_index(
-                            &state.db,
-                            &state.data_dir,
-                            &mount,
-                        ) {
-                            Ok((indexed, failed)) => log::info!(
-                                "[indexer] 挂载根 {} 启动对账完成: indexed={} failed={}",
-                                mount.name,
-                                indexed,
-                                failed
-                            ),
-                            Err(e) => log::warn!(
-                                "[indexer] 挂载根 {} 启动对账失败: {}",
-                                mount.name,
-                                e
-                            ),
                         }
                     }
                 });

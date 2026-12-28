@@ -19,11 +19,13 @@ use std::time::Duration;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::database::Database;
 use crate::error::AppError;
 use crate::services::doc_indexer::{self, DocIndexService};
+use crate::services::mount::MountPathFilter;
+use crate::state::AppState;
 
 /// 事件去抖窗口
 pub const DEBOUNCE_MS: u64 = 300;
@@ -156,7 +158,12 @@ pub fn scan_root(
         )));
     }
 
-    let files = collect_indexable_files(root_path);
+    // M3：挂载根复用旧挂载同步范围/类型开关过滤
+    let filter = MountPathFilter::for_root(db, root_id);
+    let files: Vec<PathBuf> = collect_indexable_files(root_path)
+        .into_iter()
+        .filter(|p| filter.as_ref().map(|f| f.allows_path(p)).unwrap_or(true))
+        .collect();
     let total = files.len();
     let mut report = ScanReport {
         files: total,
@@ -234,7 +241,22 @@ pub fn scan_and_emit(
             "failed": report.failed,
         }),
     );
+    if report.indexed + report.updated + report.touched + report.missing + report.failed > 0 {
+        emit_mount_compat(app, db, root_id);
+    }
     Ok(report)
+}
+
+/// 旧挂载 UI 仍监听 `external:changed` / `db:external-changed`：
+/// 非内置挂载根有变化时同步广播，保证事件驱动后 UI 仍 <1s 刷新。
+fn emit_mount_compat(app: &AppHandle, db: &Database, root_id: i64) {
+    if db.is_builtin_root(root_id).unwrap_or(false) {
+        return;
+    }
+    if db.get_external_mount_by_id(root_id).ok().flatten().is_some() {
+        let _ = app.emit("external:changed", root_id);
+        let _ = app.emit("db:external-changed", ());
+    }
 }
 
 // ─── Watcher 封装 ───────────────────────────────
@@ -265,6 +287,7 @@ fn push_unique(p: PathBuf, pending: &mut Vec<PathBuf>, seen: &mut HashSet<PathBu
 }
 
 /// 处理单条路径事件：存在则增量索引/扫描目录，不存在则标记缺失
+#[allow(clippy::too_many_arguments)]
 fn reconcile_path(
     app: &AppHandle,
     db: &Database,
@@ -272,10 +295,14 @@ fn reconcile_path(
     root_id: i64,
     root_path: &Path,
     ignore: &RootIgnore,
+    filter: Option<&MountPathFilter>,
     path: &Path,
 ) {
     let rel = doc_indexer::relative_path(root_path, path);
     if rel.is_empty() || ignore.is_ignored(path) {
+        return;
+    }
+    if filter.map(|f| !f.allows_path(path)).unwrap_or(false) {
         return;
     }
 
@@ -301,6 +328,7 @@ fn reconcile_path(
                             "kind": out.action,
                         }),
                     );
+                    emit_mount_compat(app, db, root_id);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -312,6 +340,7 @@ fn reconcile_path(
                             "error": e.to_string(),
                         }),
                     );
+                    emit_mount_compat(app, db, root_id);
                 }
             }
         }
@@ -330,16 +359,22 @@ fn reconcile_path(
                     "fs:changed",
                     serde_json::json!({"root": root_id, "path": rel, "kind": "removed"}),
                 );
+                emit_mount_compat(app, db, root_id);
             } else if let Ok(docs) = db.list_documents_by_root(root_id) {
                 let prefix = format!("{}/", rel);
+                let mut any = false;
                 for d in docs {
                     if d.rel_path.starts_with(&prefix) {
                         let _ = DocIndexService::mark_missing(db, Some(root_id), &d.rel_path);
+                        any = true;
                         let _ = app.emit(
                             "fs:changed",
                             serde_json::json!({"root": root_id, "path": d.rel_path, "kind": "removed"}),
                         );
                     }
+                }
+                if any {
+                    emit_mount_compat(app, db, root_id);
                 }
             }
         }
@@ -383,6 +418,7 @@ async fn run_event_worker(
         }
 
         let ignore = RootIgnore::new(&root_path);
+        let filter = MountPathFilter::for_root(db.as_ref(), Some(root_id));
         for path in pending {
             reconcile_path(
                 &app,
@@ -391,6 +427,7 @@ async fn run_event_worker(
                 root_id,
                 &root_path,
                 &ignore,
+                filter.as_ref(),
                 &path,
             );
         }
@@ -528,6 +565,66 @@ pub fn start_watch(
     Ok(())
 }
 
+/// M3：启动时为所有外部挂载根启动监听（notify + 轮询降级），并做一次全量对账。
+///
+/// 内置托管根（导入资料）不参与监听/轮询，仅由导入流程托管。
+pub async fn start_mount_watches(app: AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let Ok(mounts) = state.db.list_external_mounts() else {
+        return;
+    };
+    let db = state.db.clone();
+    let data_dir = state.data_dir.clone();
+    for mount in mounts {
+        if db.is_builtin_root(mount.id).unwrap_or(false) {
+            continue;
+        }
+        if !mount.index_enabled || !mount.available {
+            continue;
+        }
+        let root_path = PathBuf::from(&mount.root_path);
+        if let Err(e) = start_watch(
+            app.clone(),
+            db.clone(),
+            data_dir.clone(),
+            mount.id,
+            root_path.clone(),
+        ) {
+            log::warn!("[file-watch] 启动挂载监听失败 {}: {}", mount.name, e);
+        }
+        let app_scan = app.clone();
+        let db_scan = db.clone();
+        let data_scan = data_dir.clone();
+        let id = mount.id;
+        let root_scan = root_path;
+        tauri::async_runtime::spawn_blocking(move || {
+            match scan_and_emit(&app_scan, &db_scan, &data_scan, id, &root_scan, false) {
+                Ok(r) => log::info!(
+                    "[file-watch] 挂载根 {} 启动对账: files={} indexed={} updated={} skipped={} missing={} failed={}",
+                    id,
+                    r.files,
+                    r.indexed,
+                    r.updated,
+                    r.skipped,
+                    r.missing,
+                    r.failed
+                ),
+                Err(e) => log::warn!("[file-watch] 挂载根 {} 启动对账失败: {}", id, e),
+            }
+            // M3：新内核接管后清理历史正文镜像（去第二真相）
+            match db_scan.clear_external_mirror_content(Some(id)) {
+                Ok(n) if n > 0 => {
+                    log::info!("[file-watch] 清理挂载根 {} 正文镜像 {} 篇", id, n);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("[file-watch] 清理挂载根 {} 正文镜像失败: {}", id, e),
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +694,61 @@ mod tests {
         assert!(ignore.is_ignored(&root.join("../outside.md")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M3：挂载根扫描遵守同步范围 / 类型开关
+    #[test]
+    fn scan_root_respects_mount_scope_and_types() {
+        use crate::models::{
+            ExternalMountInput, MountScopeMode, MountSyncScope, SyncTypeSettings,
+        };
+
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("mount-scope");
+        let app_data = temp_dir("app");
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::create_dir_all(root.join("skip")).unwrap();
+        std::fs::write(root.join("keep/a.md"), "# A\nalpha").unwrap();
+        std::fs::write(root.join("skip/b.md"), "# B\nbeta").unwrap();
+
+        let mut scope = MountSyncScope::default();
+        scope.mode = MountScopeMode::Include;
+        scope.paths = vec!["keep".into()];
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "范围".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: scope,
+            })
+            .unwrap();
+
+        let report = scan_root(
+            &db,
+            &app_data,
+            Some(mount.id),
+            &root,
+            false,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.files, 1, "范围外文件不应进入扫描列表");
+        assert_eq!(report.indexed, 1);
+        assert!(db
+            .find_document_by_root_rel(Some(mount.id), "keep/a.md")
+            .unwrap()
+            .is_some());
+        assert!(db
+            .find_document_by_root_rel(Some(mount.id), "skip/b.md")
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
     }
 
     #[test]

@@ -320,6 +320,70 @@ impl Database {
         Ok(h.flatten())
     }
 
+    /// M3 双写：把新内核索引结果回填 legacy `ext_*` 指纹/状态列（旧挂载 UI 读取）。
+    /// 内置托管根（导入资料）不写 legacy 挂载语义。
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_note_external_index_meta(
+        &self,
+        note_id: i64,
+        source_hash: &str,
+        mtime: i64,
+        size: i64,
+        status: &str,
+        error: Option<&str>,
+        index_only: bool,
+    ) -> Result<(), AppError> {
+        let conn = self.conn_lock()?;
+        conn.execute(
+            "UPDATE notes
+                SET ext_hash = ?2, ext_mtime = ?3, ext_size = ?4,
+                    ext_index_status = ?5, ext_index_error = ?6,
+                    ext_missing = 0, ext_stale = 0, ext_index_only = ?7,
+                    ext_indexed_at = datetime('now','localtime')
+              WHERE id = ?1",
+            params![
+                note_id,
+                source_hash,
+                mtime,
+                size,
+                status,
+                error,
+                index_only as i32,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// M3 双写：同步 legacy `ext_missing` 标记
+    pub fn set_note_ext_missing(&self, note_id: i64, missing: bool) -> Result<(), AppError> {
+        let conn = self.conn_lock()?;
+        conn.execute(
+            "UPDATE notes SET ext_missing = ?2 WHERE id = ?1",
+            params![note_id, missing as i32],
+        )?;
+        Ok(())
+    }
+
+    /// M3：清空外部文档正文镜像（去「第二真相」），cached hash 对齐源指纹。
+    ///
+    /// 只清理已被新内核接管（存在 documents 行）的文档，避免未迁移的影子文档
+    /// 在打开时丢失缓存正文。返回清理条数。
+    pub fn clear_external_mirror_content(&self, root_id: Option<i64>) -> Result<usize, AppError> {
+        let conn = self.conn_lock()?;
+        let n = conn.execute(
+            "UPDATE notes
+                SET content = '', content_hash = COALESCE(ext_hash, content_hash)
+              WHERE TRIM(COALESCE(content, '')) <> ''
+                AND EXISTS (
+                    SELECT 1 FROM documents d
+                     WHERE d.note_id = notes.id
+                       AND (?1 IS NULL OR d.root_id = ?1)
+                )",
+            params![root_id],
+        )?;
+        Ok(n)
+    }
+
     /// 外部文档写盘后同步 cached hash 并清空正文镜像（不再写 notes.content）
     pub fn sync_external_note_hash(&self, note_id: i64, hash: &str) -> Result<(), AppError> {
         let conn = self.conn_lock()?;
