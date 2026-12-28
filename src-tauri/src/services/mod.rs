@@ -78,7 +78,6 @@ pub mod export_word;
 pub mod export_word_json;
 pub mod folder;
 pub mod folder_encrypt;
-pub mod folder_watch;
 pub mod hash;
 pub mod hidden_pin;
 pub mod http_client;

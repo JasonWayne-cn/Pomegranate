@@ -522,10 +522,14 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 - ✅ `mount_scan` 不再写 `notes.content`（统一传空正文 + 源指纹作 cached hash），扫完调用 `clear_external_mirror_content`；启动对账后按根一次性清理历史影子正文镜像（cached hash 对齐 `ext_hash`）。编辑器写回成功后同样清空镜像。
 - 说明：本阶段保留旧 `ext_*` 列作为旧 UI 兼容的双写镜像，物理删列与旧代码退场留到 M4。
 
-### M4 旧模型清理 + 并发
-- 删除旧 `notes_fts` 表/触发器、`note_embeddings.content`、旧轮询代码与废弃列（`ext_*`、`storage_kind` 等）。
-- 统一检索移除 legacy 合并（`has_notes_without_chunks` 退场）。
-- Database 引入「单写 + 只读连接池」（先 benchmark 确认 IPC 卡顿瓶颈再落地）。
+### M4 旧模型清理 + 并发（部分完成，破坏性清理待条件满足）
+- ✅ 删除旧轮询代码：`mount::run_mount_watch_loop`、`services/folder_watch.rs`（模块与 lib.rs 注释调度）。
+- ⏸ 旧 `notes_fts` 表/触发器、`note_embeddings.content`、废弃列（`ext_*` / `storage_kind` / `source_file_path*` / `pdf_path` 等）：**暂缓**——
+  - `notes_fts` 仍是统一检索的兜底（`has_notes_without_chunks` 旧数据合并、RAG / skills / plugin_proxy 回退），且仍有不建 chunk 的创建路径（AI 归档 `commands/ai.rs`、同步/日记导入等），需先把这些路径接入 chunk 与向量层切换；
+  - `note_embeddings.content` 依赖 P2 向量层切 `chunk_embeddings`（尚未实施）；
+  - `source_file_path` / `source_file_type` / `storage_kind` / `ext_*` 仍被写回、查看器路由、导出、旧挂载 UI 兼容读取；删除前需完成前端与外围业务全部切到 `documents`。
+- ⏸ 统一检索移除 legacy 合并（`has_notes_without_chunks` 退场）：待 chunk 回填覆盖全创建路径后执行。
+- ⏸ 只读连接池：按计划先 benchmark 真实库 IPC 卡顿再决定，本轮未做压测。
 
 ### 验收标准
 - 挂载目录文件增删改 < 1s 反映到索引与 UI；`notes.content` 不再承载挂载文档正文。

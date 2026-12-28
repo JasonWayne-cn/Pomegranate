@@ -1031,16 +1031,6 @@ pub fn run() {
                 services::push::scheduler::run_push_loop(app_handle_push).await;
             });
 
-            // 文件夹自动导入（KB 2.0）：默认关闭，循环内读配置
-            // 本工程中已被「外部挂载」替代，暂不启动调度
-            // #[cfg(desktop)]
-            // {
-            //     let app_handle_watch = app.handle().clone();
-            //     tauri::async_runtime::spawn(async move {
-            //         services::folder_watch::run_folder_watch_loop(app_handle_watch).await;
-            //     });
-            // }
-
             // M3：外部挂载根改用 notify 事件驱动监听（失败降级轮询）+ 启动全量对账
             #[cfg(desktop)]
             {

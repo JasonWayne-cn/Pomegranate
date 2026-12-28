@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tauri::{Emitter, Manager, Runtime};
+use tauri::{Emitter, Runtime};
 use walkdir::WalkDir;
 
 use crate::database::Database;
@@ -1148,7 +1148,7 @@ impl MountService {
             let abs_path = file.to_string_lossy().to_string();
 
             // 抽取正文 + 原文件指纹
-            let (content, source_hash, title, fm_tags, body) = match kind {
+            let (_content, source_hash, title, fm_tags, body) = match kind {
                 MountFileKind::Text => {
                     let content = match read_text_auto_encoding(file) {
                         Ok(c) => c,
@@ -2666,75 +2666,5 @@ mod tests {
             !files.contains(&"其他目录/c.md".to_string()),
             "未选中子目录的文件仍应排除: {files:?}"
         );
-    }
-}
-
-/// 后台轮询：逐个挂载点做增量扫描
-pub async fn run_mount_watch_loop(app: tauri::AppHandle) {
-    log::info!("[mount-watch] 外部目录监听已启动");
-    let mut last_scan = std::collections::HashMap::<i64, std::time::Instant>::new();
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-        let Some(state) = app.try_state::<crate::state::AppState>() else {
-            continue;
-        };
-        let mounts = match state.db.list_external_mounts() {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!("[mount-watch] 读取挂载点失败: {}", e);
-                continue;
-            }
-        };
-
-        for mount in mounts {
-            if !mount.index_enabled || !mount.available {
-                continue;
-            }
-
-            // 轻量目录巡检：只 stat 镜像目录是否还在磁盘上，与扫描间隔无关。
-            // 用户在资源管理器删掉目录后，文档树能在 5 秒内同步消失，
-            // 不用等下一轮完整扫描（默认 10 分钟）。
-            match MountService::purge_vanished_external_dirs(&state.db, &mount) {
-                Ok(n) if n > 0 => {
-                    let _ = app.emit("external:changed", mount.id);
-                    let _ = app.emit("db:external-changed", ());
-                }
-                Ok(_) => {}
-                Err(e) => log::warn!("[mount-watch] 清理已删除目录失败 {}: {}", mount.name, e),
-            }
-
-            let interval = std::time::Duration::from_secs(mount.scan_interval.clamp(2, 3600) as u64);
-            let due = last_scan
-                .get(&mount.id)
-                .map(|t| t.elapsed() >= interval)
-                .unwrap_or(true);
-            if !due {
-                continue;
-            }
-            last_scan.insert(mount.id, std::time::Instant::now());
-
-            match MountService::scan_mount(&state.db, &state.data_dir, &mount, &app, false) {
-                Ok(r) => {
-                    // 单文件失败只会进 result.errors，不打印的话日志里完全看不到原因
-                    for err in &r.errors {
-                        log::warn!("[mount-watch] {}: {}", mount.name, err);
-                    }
-                    if r.added + r.updated + r.missing > 0 {
-                        log::info!(
-                            "[mount-watch] {}: +{} ~{} -{}",
-                            mount.name,
-                            r.added,
-                            r.updated,
-                            r.missing
-                        );
-                        let _ = app.emit("external:changed", r.mount_id);
-                        let _ = app.emit("db:external-changed", ());
-                    }
-                }
-                Err(e) => log::warn!("[mount-watch] 扫描 {} 失败: {}", mount.name, e),
-            }
-        }
     }
 }
