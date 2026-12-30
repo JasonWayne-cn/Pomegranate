@@ -3106,7 +3106,9 @@ textarea.tiptap-front-matter-input.ant-input:focus {
 .kb-hm-td:hover,
 .kb-hm-nr:hover { background: var(--kb-bg-hover); }
 .kb-hm-td.is-ctx,
-.kb-hm-nr.is-ctx { background: var(--kb-primary-light); }
+.kb-hm-nr.is-ctx,
+.kb-hm-nr.is-selected { background: var(--kb-primary-light); }
+.kb-hm-note-pick { display: inline-flex; align-items: center; cursor: pointer; flex-shrink: 0; }
 .kb-hm-td .kb-task-ck { width: 16px; height: 16px; margin: 0; border-color: var(--kb-border-strong); }
 .kb-hm-td-tx {
   flex: 1;

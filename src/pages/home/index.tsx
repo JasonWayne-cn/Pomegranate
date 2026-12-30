@@ -840,7 +840,10 @@ function DesktopHomePage() {
 
   /** 随笔「加入文档」：有选中文档则确认追加，否则确认新建文档 */
   const handleQuickAddToDoc = useCallback(() => {
-    if (!quickNote.trim() && quickImages.length === 0) return;
+    if (!quickNote.trim() && quickImages.length === 0) {
+      message.warning("请先输入随笔内容");
+      return;
+    }
     const target = selectedDoc;
     Modal.confirm({
       title: target ? `是否将随笔加入《${target.title}》？` : "是否创建新文档？",
@@ -1291,7 +1294,6 @@ function DesktopHomePage() {
           type={dailyEnabled ? "default" : "primary"}
           icon={<FilePenLine size={14} />}
           loading={quickNoteSaving}
-          disabled={!quickHasContent}
           onClick={handleQuickAddToDoc}
           title={
             selectedDoc
@@ -1504,11 +1506,14 @@ function DesktopHomePage() {
       <div ref={notesBodyRef} className="kb-hm-list" role="list" style={{ height: "100%", overflowY: "auto" }}>
         {list.map((note) => {
           const ctxActive = noteCtx.state.payload?.id === note.id;
+          const isSelected = selectedDoc?.id === note.id;
           return (
             <div
               key={note.id}
               role="listitem"
-              className={"kb-hm-nr" + (ctxActive ? " is-ctx" : "")}
+              className={
+                "kb-hm-nr" + (ctxActive ? " is-ctx" : "") + (isSelected ? " is-selected" : "")
+              }
               title={`${note.title} · ${note.word_count} 字`}
               onClick={() => navigate(`/notes/${note.id}`)}
               onContextMenu={(e) => {
@@ -1517,17 +1522,23 @@ function DesktopHomePage() {
               }}
             >
               <div className="kb-nr">
-                <Radio
-                  className="kb-hm-note-radio"
-                  checked={selectedDoc?.id === note.id}
+                <span
+                  className="kb-hm-note-pick"
+                  title={isSelected ? "已选为随笔目标（再次点击取消）" : "选为随笔「加入文档」的目标"}
                   onClick={(e) => {
                     e.stopPropagation();
                     setSelectedDoc((prev) =>
                       prev?.id === note.id ? null : { id: note.id, title: note.title },
                     );
                   }}
-                  onChange={() => {}}
-                />
+                >
+                  <Radio
+                    className="kb-hm-note-radio"
+                    checked={isSelected}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => {}}
+                  />
+                </span>
                 {noteTab === "pinned" ? (
                   <Pin size={14} style={{ color: token.colorPrimary, flexShrink: 0 }} />
                 ) : (
