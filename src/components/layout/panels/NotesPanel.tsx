@@ -24,6 +24,7 @@ import {
   Plus,
   FolderOpen,
   FolderSync,
+  RefreshCw,
   ChevronsDownUp,
   Eye,
   EyeOff,
@@ -482,6 +483,8 @@ export function NotesPanel() {
   const collapsedFolderKeys = useAppStore((s) => s.notesCollapsedFolderKeys);
   /** 外部挂载点列表：目录树用于只读判断 / 挂载数量展示（加载失败不影响树本身） */
   const [mounts, setMounts] = useState<ExternalMount[]>([]);
+  /** 正在强制同步的挂载点 id（树节点同步按钮的 loading 态） */
+  const [syncingMountId, setSyncingMountId] = useState<number | null>(null);
   const allFolderKeys = useMemo(() => collectAllKeys(folders), [folders]);
   /** 含两个虚拟根在内的全部可折叠 key（collapsed 集合以它为准） */
   const allCollapsibleKeys = useMemo(
@@ -871,6 +874,31 @@ export function NotesPanel() {
       console.error("加载文件夹失败:", e);
     } finally {
       setInitialLoading(false);
+    }
+  }
+
+  /** 外部同步文件夹的强制同步刷新：忽略增量缓存重建索引，仍遵守该挂载的同步范围/类型设置 */
+  async function handleForceSyncMount(mount: ExternalMount, e: React.MouseEvent) {
+    e.stopPropagation();
+    e.preventDefault();
+    if (syncingMountId !== null) return;
+    setSyncingMountId(mount.id);
+    try {
+      const r = await mountApi.scan(mount.id, true);
+      if (r.errors.length) {
+        message.warning(
+          `「${mount.name}」同步完成：扫描 ${r.scanned} 篇，${r.errors.length} 个错误`,
+        );
+      } else {
+        message.success(`「${mount.name}」已强制同步：扫描 ${r.scanned} 篇`);
+      }
+      // 刷新树与文档列表（后端同时会广播 db:external-changed）
+      loadFolders();
+      useAppStore.getState().bumpNotesRefresh();
+    } catch (err) {
+      message.error(`同步失败: ${err}`);
+    } finally {
+      setSyncingMountId(null);
     }
   }
 
@@ -2212,6 +2240,12 @@ export function NotesPanel() {
       folderData && folderData.isNote === false && folderData.isChild;
     const isExternalFolder =
       folderData && folderData.isNote === false && folderData.isExternal;
+    // 仅「设置里配置的挂载根文件夹」显示强制同步按钮；其子文件夹不显示
+    const mountForFolder =
+      folder && folder.mount_id != null
+        ? mounts.find((m) => m.id === folder.mount_id && m.rootFolderId === folder.id)
+        : undefined;
+    const mountSyncing = mountForFolder != null && syncingMountId === mountForFolder.id;
     const hoverTitle =
       folder && showFolderNoteCount ? folderTooltip(folder) : name;
     return (
@@ -2221,7 +2255,9 @@ export function NotesPanel() {
           e.stopPropagation();
           handleTitleClick(key);
         }}
-        title={hoverTitle}
+        // 挂载根文件夹的同步按钮自带 Tooltip：原生 title 只挂在名称上，
+        // 避免悬停同步图标时与 Tooltip 提示重叠
+        title={mountForFolder ? undefined : hoverTitle}
         style={ctxStyle}
       >
         {emoji ? (
@@ -2261,7 +2297,9 @@ export function NotesPanel() {
         ) : (
           <FolderFilled style={{ flexShrink: 0, color: token.colorPrimary }} />
         )}
-        <span className="truncate">{display}</span>
+        <span className="truncate" title={mountForFolder ? hoverTitle : undefined}>
+          {display}
+        </span>
         {folder?.is_encrypted && (
           <Lock
             size={12}
@@ -2280,6 +2318,39 @@ export function NotesPanel() {
           >
             {folder.note_count}
           </span>
+        )}
+        {mountForFolder && (
+          <Tooltip
+            title={
+              mountSyncing
+                ? "正在同步…"
+                : "强制同步刷新（按设置的同步范围和类型重新同步该文件夹）"
+            }
+            mouseEnterDelay={0.3}
+          >
+            <span
+              role="button"
+              aria-label="强制同步刷新"
+              onClick={(e) => void handleForceSyncMount(mountForFolder, e)}
+              onMouseDown={(e) => e.stopPropagation()}
+              style={{
+                marginLeft:
+                  folder && showFolderNoteCount && folder.note_count > 0
+                    ? 2
+                    : "auto",
+                flexShrink: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                cursor: mountSyncing ? "default" : "pointer",
+                color: mountSyncing ? token.colorTextTertiary : token.colorTextSecondary,
+              }}
+            >
+              <RefreshCw
+                size={12}
+                className={mountSyncing ? "animate-spin" : undefined}
+              />
+            </span>
+          </Tooltip>
         )}
       </span>
     );

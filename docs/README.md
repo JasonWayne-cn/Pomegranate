@@ -18,18 +18,18 @@
 - [tasks/bilibili-feedback-tasks.md](./tasks/bilibili-feedback-tasks.md) — B站评论反馈任务
 - [tasks/qq-group-feedback-tasks.md](./tasks/qq-group-feedback-tasks.md) — QQ 群反馈任务
 - [tasks/mobile-qa-checklist.md](./tasks/mobile-qa-checklist.md) — 移动端功能核查清单
-- [pdf-import-image-development-plan.md](./pdf-import-image-development-plan.md) — PDF 导入保留图片（待手工样张验收）
 - [ai-prompt-groups-plan.md](./ai-prompt-groups-plan.md) — AI 提示词分组与划词快捷框改造（实施中）
 - [ppt-generation-progress.md](./ppt-generation-progress.md) — PPT 生成进度与效率优化
 - [待办插件化方案.md](./待办插件化方案.md) — 待办扩展点插件化（提议中）
 - [prototypes/tasks/](./prototypes/tasks/) — 待办视图原型
 
-## 近期方案与报告（plans/）
+## 已完成方案与报告（已归档）
 
-- [2026-12-25 性能优化方案](./plans/2026-12-25-performance-optimization.md) / [验证报告](./plans/2026-12-25-performance-report.md) — 首页 / 日记 / 文档列表 / 数据库性能优化
-- [2026-12-22 待办整页桌面窗](./plans/2026-12-22-task-page-widget-plan.md) / [毛玻璃主题](./plans/2026-12-22-task-widget-acrylic-glass-plan.md) — 待办桌面窗与玻璃主题
-- [2026-12-21 标签与项目统一管理](./plans/2026-12-21-tags-projects-management-plan.md) — 待办分类/项目并入统一标签
-- [2026-12-20 LLM 图谱混合抽取](./plans/2026-12-20-llm-graph-hybrid-extraction.md) — 本地规则 + LLM 兜底的图谱抽取
+- [SAG 双轨文档索引迁移](./archive/sag/2026-12-26-sag-wiki-reimplementation.md) — 已实施 M1–M4（v113–v115 迁移），已合并 main
+- [2026-12-25 性能优化方案](./archive/plans/2026-12-25-performance-optimization.md) / [验证报告](./archive/plans/2026-12-25-performance-report.md) — 首页 / 日记 / 文档列表 / 数据库性能优化
+- [2026-12-22 待办整页桌面窗](./archive/plans/2026-12-22-task-page-widget-plan.md) / [毛玻璃主题](./archive/plans/2026-12-22-task-widget-acrylic-glass-plan.md) — 待办桌面窗与玻璃主题
+- [2026-12-21 标签与项目统一管理](./archive/plans/2026-12-21-tags-projects-management-plan.md) — 待办分类/项目并入统一标签
+- [2026-12-20 LLM 图谱混合抽取](./archive/plans/2026-12-20-llm-graph-hybrid-extraction.md) — 本地规则 + LLM 兜底的图谱抽取
 
 ## 使用与集成指南
 

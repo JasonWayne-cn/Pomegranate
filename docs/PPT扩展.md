@@ -3,6 +3,7 @@
 基于 Pomegranate 主程序的文档生成 PPT 能力。通过本地安装的功能扩展包（Engine Pack）承载 PPT 引擎，未安装时不增加主程序负担。
 
 > 详细设计见 [ppt-extension.md](./ppt-extension.md)。本文覆盖功能现状、使用流程、技术实现与后续工作。
+> 版本进展：扩展包当前为 **1.3.3**；1.2.2 之后的专题进展见 [ppt-generation-progress.md](./ppt-generation-progress.md)、[ppt-image-support.md](./ppt-image-support.md)、[ppt-template-import.md](./ppt-template-import.md)、[ppt-web-video-extension-plan.md](./ppt-web-video-extension-plan.md)（本文功能描述截至 1.2.1）。
 
 ## 1. 功能概览
 
@@ -13,7 +14,7 @@
 - 生成可编辑 PPTX，支持导出目录、打开工程、取消生成
 - 生成过程流式输出阶段、进度与日志
 
-当前扩展包版本：**1.2.1**。
+当前扩展包版本：**1.3.3**。
 
 ## 2. 架构
 
@@ -371,7 +372,7 @@ node scripts/build-ppt-extension.mjs \
 | `src/lib/pptLayouts.ts` | 版式中文名称与说明映射 |
 | `src/types/extension.ts` | 前端类型 |
 | `extensions/ppt-master/entry.py` | Python Executor（结构化 layout / 原生图表） |
-| `extensions/ppt-master/extension.json` | 扩展清单（1.2.1） |
+| `extensions/ppt-master/extension.json` | 扩展清单（1.3.3） |
 | `extensions/ppt-master/tests/test_entry.py` | Python 纯函数测试 |
 | `scripts/build-ppt-extension.mjs` | 扩展包构建与可选签名 |
 | `docs/ppt-extension.md` | 详细设计文档 |

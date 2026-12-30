@@ -376,6 +376,17 @@ impl Database {
         Ok(())
     }
 
+    /// 外部文档字数（与编辑器同口径）：正文在磁盘、`notes.content` 为空，
+    /// 字数触发器算不出，由索引时用抽取文本计算后直写 `notes.word_count`。
+    pub fn set_note_word_count(&self, note_id: i64, word_count: usize) -> Result<(), AppError> {
+        let conn = self.conn_lock()?;
+        conn.execute(
+            "UPDATE notes SET word_count = ?2 WHERE id = ?1",
+            params![note_id, word_count as i64],
+        )?;
+        Ok(())
+    }
+
     /// 更新外部文档的标题（保持 title_normalized 与 links 解析一致）
     pub fn update_external_note_title(&self, note_id: i64, title: &str) -> Result<(), AppError> {
         let normalized = crate::database::links::normalize_title(title);

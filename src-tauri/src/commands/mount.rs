@@ -127,12 +127,15 @@ pub fn mount_remove(app: AppHandle, state: State<'_, AppState>, id: i64) -> Resu
     Ok(())
 }
 
-/// 增量扫描一个挂载点，过程中推送 `mount:scan-progress`
+/// 扫描一个挂载点，过程中推送 `mount:scan-progress`
+///
+/// `force = true` 时忽略增量缓存强制重建（文档树同步按钮用），仍遵守同步范围/类型设置。
 #[tauri::command(async)]
 pub fn mount_scan(
     app: AppHandle,
     state: State<'_, AppState>,
     mount_id: i64,
+    force: Option<bool>,
 ) -> Result<MountScanResult, String> {
     let mounts = state
         .db
@@ -143,8 +146,15 @@ pub fn mount_scan(
         .find(|m| m.id == mount_id)
         .ok_or_else(|| format!("挂载点 {} 不存在", mount_id))?;
 
-    let result = MountService::scan_mount(&state.db, &state.data_dir, &mount, &app, true)
-        .map_err(|e| e.to_string())?;
+    let result = MountService::scan_mount(
+        &state.db,
+        &state.data_dir,
+        &mount,
+        &app,
+        true,
+        force.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())?;
 
     // 手动扫描同样广播：文档目录树/列表依赖 db:external-changed 刷新，
     // 否则外部归档后要等下一轮后台扫描页面才会应用新目录结构。

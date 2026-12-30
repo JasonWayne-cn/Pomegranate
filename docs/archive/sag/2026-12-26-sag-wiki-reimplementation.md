@@ -1,7 +1,7 @@
 # 2026-12-26 参考 SAG-Wiki 的文档同步与存储「完全重新实现」方案分析
 
-> 状态：计划分析稿（未实施）
-> 参考：`docs/参考SAG-Wiki设计方案.md`（位于 `main` 分支 `03be4bc`）、`docs/外部文件同步与SQLite存储方案.md`
+> 状态：已完成（M1–M4 已实施并合并 main，见 §15；合并提交 `c042e00`）
+> 参考：[参考SAG-Wiki设计方案.md](./参考SAG-Wiki设计方案.md)（原 `docs/`，`main` `03be4bc`）、[外部文件同步与SQLite存储方案.md](./外部文件同步与SQLite存储方案.md)
 > 参考实现：SAG-Wiki（`D:\AI\ALL-Agent_Skills\SAG-Wiki`，Rust + Tauri + SQLite）
 > 适用：Pomegranate 外部挂载 / 导入 / 文档存储 / 索引 / 检索
 
@@ -428,9 +428,9 @@ Rename From/To                   → 改 path；目标字节一致则复用旧 c
 
 ## 12. 参考来源
 
-- `docs/参考SAG-Wiki设计方案.md`（main `03be4bc`）：SAG-Wiki 类 Obsidian 文档同步与管理设计
-- `docs/外部文件同步与SQLite存储方案.md`（main `03be4bc`）：Pomegranate 双轨设计初稿
-- `docs/plans/2026-12-25-performance-optimization.md`：生产库体量与现有查询基线
+- [参考SAG-Wiki设计方案.md](./参考SAG-Wiki设计方案.md)（`main` `03be4bc`）：SAG-Wiki 类 Obsidian 文档同步与管理设计
+- [外部文件同步与SQLite存储方案.md](./外部文件同步与SQLite存储方案.md)（`main` `03be4bc`）：Pomegranate 双轨设计初稿
+- [../plans/2026-12-25-performance-optimization.md](../plans/2026-12-25-performance-optimization.md)：生产库体量与现有查询基线
 
 ---
 

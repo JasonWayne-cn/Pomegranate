@@ -1,6 +1,6 @@
 # PPT 用户配图支持方案
 
-> 状态：P1 实施中（2026-11-29）
+> 状态：P1–P3 已实施（2026-11-29）
 > 参考实现：`D:\AI\ALL-Agent_Skills\ppt-master-main`（上游 PPT Master）
 
 ## 1. 背景

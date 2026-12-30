@@ -280,6 +280,8 @@ impl DocIndexService {
         let chunk_count = chunks.len();
 
         db.update_external_note_title(note_id, &title)?;
+        // 双轨后 notes.content 为空，字数触发器算不出 → 用抽取文本直写字数
+        db.set_note_word_count(note_id, kb_core::plain_text::count_words(&text))?;
         if is_builtin {
             let _ = db.set_note_source_file_legacy(
                 note_id,
@@ -473,6 +475,10 @@ mod tests {
             assert_eq!(title, "测试标题");
             assert_eq!(content, "", "外部文档正文不落 notes.content");
             assert_eq!(kind, "external");
+            let wc: i64 = conn
+                .query_row("SELECT word_count FROM notes WHERE id = ?1", [note_id], |r| r.get(0))
+                .unwrap();
+            assert!(wc > 0, "索引时应直写外部文档字数");
         }
 
         assert!(db.count_note_chunks(note_id).unwrap() >= 1);

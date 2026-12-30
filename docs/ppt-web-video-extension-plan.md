@@ -1,6 +1,6 @@
 # PPT × web-video-presentation 扩展方案
 
-> 状态：P0–P5 已实现（含 A 方案 SVG 直出、方案 B 视频导出），待人工验收
+> 状态：P0–P5 已实现（含 A 方案 SVG 直出、方案 B 视频导出），已通过人工验收（2026-12-29）
 > 日期：2026-11-29
 > 上游参考：`D:\AI\ALL-Agent_Skills\garden-skills-main\skills\web-video-presentation`
 > 关联文档：`docs/ppt-extension.md`、`docs/ppt-generation-progress.md`、`docs/ppt-image-support.md`

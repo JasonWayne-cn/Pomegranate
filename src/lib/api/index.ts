@@ -1458,8 +1458,9 @@ export const mountApi = {
   createNote: (folderId: number, title?: string) =>
     invoke<Note>("mount_create_note", { folderId, title: title ?? null }),
   remove: (id: number) => invoke<void>("mount_remove", { id }),
-  scan: (mountId: number) =>
-    invoke<MountScanResult>("mount_scan", { mountId }),
+  /** 扫描挂载点：`force=true` 忽略增量缓存强制重建（仍遵守同步设置） */
+  scan: (mountId: number, force = false) =>
+    invoke<MountScanResult>("mount_scan", { mountId, force }),
   /** 导入前预检：返回待导入文件中已在挂载目录建过影子文档的项 */
   findDuplicates: (paths: string[]) =>
     invoke<MountedDuplicate[]>("mount_find_duplicates", { paths }),

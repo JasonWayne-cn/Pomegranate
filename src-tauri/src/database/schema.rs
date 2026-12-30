@@ -3,7 +3,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppError;
 
 /// 当前 Schema 版本
-pub const SCHEMA_VERSION: i32 = 115;
+pub const SCHEMA_VERSION: i32 = 116;
 
 /// v51 之前的 ai_models.max_context 默认值；KB v51 起抬到 128000。
 pub const LEGACY_DEFAULT_MAX_CONTEXT: i64 = 128_000;
@@ -152,6 +152,7 @@ pub fn migrate(conn: &Connection) -> Result<(), AppError> {
             112 => migrate_v112_to_v113(conn)?,
             113 => migrate_v113_to_v114(conn)?,
             114 => migrate_v114_to_v115(conn)?,
+            115 => migrate_v115_to_v116(conn)?,
             _ => {
                 return Err(AppError::Custom(format!("未知的数据库版本: {}", version)));
             }
@@ -4888,6 +4889,31 @@ fn migrate_v114_to_v115(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
+/// v115 -> v116：外部文档字数待回填
+///
+/// v115 清空外部文档正文镜像后，字数触发器把 `word_count` 算成了 0（正文已不落 SQLite）。
+/// 新内核在索引时用抽取文本直写 `notes.word_count`（DocIndexService::build_index）。
+/// 这里把字数丢失的外部文档标为 `index_status = 'pending'`，下次挂载扫描/监听对账时
+/// 自动重建一次并补回正确字数（真·空文档不会重复触发）。
+fn migrate_v115_to_v116(conn: &Connection) -> Result<(), AppError> {
+    log::info!("数据库迁移: v115 -> v116 (外部文档字数回填)");
+    conn.execute_batch(
+        "UPDATE documents
+            SET index_status = 'pending'
+          WHERE index_status = 'ok'
+            AND size > 0
+            AND note_id IN (
+                SELECT id FROM notes
+                 WHERE kind = 'external'
+                   AND word_count = 0
+                   AND is_encrypted = 0
+                   AND is_deleted = 0
+            );",
+    )?;
+    set_version(conn, 116)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod migrate_v113_to_v114_tests {
     use super::*;
@@ -5226,5 +5252,62 @@ mod migrate_v114_to_v115_tests {
         assert!(cols.iter().any(|c| c == "mount_id"));
         assert!(cols.iter().any(|c| c == "ext_rel_path"));
         assert_eq!(get_version(&conn).unwrap(), 115);
+    }
+}
+
+#[cfg(test)]
+mod migrate_v115_to_v116_tests {
+    //! v116：外部文档字数待回填 → documents.index_status 置 pending
+
+    use super::*;
+
+    fn conn_at_115() -> Connection {
+        let conn = Connection::open(":memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'internal',
+                word_count INTEGER NOT NULL DEFAULT 0,
+                is_encrypted INTEGER NOT NULL DEFAULT 0,
+                is_deleted INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE documents (
+                note_id INTEGER PRIMARY KEY,
+                size INTEGER NOT NULL DEFAULT 0,
+                index_status TEXT NOT NULL DEFAULT 'pending'
+             );
+             INSERT INTO notes (id, kind, word_count, is_deleted) VALUES
+               (1, 'external', 0, 0),
+               (2, 'external', 123, 0),
+               (3, 'internal', 0, 0),
+               (4, 'external', 0, 1);
+             INSERT INTO documents (note_id, size, index_status) VALUES
+               (1, 100, 'ok'),
+               (2, 100, 'ok'),
+               (3, 100, 'ok'),
+               (4, 100, 'ok');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 115).unwrap();
+        conn
+    }
+
+    #[test]
+    fn marks_zero_word_external_docs_pending() {
+        let conn = conn_at_115();
+        migrate_v115_to_v116(&conn).unwrap();
+
+        let status: Vec<(i64, String)> = conn
+            .prepare("SELECT note_id, index_status FROM documents ORDER BY note_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(status[0], (1, "pending".into()), "字数丢失的外部文档应标 pending");
+        assert_eq!(status[1], (2, "ok".into()), "已有字数的文档不动");
+        assert_eq!(status[2], (3, "ok".into()), "内部笔记不动");
+        assert_eq!(status[3], (4, "ok".into()), "已删除文档不动");
+        assert_eq!(get_version(&conn).unwrap(), 116);
     }
 }

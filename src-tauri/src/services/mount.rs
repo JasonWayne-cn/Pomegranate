@@ -1060,6 +1060,7 @@ impl MountService {
 
     /// 扫描一个挂载点（新索引内核）：按同步范围/类型开关增量索引并标记缺失。
     ///
+    /// `force = true` 时忽略增量判定，强制重建所有文件（仍遵守同步范围/类型开关）。
     /// 保留旧命令返回结构与 `mount:scan-progress` 进度事件供前端挂载页使用。
     pub fn scan_mount<R: Runtime, E: Emitter<R>>(
         db: &Database,
@@ -1067,6 +1068,7 @@ impl MountService {
         mount: &ExternalMount,
         emitter: &E,
         emit_progress: bool,
+        force: bool,
     ) -> Result<MountScanResult, AppError> {
         let _guard = SCAN_LOCK
             .lock()
@@ -1140,7 +1142,7 @@ impl MountService {
                 Some(mount.id),
                 &root,
                 file,
-                false,
+                force,
             ) {
                 Ok(out) => {
                     result.scanned += 1;
