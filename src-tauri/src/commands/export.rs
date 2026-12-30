@@ -208,10 +208,13 @@ pub fn export_single_note_to_word(
 
     let assets_root = state.data_dir.clone();
     let target = PathBuf::from(&target_path);
+    // 统一文本读取：外部文档从磁盘/转换产物读正文
+    let content = services::doc_text::DocTextService::full_text_anywhere(&state.db, id)
+        .unwrap_or_else(|_| note.content.clone());
 
     services::export_word::WordExportService::export_single_best_effort(
         &note.title,
-        &note.content,
+        &content,
         &target,
         &assets_root,
         body_html.as_deref(),
@@ -241,6 +244,9 @@ pub fn export_single_note_to_html(
 
     let assets_root = state.data_dir.clone();
     let target = PathBuf::from(&target_path);
+    // 统一文本读取：外部文档从磁盘/转换产物读正文
+    let content = services::doc_text::DocTextService::full_text_anywhere(&state.db, id)
+        .unwrap_or_else(|_| note.content.clone());
 
     match body_html.as_deref() {
         Some(body) => services::export_html::HtmlExportService::export_single_from_html(
@@ -252,7 +258,7 @@ pub fn export_single_note_to_html(
         ),
         None => services::export_html::HtmlExportService::export_single(
             &note.title,
-            &note.content,
+            &content,
             &target,
             &assets_root,
             fonts.as_ref(),
@@ -321,12 +327,15 @@ pub fn render_note_html_for_pdf(
         .ok_or_else(|| format!("文档 {} 不存在", id))?;
 
     let assets_root = state.data_dir.clone();
+    // 统一文本读取：外部文档从磁盘/转换产物读正文
+    let content = services::doc_text::DocTextService::full_text_anywhere(&state.db, id)
+        .unwrap_or_else(|_| note.content.clone());
 
     // 目标是「打印成 PDF」，属文档版式：留白交给 @page 页边距，不叠 body 自身的
     // margin/padding（否则纸张上下会多出一截空白）
     let (html, _inlined, _missing) = services::export_html::HtmlExportService::render_html(
         &note.title,
-        &note.content,
+        &content,
         &assets_root,
         fonts.as_ref(),
         services::export_html::TemplateLayout::Document,

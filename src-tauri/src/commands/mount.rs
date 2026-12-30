@@ -23,6 +23,18 @@ pub fn mount_add(
     allow_asset_scope(&app, &mount.root_path);
     // 新建挂载点会立刻创建镜像根文件夹 → 通知文档目录树/列表刷新
     let _ = app.emit("db:external-changed", ());
+    // M3：新挂载默认走 notify 监听（失败降级轮询）
+    if mount.index_enabled && mount.available {
+        if let Err(e) = crate::services::file_watch::start_watch(
+            app.clone(),
+            state.db.clone(),
+            state.data_dir.clone(),
+            mount.id,
+            std::path::PathBuf::from(&mount.root_path),
+        ) {
+            log::warn!("[mount] 启动监听失败 {}: {}", mount.name, e);
+        }
+    }
     Ok(mount)
 }
 
@@ -38,6 +50,30 @@ pub fn mount_update(
     // 改名会同步更新镜像根文件夹名 → 广播给文档目录树/列表重拉，
     // 否则要等下一轮后台扫描（或重启）才看到新名字
     let _ = app.emit("db:external-changed", ());
+    // M3：监听配置变化后重启监听（范围/类型开关即时生效），并补一次增量对账
+    if mount.index_enabled && mount.available {
+        let root_path = std::path::PathBuf::from(&mount.root_path);
+        let _ = crate::services::file_watch::start_watch(
+            app.clone(),
+            state.db.clone(),
+            state.data_dir.clone(),
+            mount.id,
+            root_path.clone(),
+        );
+        let app_scan = app.clone();
+        let db = state.db.clone();
+        let data_dir = state.data_dir.clone();
+        let id = mount.id;
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(e) = crate::services::file_watch::scan_and_emit(
+                &app_scan, &db, &data_dir, id, &root_path, false,
+            ) {
+                log::warn!("[mount] 更新后对账失败 {}: {}", id, e);
+            }
+        });
+    } else {
+        crate::services::file_watch::stop_watch(mount.id);
+    }
     Ok(mount)
 }
 
@@ -84,6 +120,7 @@ pub fn mount_list_subdirs_at(
 /// 删除挂载点：删除索引与影子文档（磁盘上的原始文件不受影响）
 #[tauri::command]
 pub fn mount_remove(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    crate::services::file_watch::stop_watch(id);
     MountService::remove_mount(&state.db, id).map_err(|e| e.to_string())?;
     // 镜像文件夹被级联删除 → 通知文档目录树/列表刷新
     let _ = app.emit("db:external-changed", ());
@@ -106,8 +143,8 @@ pub fn mount_scan(
         .find(|m| m.id == mount_id)
         .ok_or_else(|| format!("挂载点 {} 不存在", mount_id))?;
 
-    let result =
-        MountService::scan_mount(&state.db, &mount, &app, true).map_err(|e| e.to_string())?;
+    let result = MountService::scan_mount(&state.db, &state.data_dir, &mount, &app, true)
+        .map_err(|e| e.to_string())?;
 
     // 手动扫描同样广播：文档目录树/列表依赖 db:external-changed 刷新，
     // 否则外部归档后要等下一轮后台扫描页面才会应用新目录结构。

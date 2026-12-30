@@ -112,7 +112,11 @@ pub fn invoke_command(ctx: &ControlCtx<'_>, name: &str, args: &Value) -> Result<
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5)
                 .clamp(1, 20) as usize;
-            let rows = ctx.db.search_notes_for_rag(query, limit, None)?;
+            let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            let rows = crate::services::search::SearchService::rag_search(
+                &ctx.db, data_dir, query, limit, None,
+            )?;
             let results: Vec<Value> = rows
                 .into_iter()
                 .map(|(id, title, snippet)| {

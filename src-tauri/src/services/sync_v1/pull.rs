@@ -632,6 +632,7 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
                                 .errors
                                 .push(format!("对齐文档类型失败 {}: {}", entry.title, e));
                         }
+                        crate::services::note::NoteService::after_note_write(db, local_id);
                         // Bug 12a：按 name 替换本地 tag 关联。Option 区分新旧客户端：
                         //   None → 旧 manifest 没此字段 / 加密文档 / tombstone → 不动
                         //   Some(_) → 替换（含 Some(vec![]) → 清空，让"用户在另一端删空标签"也能跨端传播）
@@ -702,6 +703,7 @@ pub fn pull<R: Runtime, E: Emitter<R>>(
                                 .errors
                                 .push(format!("新建笔记对齐时间失败 {}: {}", entry.title, e));
                         }
+                        crate::services::note::NoteService::after_note_write(db, n.id);
                         Some(n.id)
                     }
                     Err(e) => {

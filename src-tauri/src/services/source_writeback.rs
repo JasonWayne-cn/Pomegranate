@@ -69,14 +69,21 @@ impl WriteBackService {
             .map_err(|_| AppError::NotFound(format!("文档 {} 不存在", note_id)))?
         };
 
-        // 2. 仅对外部 .md 文档写回
+        // 3.5 外部文档（documents 元数据）优先用内容 hash 判定冲突
+        let doc = db.get_document(note_id)?;
+
+        // 2. 仅对外部 .md 文档写回；新内核挂载文档可能没有 legacy source_file_path，
+        //    此时以 documents.source_path 为准。
         let path_str = match (source_type.as_deref(), source_path) {
             (Some("md"), Some(p)) => p,
-            _ => {
-                return Ok(WriteBackResult::Skipped {
-                    reason: "文档不是从外部 .md 打开来的".into(),
-                })
-            }
+            _ => match doc.as_ref().filter(|d| d.source_type == "md") {
+                Some(rec) => rec.source_path.clone(),
+                None => {
+                    return Ok(WriteBackResult::Skipped {
+                        reason: "文档不是从外部 .md 打开来的".into(),
+                    })
+                }
+            },
         };
         let path = PathBuf::from(&path_str);
 
@@ -96,10 +103,43 @@ impl WriteBackService {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        // 4. 冲突检测
+        let doc_matches_path = doc
+            .as_ref()
+            .map(|d| d.source_type == "md" && d.source_path == path_str)
+            .unwrap_or(false);
+
+        // external 文档正文不镜像进 notes.content：空正文不覆盖非空磁盘文件，
+        // 避免旧写回路径把磁盘文件清空。
+        if doc_matches_path && content.trim().is_empty() {
+            if let Ok(disk) = std::fs::read_to_string(&path) {
+                if !disk.trim().is_empty() {
+                    return Ok(WriteBackResult::Skipped {
+                        reason: "外部文档正文由磁盘管理，未镜像到数据库".into(),
+                    });
+                }
+            }
+        }
+
+        let cur_hash = if doc_matches_path {
+            crate::services::hash::sha256_file_hex(&path).ok()
+        } else {
+            None
+        };
+
+        // 4. 冲突检测：documents 文档用内容 hash；旧链路退回 mtime
         let last = db.get_writeback_mtime(note_id)?;
         if !force {
-            if let Some(last_mt) = last {
+            if let Some(rec) = doc.as_ref().filter(|_| doc_matches_path) {
+                if let Some(h) = cur_hash.as_deref() {
+                    if h != rec.source_hash {
+                        return Ok(WriteBackResult::Conflict {
+                            external_mtime: cur_mtime,
+                            last_known_mtime: Some(rec.mtime),
+                            file_path: path_str,
+                        });
+                    }
+                }
+            } else if let Some(last_mt) = last {
                 if cur_mtime != last_mt {
                     return Ok(WriteBackResult::Conflict {
                         external_mtime: cur_mtime,
@@ -140,15 +180,30 @@ impl WriteBackService {
         // front-matter 与正文其余部分保持原样；没有 H1 则不强行插入。
         rewritten = set_first_h1(&rewritten, &title);
 
-        // 6. 写回 + 更新 mtime
+        // 6. 写回 + 更新 mtime（documents 文档同步更新 hash 与 chunk 索引）
         std::fs::write(&path, &rewritten)?;
-        if let Some(new_mtime) = std::fs::metadata(&path)
+        let new_mtime = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-        {
-            let _ = db.set_writeback_mtime(note_id, new_mtime);
+            .map(|d| d.as_secs() as i64);
+        if let Some(mt) = new_mtime {
+            let _ = db.set_writeback_mtime(note_id, mt);
+        }
+        if doc_matches_path {
+            let new_hash = crate::services::hash::sha256_hex(&rewritten);
+            let new_size = rewritten.len() as i64;
+            let _ = db.update_document_fingerprint(
+                note_id,
+                &new_hash,
+                new_mtime.unwrap_or(0),
+                new_size,
+            );
+            let chunks = crate::services::chunker::Chunker::chunk("md", &rewritten);
+            let _ = db.replace_note_chunks(note_id, &title, &chunks);
+            crate::services::index_queue::enqueue_note(note_id);
+            // M3：写回成功清空 notes.content 镜像，cached hash 对齐源指纹
+            let _ = db.sync_external_note_hash(note_id, &new_hash);
         }
 
         log::info!(
@@ -439,4 +494,180 @@ fn unique_file_name(name: &str, taken: &mut HashSet<String>) -> String {
         }
     }
     name.to_string()
+}
+
+#[cfg(test)]
+mod writeback_hash_tests {
+    use super::*;
+    use crate::database::Database;
+    use crate::services::doc_indexer::DocIndexService;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "pomegranate-writeback-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn hash_conflict_detection_for_external_document() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("root");
+        let app_data = temp_dir("app");
+        let file = root.join("note.md");
+        let initial = "# note\noldtoken alpha\n";
+        std::fs::write(&file, initial).unwrap();
+
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        let note_id = out.note_id;
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2, source_file_path = ?3, source_file_type = 'md' WHERE id = ?1",
+                rusqlite::params![note_id, initial, file.to_string_lossy()],
+            )
+            .unwrap();
+        }
+
+        // 外部修改磁盘 → hash 变化 → 非强制写回报冲突
+        let updated = "# note\nnewtoken beta\n";
+        std::fs::write(&file, updated).unwrap();
+        match WriteBackService::write_back(&db, note_id, false).unwrap() {
+            WriteBackResult::Conflict { .. } => {}
+            other => panic!("应检测到 hash 冲突，实际: {:?}", other),
+        }
+        // 冲突后磁盘内容未被覆盖
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), updated);
+
+        // 模拟用户确认采用最新内容后强制写回
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2 WHERE id = ?1",
+                rusqlite::params![note_id, updated],
+            )
+            .unwrap();
+        }
+        match WriteBackService::write_back(&db, note_id, true).unwrap() {
+            WriteBackResult::Ok { .. } => {}
+            other => panic!("强制写回应成功，实际: {:?}", other),
+        }
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_eq!(
+            rec.source_hash,
+            crate::services::hash::sha256_hex(updated),
+            "写回后 documents.source_hash 应更新"
+        );
+        assert!(!db.search_chunk_ids("oldtoken", 10).unwrap().iter().any(|_| true));
+        assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// 新内核挂载文档（无 legacy source_file_path）也能写回，并同步 legacy ext_* 元数据
+    #[test]
+    fn writeback_resolves_document_path_and_syncs_legacy_meta() {
+        use crate::models::{ExternalMountInput, MountSyncScope, SyncTypeSettings};
+
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("doc-root");
+        let app_data = temp_dir("doc-app");
+        let file = root.join("m.md");
+        std::fs::write(&file, "# m\nalpha\n").unwrap();
+        let mount = db
+            .create_external_mount(&ExternalMountInput {
+                name: "写回".into(),
+                root_path: root.to_string_lossy().to_string(),
+                read_only: false,
+                index_enabled: true,
+                daily_mode: false,
+                scan_interval: 10,
+                sync_types: SyncTypeSettings::default(),
+                sync_scope: MountSyncScope::default(),
+            })
+            .unwrap();
+        let out = DocIndexService::index_file(
+            &db,
+            &app_data,
+            Some(mount.id),
+            &root,
+            &file,
+            false,
+        )
+        .unwrap();
+        let note_id = out.note_id;
+
+        let edited = "# m\nnewtoken 写回\n";
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2, source_file_path = NULL, source_file_type = 'md' WHERE id = ?1",
+                rusqlite::params![note_id, edited],
+            )
+            .unwrap();
+        }
+        match WriteBackService::write_back(&db, note_id, false).unwrap() {
+            WriteBackResult::Ok { .. } => {}
+            other => panic!("应能从 documents 解析路径并写回，实际: {:?}", other),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+        let row = db.find_external_note(mount.id, "m.md").unwrap().unwrap();
+        assert_eq!(
+            row.source_hash,
+            Some(crate::services::hash::sha256_hex(edited)),
+            "legacy ext_* 指纹应同步"
+        );
+        let entries = db.list_external_entries(mount.id).unwrap();
+        let e = entries.iter().find(|e| e.note_id == note_id).unwrap();
+        assert!(!e.user_edited, "写回后旧挂载 UI 不应显示 user_edited");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    /// M3：编辑器保存 + 写回成功后清空 notes.content 镜像，cached hash 对齐源指纹
+    #[test]
+    fn writeback_clears_mirror_content_after_document_sync() {
+        let db = Database::init(":memory:").unwrap();
+        let root = temp_dir("clear-root");
+        let app_data = temp_dir("clear-app");
+        let file = root.join("note.md");
+        std::fs::write(&file, "# note\nalpha\n").unwrap();
+        let out = DocIndexService::index_file(&db, &app_data, None, &root, &file, false).unwrap();
+        let note_id = out.note_id;
+
+        let edited = "# note\n编辑后的 newtoken\n";
+        {
+            let conn = db.conn_lock().unwrap();
+            conn.execute(
+                "UPDATE notes SET content = ?2, source_file_path = ?3, source_file_type = 'md' WHERE id = ?1",
+                rusqlite::params![note_id, edited, file.to_string_lossy()],
+            )
+            .unwrap();
+        }
+        match WriteBackService::write_back(&db, note_id, false).unwrap() {
+            WriteBackResult::Ok { .. } => {}
+            other => panic!("写回应成功，实际: {:?}", other),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+        let note = db.get_note(note_id).unwrap().unwrap();
+        assert_eq!(note.content, "", "写回成功后应清空 notes.content 镜像");
+        let cached = db.get_note_cached_hash(note_id).unwrap().unwrap();
+        let rec = db.get_document(note_id).unwrap().unwrap();
+        assert_eq!(cached, rec.source_hash);
+        assert!(!db.search_chunk_ids("newtoken", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
 }

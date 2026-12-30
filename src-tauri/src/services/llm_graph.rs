@@ -407,7 +407,16 @@ pub async fn extract_note(
 
     let model = db.get_default_ai_model()?;
     let model_id = model.model_id.clone();
-    let hash = content_hash(&note.content);
+    // 统一文本读取：外部文档从磁盘/转换产物读正文（内部笔记等价 notes.content）
+    let content = crate::services::doc_text::DocTextService::full_text_anywhere(db, note_id)
+        .unwrap_or_else(|_| note.content.clone());
+    // 指纹：外部文档用 documents.source_hash（与作用域状态 SQL 同口径，源文件变化即失效）；
+    // 内部笔记仍用正文内容 hash。
+    let hash = db
+        .get_document(note_id)?
+        .map(|d| d.source_hash)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| content_hash(&content));
     let cfg = ExtractConfig::load(db);
     let mode = cfg.mode_enum();
 
@@ -441,7 +450,7 @@ pub async fn extract_note(
         }
     }
 
-    if note.content.trim().is_empty() {
+    if content.trim().is_empty() {
         db.replace_llm_graph(note_id, &hash, &model_id, PROMPT_VERSION, &[], &[])?;
         progress.emit("note-done", note_id, &note.title, 0, 0, 0, 0, None);
         return Ok(LlmExtractResult {
@@ -455,7 +464,7 @@ pub async fn extract_note(
     }
 
     // 长文档均匀取块，覆盖开头、中段与结尾，而不是只取前 8 块
-    let chunks = select_chunks(chunk_text(&note.content, CHUNK_CHARS), MAX_CHUNKS);
+    let chunks = select_chunks(chunk_text(&content, CHUNK_CHARS), MAX_CHUNKS);
     let chunk_count = chunks.len();
 
     // norm -> 实体；description 取最长的一版
@@ -794,5 +803,44 @@ mod tests {
         merge_payload(&mut entities, &mut relations, payload);
         assert_eq!(entities.len(), 1);
         assert_eq!(relations.len(), 1);
+    }
+
+    #[test]
+    fn scope_status_counts_external_documents() {
+        use crate::database::Database;
+        use crate::models::NoteInput;
+        use crate::services::doc_import::DocImportService;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let db = Database::init(":memory:").unwrap();
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "pomegranate-llm-graph-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("doc.md");
+        std::fs::write(&src, "# 标题\n外部文档正文").unwrap();
+        let out = DocImportService::import_external(&db, &dir, &src, None).unwrap();
+        db.create_note(&NoteInput {
+            title: "内部".into(),
+            content: "内部正文".into(),
+            folder_id: None,
+        })
+        .unwrap();
+
+        let st = scope_status(&db, None).unwrap();
+        assert_eq!(st.total, 2, "外部文档（有 chunk）应计入可建图总数");
+
+        let rec = db.get_document(out.note_id).unwrap().unwrap();
+        db.replace_llm_graph(out.note_id, &rec.source_hash, "m", PROMPT_VERSION, &[], &[])
+            .unwrap();
+        let st2 = scope_status(&db, None).unwrap();
+        assert_eq!(st2.built, 1);
+        assert_eq!(st2.stale, 0, "外部文档按 source_hash 比较不应判为 stale");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

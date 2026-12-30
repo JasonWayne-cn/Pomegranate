@@ -7,11 +7,13 @@ pub mod automations;
 pub mod cards;
 pub mod cjk;
 pub mod claude_agent;
+pub mod chunks;
 pub mod dataset;
 pub mod dataset_query;
 #[cfg(test)]
 mod dataset_query_tests;
 pub mod dataview;
+pub mod documents;
 pub mod edit_ops;
 pub mod embedding;
 pub mod extensions;
@@ -47,7 +49,8 @@ pub mod url_mapping;
 pub mod whiteboard;
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 
@@ -59,6 +62,50 @@ pub struct Database {
     conn: Mutex<Connection>,
     /// 当前连接对应的磁盘文件路径（内存库 / 释放期间为 None）。
     path: Mutex<Option<String>>,
+    /// 只读连接池（仅磁盘库；内存库为空，读回退主连接）。
+    read_pool: Mutex<Vec<Arc<Mutex<Connection>>>>,
+    /// 读连接轮询游标
+    read_rr: AtomicUsize,
+}
+
+/// 只读连接池大小（与写连接分离，缓解扫描/索引期间读 IPC 被单连接锁阻塞）
+const READ_POOL_SIZE: usize = 4;
+
+/// 打开只读连接池：WAL 下多读连接并发；`query_only=ON` 防止任何写入。
+fn open_read_pool(db_path: &str) -> Vec<Arc<Mutex<Connection>>> {
+    let mut pool = Vec::with_capacity(READ_POOL_SIZE);
+    for _ in 0..READ_POOL_SIZE {
+        match Connection::open(db_path) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                let _ = conn.pragma_update(None, "query_only", "ON");
+                let _ = conn.pragma_update(None, "cache_size", -32000i64);
+                let _ = conn.pragma_update(None, "mmap_size", 33_554_432i64);
+                let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+                let _ = kb_core::plain_text::register_sql_functions(&conn);
+                pool.push(Arc::new(Mutex::new(conn)));
+            }
+            Err(e) => log::warn!("[db] 打开只读连接失败（读池降级）: {}", e),
+        }
+    }
+    pool
+}
+
+/// 外部二进制挂载文档判定 SQL（旧 `ext_index_only = 1` 语义）：
+/// `documents` 属于非内置挂载根且源类型不是文本类。
+pub(crate) fn external_index_only_sql(note_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM documents d JOIN external_mounts m ON m.id = d.root_id \
+         WHERE d.note_id = {note_id_expr} AND m.builtin = 0 \
+           AND d.source_type NOT IN ('md','markdown','txt','text'))"
+    )
+}
+
+/// 外部文档缺失判定 SQL（旧 `ext_missing = 1` 语义）。
+pub(crate) fn external_missing_sql(note_id_expr: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM documents d WHERE d.note_id = {note_id_expr} AND d.status = 'missing')"
+    )
 }
 
 fn file_backed(db_path: &str) -> Option<String> {
@@ -182,9 +229,16 @@ impl Database {
         // 执行 Schema 迁移
         schema::migrate(&conn)?;
 
+        let read_pool = if file_backed(db_path).is_some() {
+            open_read_pool(db_path)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             conn: Mutex::new(conn),
             path: Mutex::new(file_backed(db_path)),
+            read_pool: Mutex::new(read_pool),
+            read_rr: AtomicUsize::new(0),
         })
     }
 
@@ -198,6 +252,35 @@ impl Database {
         self.conn
             .lock()
             .map_err(|e| AppError::Custom(e.to_string()))
+    }
+
+    /// 通过只读连接池执行读查询；内存库或池为空时回退主连接。
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let arc = {
+            let pool = self
+                .read_pool
+                .lock()
+                .map_err(|e| AppError::Custom(e.to_string()))?;
+            if pool.is_empty() {
+                None
+            } else {
+                let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % pool.len();
+                Some(pool[idx].clone())
+            }
+        };
+        match arc {
+            Some(arc) => {
+                let conn = arc.lock().map_err(|e| AppError::Custom(e.to_string()))?;
+                f(&conn)
+            }
+            None => {
+                let conn = self.conn_lock()?;
+                f(&conn)
+            }
+        }
     }
 
     /// 临时释放对 db 文件的所有占用：把 Connection 切到 `:memory:`，
@@ -218,6 +301,9 @@ impl Database {
         *guard = Connection::open_in_memory()?;
         if let Ok(mut p) = self.path.lock() {
             *p = None;
+        }
+        if let Ok(mut pool) = self.read_pool.lock() {
+            pool.clear();
         }
         log::info!("[db] 临时释放真实 db 连接（已切到 :memory:）");
         Ok(())
@@ -258,6 +344,11 @@ impl Database {
         if let Ok(mut p) = self.path.lock() {
             *p = file_backed(db_path);
         }
+        if let Ok(mut pool) = self.read_pool.lock() {
+            *pool = file_backed(db_path)
+                .map(|p| open_read_pool(&p))
+                .unwrap_or_default();
+        }
         log::info!("[db] 已热重载数据库连接: {}", db_path);
         Ok(())
     }
@@ -284,13 +375,11 @@ impl Database {
 
     /// 获取单个配置
     pub fn get_config(&self, key: &str) -> Result<Option<String>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
         let mut stmt = conn.prepare("SELECT value FROM app_config WHERE key = ?1")?;
         let result = stmt.query_row([key], |row| row.get::<_, String>(0)).ok();
         Ok(result)
+        })
     }
 
     /// 批量获取配置（仅返回已存在的键）
@@ -302,10 +391,7 @@ impl Database {
             return Ok(HashMap::new());
         }
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|e| AppError::Custom(e.to_string()))?;
+        self.with_read_conn(|conn| {
 
         let placeholders = std::iter::repeat("?")
             .take(keys.len())
@@ -325,6 +411,7 @@ impl Database {
             result.insert(key, value);
         }
         Ok(result)
+        })
     }
 
     /// 设置配置（upsert）
@@ -392,30 +479,31 @@ impl Database {
         // 今日字数仍计入日记（属手写内容），只排除回收站 / 外部索引文档。
         // 四个聚合都要求 is_deleted=0 且 ext_index_only=0，把公共条件下推到 WHERE，
         // 才能命中部分覆盖索引 idx_notes_stats（index-only scan，不再全表回表）。
+        let missing_sql = external_missing_sql("notes.id");
+        let ext_only_sql = external_index_only_sql("notes.id");
+        let stats_sql = format!(
+            "SELECT
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND NOT {missing_sql}),
+                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND NOT {missing_sql}
+                                 AND substr(updated_at, 1, 10) = ?1),
+                COALESCE(SUM(word_count), 0),
+                MAX(updated_at)
+             FROM notes INDEXED BY idx_notes_stats
+             WHERE is_deleted = 0 AND NOT {ext_only_sql}"
+        );
         let (total_notes, today_updated, total_words, last_written_at): (
             usize,
             usize,
             usize,
             Option<String>,
-        ) = conn.query_row(
-            "SELECT
-                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0),
-                COUNT(*) FILTER (WHERE is_hidden = 0 AND is_daily = 0 AND ext_missing = 0
-                                 AND substr(updated_at, 1, 10) = ?1),
-                COALESCE(SUM(word_count), 0),
-                MAX(updated_at)
-             FROM notes INDEXED BY idx_notes_stats
-             WHERE is_deleted = 0 AND ext_index_only = 0",
-            [&today],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get::<_, i64>(2)? as usize,
-                    row.get(3)?,
-                ))
-            },
-        )?;
+        ) = conn.query_row(&stats_sql, [&today], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, i64>(2)? as usize,
+                row.get(3)?,
+            ))
+        })?;
 
         let total_folders: usize =
             conn.query_row("SELECT COUNT(*) FROM folders", [], |row| row.get(0))?;
@@ -455,15 +543,17 @@ impl Database {
             .and_then(|d| d.succ_opt())
             .map(|d| format!("{} 00:00:00", d.format("%Y-%m-%d")))
             .unwrap_or_else(|| format!("{} 23:59:59", date));
-        let mut stmt = conn.prepare(
+        let day_sql = format!(
             "SELECT id, title, word_count, is_daily, note_type, updated_at, is_hidden
              FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
-               AND ext_index_only = 0
+               AND NOT {}
                AND updated_at >= ?1
                AND updated_at < ?2
              ORDER BY updated_at DESC",
-        )?;
+            external_index_only_sql("notes.id")
+        );
+        let mut stmt = conn.prepare(&day_sql)?;
         let rows = stmt
             .query_map([&start, &end], |row| {
                 Ok((
@@ -502,15 +592,17 @@ impl Database {
             .map_err(|e| AppError::Custom(e.to_string()))?;
         // 覆盖索引 idx_notes_written 让范围过滤 + SUM(word_count) 走 index-only；
         // GROUP BY 只对过滤后的少量行做临时排序。
-        let mut stmt = conn.prepare(
+        let trend_sql = format!(
             "SELECT DATE(updated_at) as d, COUNT(*) as cnt, COALESCE(SUM(word_count), 0) as wc
              FROM notes INDEXED BY idx_notes_written
              WHERE is_deleted = 0
-               AND ext_index_only = 0
+               AND NOT {}
                AND updated_at >= DATE('now', 'localtime', ?1)
              GROUP BY d
              ORDER BY d",
-        )?;
+            external_index_only_sql("notes.id")
+        );
+        let mut stmt = conn.prepare(&trend_sql)?;
         let offset = format!("-{} days", days);
         let stats = stmt
             .query_map([&offset], |row| {
@@ -662,6 +754,102 @@ mod upgrade_backup_tests {
             "版本已最新不应产生备份: {names:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod read_pool_bench {
+    use super::*;
+    use crate::models::NoteInput;
+    use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn measure(db: &Arc<Database>, with_writer: bool) -> Vec<Duration> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let lat = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let writer = if with_writer {
+            let db = db.clone();
+            let stop = stop.clone();
+            Some(std::thread::spawn(move || {
+                let mut i = 0usize;
+                while !stop.load(AOrd::Relaxed) {
+                    let _ = db.update_note(
+                        (i % 200) as i64 + 1,
+                        &NoteInput {
+                            title: format!("w{}", i % 50),
+                            content: format!("updated {} lorem ipsum", i),
+                            folder_id: None,
+                        },
+                    );
+                    i += 1;
+                }
+            }))
+        } else {
+            None
+        };
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let db = db.clone();
+            let lat = lat.clone();
+            handles.push(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < deadline {
+                    let t = Instant::now();
+                    let _ = db.list_notes(
+                        None, None, 1, 50, false, true, None, None, true, false, None, true,
+                    );
+                    lat.lock().unwrap().push(t.elapsed());
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+        stop.store(true, AOrd::Relaxed);
+        if let Some(w) = writer {
+            let _ = w.join();
+        }
+        let v = lat.lock().unwrap().clone();
+        v
+    }
+
+    fn pct(v: &[Duration], p: f64) -> Duration {
+        let mut s = v.to_vec();
+        s.sort();
+        s[((s.len().saturating_sub(1)) as f64 * p) as usize]
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_read_latency_under_write_contention() {
+        let dir = std::env::temp_dir().join(format!("kb_read_pool_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("app.db").to_string_lossy().to_string();
+        let db = Arc::new(Database::init(&db_path).unwrap());
+        for i in 0..300 {
+            db.create_note(&NoteInput {
+                title: format!("n{i}"),
+                content: format!("body {i} lorem ipsum"),
+                folder_id: None,
+            })
+            .unwrap();
+        }
+        let base = measure(&db, false);
+        let cont = measure(&db, true);
+        println!(
+            "[bench] reads={}/{} baseline p50={:?} p95={:?} max={:?} | contended p50={:?} p95={:?} max={:?}",
+            base.len(),
+            cont.len(),
+            pct(&base, 0.50),
+            pct(&base, 0.95),
+            pct(&base, 1.0),
+            pct(&cont, 0.50),
+            pct(&cont, 0.95),
+            pct(&cont, 1.0),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

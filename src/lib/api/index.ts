@@ -214,6 +214,10 @@ import type {
   TaskWidgetPatch,
   WebReachChannelList,
   WebReachProbeResult,
+  DocumentRecord,
+  ChunkSearchHit,
+  ExternalImportOutcome,
+  FsScanReport,
 } from "@/types";
 
 /** 系统相关 API */
@@ -2556,4 +2560,35 @@ export const controlApi = {
   /** 调用一条白名单命令 */
   invoke: (command: string, args?: Record<string, unknown>) =>
     invoke<unknown>("agent_control_invoke", { command, args: args ?? {} }),
+};
+
+/** SAG 双轨文档索引（fs:*）：监听、扫描、导入、chunk 检索 */
+export const fsApi = {
+  /** 启动某个挂载根的 notify 监听（失败降级轮询） */
+  watchStart: (rootId: number) =>
+    invoke<void>("fs_watch_start", { rootId }),
+  /** 停止某个挂载根的监听 */
+  watchStop: (rootId: number) =>
+    invoke<void>("fs_watch_stop", { rootId }),
+  /** 全量/增量扫描根目录并上报 fs:progress / fs:indexed */
+  scanRoot: (rootId: number, force = false) =>
+    invoke<FsScanReport>("fs_scan_root", { rootId, force }),
+  /** 查询外部文档元数据 */
+  getDocument: (noteId: number) =>
+    invoke<DocumentRecord | null>("fs_get_document", { noteId }),
+  /** 列出根下全部外部文档元数据 */
+  listDocuments: (rootId: number) =>
+    invoke<DocumentRecord[]>("fs_list_documents", { rootId }),
+  /** chunk 级关键词检索（返回带定位与 <mark> 摘要的片段） */
+  searchChunks: (query: string, limit?: number) =>
+    invoke<ChunkSearchHit[]>("fs_search_chunks", { query, limit: limit ?? null }),
+  /** 导入资料为 external 文档 */
+  importExternal: (sourcePath: string, folderId?: number | null) =>
+    invoke<ExternalImportOutcome>("fs_import_external", {
+      sourcePath,
+      folderId: folderId ?? null,
+    }),
+  /** 全量重建所有内部笔记的 chunk / FTS（返回成功处理的文档数） */
+  rebuildInternalChunks: () =>
+    invoke<number>("fs_rebuild_internal_chunks"),
 };

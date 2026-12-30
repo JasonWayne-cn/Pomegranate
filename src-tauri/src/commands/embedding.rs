@@ -52,7 +52,7 @@ pub fn save_embedding_config(
     if model_changed {
         state
             .db
-            .clear_all_note_embeddings()
+            .clear_all_chunk_embeddings()
             .map_err(|e| e.to_string())?;
     }
 
@@ -81,48 +81,39 @@ pub async fn reindex_notes(
         return Err("embedding 未启用或维度未知，请先测试连接并保存".into());
     }
 
-    let notes = state
+    let note_ids = state
         .db
-        .list_notes_for_embedding()
+        .list_note_ids_for_embedding()
         .map_err(|e| e.to_string())?;
-    let total = notes.len();
+    let total = note_ids.len();
 
-    // 全量重建：先清空旧向量，避免文档变短后残留旧的 chunk
+    // 全量重建：先清空旧向量，避免文档变短后残留旧 chunk 向量
     state
         .db
-        .clear_all_note_embeddings()
+        .clear_all_chunk_embeddings()
         .map_err(|e| e.to_string())?;
 
-    // 单块字符上限：阿里云 text-embedding 单次输入 8192 token，保守取 6000 字符留余量
-    const CHUNK_CHARS: usize = 6000;
+    let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
 
     let mut done = 0usize;
     let mut failed = 0usize;
-    for (id, content) in notes {
-        // 长文档分块，每块单独 embed，避免超过 API 单次输入上限
-        let chunks = crate::services::embedding::chunk_text(&content, CHUNK_CHARS);
-        let mut note_failed = false;
-        for (idx, chunk) in chunks.iter().enumerate() {
-            match crate::services::embedding::embed(&cfg, chunk).await {
-                Ok(vec) => {
-                    if let Err(e) = state.db.upsert_note_embedding(
-                        id,
-                        idx as i64,
-                        chunk,
-                        &vec,
-                        &cfg.model_id,
-                        cfg.dim,
-                    ) {
-                        log::warn!("[reindex] 文档 {} chunk {} 入库失败: {}", id, idx, e);
-                        note_failed = true;
-                    }
-                }
-                Err(e) => {
-                    log::warn!("[reindex] 文档 {} chunk {} embed 失败: {}", id, idx, e);
-                    note_failed = true;
-                }
+    for id in note_ids {
+        let note_failed = match crate::services::embedding::index_note_chunks(
+            &state.db,
+            &data_dir,
+            &cfg,
+            id,
+        )
+        .await
+        {
+            Ok(_) => false,
+            Err(e) => {
+                log::warn!("[reindex] 文档 {} 向量重建失败: {}", id, e);
+                true
             }
-        }
+        };
         if note_failed {
             failed += 1;
         }

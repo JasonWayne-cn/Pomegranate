@@ -169,7 +169,7 @@ pub fn compute_local_manifest(
                 folder_moved_at, created_at
          FROM notes
          WHERE stable_uuid IS NOT NULL
-           AND storage_kind = 'db'
+           AND kind = 'internal'
            AND (is_deleted = 0 OR (is_deleted = 1 AND deleted_at IS NOT NULL AND deleted_at >= ?1))",
     )?;
     #[allow(clippy::type_complexity)]

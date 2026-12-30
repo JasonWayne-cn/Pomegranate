@@ -13,5 +13,6 @@ pub fn search_notes(
     limit: Option<usize>,
     filters: Option<SearchFilters>,
 ) -> Result<Vec<SearchResult>, String> {
-    SearchService::search_filtered(&state.db, &query, limit, filters).map_err(|e| e.to_string())
+    SearchService::search_filtered_unified(&state.db, &state.data_dir, &query, limit, filters)
+        .map_err(|e| e.to_string())
 }

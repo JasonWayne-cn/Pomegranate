@@ -1203,19 +1203,45 @@ async fn dispatch_search_notes_hybrid(
         if cfg.is_enabled && cfg.dim > 0 {
             if let Ok(vec) = crate::services::embedding::embed(&cfg, &a.query).await {
                 if let Ok(hits) =
-                    db.search_notes_vector(&vec, &cfg.model_id, cfg.dim, limit, scope_ids)
+                    db.search_chunks_vector(&vec, &cfg.model_id, cfg.dim, limit, scope_ids)
                 {
                     if !hits.is_empty() {
-                        log::info!("[RAG] search_notes 向量命中 {} 条", hits.len());
+                        let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+                            .unwrap_or_else(|| std::path::Path::new(""));
                         let hits_json: Vec<Value> = hits
                             .into_iter()
-                            .map(|(id, title, content, _)| {
+                            .filter_map(|(id, title, chunk_id, _)| {
+                                let content = db
+                                    .get_chunk(chunk_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|c| {
+                                        crate::services::doc_text::DocTextService::chunk_text(
+                                            db, data_dir, &c,
+                                        )
+                                        .ok()
+                                    })
+                                    .filter(|t| !t.trim().is_empty())
+                                    .or_else(|| {
+                                        crate::services::doc_text::DocTextService::full_text_anywhere(
+                                            db, id,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or_default();
                                 let snippet = summarize_content(&content, 250);
-                                json!({ "id": id, "title": title, "snippet": snippet })
+                                if snippet.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(json!({ "id": id, "title": title, "snippet": snippet }))
+                                }
                             })
                             .collect();
-                        return Ok(serde_json::to_string(&json!({ "hits": hits_json }))
-                            .unwrap_or_else(|_| "[]".to_string()));
+                        if !hits_json.is_empty() {
+                            log::info!("[RAG] search_notes 向量命中 {} 条", hits_json.len());
+                            return Ok(serde_json::to_string(&json!({ "hits": hits_json }))
+                                .unwrap_or_else(|_| "[]".to_string()));
+                        }
                     }
                 }
             }
@@ -1234,7 +1260,12 @@ fn run_search_notes(
         .map_err(|e| AppError::Custom(format!("search_notes 参数非法: {}", e)))?;
     let limit = a.limit.unwrap_or(5).clamp(1, 20) as usize;
     // 文件夹范围会话：scope_ids 限定只在该文件夹（含子孙）内检索；None = 全库。
-    let notes = db.search_notes_for_rag(&a.query, limit, scope_ids)?;
+    // 统一 chunk 检索（覆盖内外部文档 / 白板）+ 按文档取全文。
+    let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let notes = crate::services::search::SearchService::rag_search(
+        db, data_dir, &a.query, limit, scope_ids,
+    )?;
     if notes.is_empty() {
         return Ok("未找到相关文档".to_string());
     }
@@ -1279,19 +1310,17 @@ fn run_get_note(
         }
     }
     // content 是 markdown；长文档按字符分页，模型可用 next_offset 继续读
-    let total_chars = note.content.chars().count();
+    // 统一文本读取：外部文档从磁盘/转换产物读正文
+    let full = crate::services::doc_text::DocTextService::full_text_anywhere(db, a.id)
+        .unwrap_or_else(|_| note.content.clone());
+    let total_chars = full.chars().count();
     let offset = a.offset.min(total_chars);
     let chunk_size = if a.max_chars == 0 {
         8000
     } else {
         a.max_chars.clamp(1000, 30000)
     };
-    let content: String = note
-        .content
-        .chars()
-        .skip(offset)
-        .take(chunk_size)
-        .collect();
+    let content: String = full.chars().skip(offset).take(chunk_size).collect();
     let next = offset + content.chars().count();
     let next_offset = if next < total_chars { Some(next) } else { None };
 
@@ -1350,8 +1379,10 @@ fn run_get_notes(
                         continue;
                     }
                 }
-                let total_chars = note.content.chars().count();
-                let content: String = note.content.chars().take(max_chars).collect();
+                let full = crate::services::doc_text::DocTextService::full_text_anywhere(db, *id)
+                    .unwrap_or_else(|_| note.content.clone());
+                let total_chars = full.chars().count();
+                let content: String = full.chars().take(max_chars).collect();
                 let truncated = total_chars > max_chars;
                 notes_out.push(json!({
                     "id": note.id,

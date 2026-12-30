@@ -459,6 +459,7 @@ impl DailyImportService {
 
         let primary = cand.note_ids[0];
         db.update_note_content(primary, &merged)?;
+        crate::services::note::NoteService::after_note_write(db, primary);
         db.mark_note_as_daily(primary, &cand.date)?;
 
         let mut moved = 0usize;
@@ -488,6 +489,7 @@ impl DailyImportService {
         // label_first=false：已有日记那段保持原样不加标题，只给追加进来的加
         let merged = merge_contents(&parts, false);
         db.update_note_content(existing_id, &merged)?;
+        crate::services::note::NoteService::after_note_write(db, existing_id);
 
         let mut moved = 0usize;
         for id in &cand.note_ids {
@@ -538,6 +540,7 @@ impl DailyImportService {
             }
             if content != notes[0].content {
                 db.update_note_content(keeper_id, &content)?;
+                crate::services::note::NoteService::after_note_write(db, keeper_id);
             }
             for other in &notes[1..] {
                 if db.soft_delete_note(other.id)? {

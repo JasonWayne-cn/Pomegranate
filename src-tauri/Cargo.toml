@@ -9,7 +9,7 @@ members = ["kb-core", "mcp"]
 
 [package]
 name = "pomegranate"
-version = "2.4.6"
+version = "2.4.7"
 description = "智能笔记本桌面应用"
 authors = ["wenjq"]
 edition = "2021"
@@ -64,6 +64,9 @@ futures = "0.3"
 async-trait = "0.1"
 tauri-plugin-dialog = "2"
 walkdir = "2"
+# SAG 文件监听：事件驱动替代轮询；ignore 复用 .gitignore 语义做过滤
+notify = "7"
+ignore = "0.4"
 pulldown-cmark = "0.13.1"
 html2md = "0.2"
 # T-009 OB 整库导入：解析 markdown 头部 YAML frontmatter（tags / aliases / 等）

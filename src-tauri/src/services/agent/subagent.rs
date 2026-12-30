@@ -66,7 +66,11 @@ pub async fn run_subagent(
     let mut context = String::new();
     let mut cited_ids: Vec<i64> = Vec::new();
     if want_search {
-        if let Ok(hits) = db.search_notes_for_rag(task, max_sources, None) {
+        let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        if let Ok(hits) = crate::services::search::SearchService::rag_search(
+            db, data_dir, task, max_sources, None,
+        ) {
             for (id, title, snippet) in hits {
                 cited_ids.push(id);
                 let clipped: String = snippet.chars().take(SNIPPET_CHARS).collect();

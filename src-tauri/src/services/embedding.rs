@@ -4,8 +4,11 @@
 //! 端点从 chat/completions 换成 embeddings。向量以 float32 小端序 BLOB 存储，
 //! 检索时用 sqlite-vec 的 `vec_distance_cosine` 标量函数。
 
+use std::path::Path;
+
 use serde_json::{json, Value};
 
+use crate::database::Database;
 use crate::error::AppError;
 use crate::models::EmbeddingConfig;
 
@@ -90,6 +93,88 @@ pub fn to_bytes(vec: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&f.to_le_bytes());
     }
     out
+}
+
+/// 准备一篇文档可嵌入的 chunk 文本（`chunk_id, text`）。
+///
+/// - 先幂等补齐内部笔记 chunk（外部文档已有 documents 行时跳过）；
+/// - 仅返回未删除 / 未隐藏 / 未加密笔记的 chunk；
+/// - 文本按 chunk locator 经 `DocTextService` 现切，不落库副本。
+pub fn prepare_chunk_texts(
+    db: &Database,
+    data_dir: &Path,
+    note_id: i64,
+) -> Result<Vec<(i64, String)>, AppError> {
+    // 已删除 / 隐藏 / 加密：不切 chunk、不索引（避免给回收站文档重建 chunk）
+    if !db.note_is_embeddable(note_id)? {
+        // 加密笔记清掉旧 chunk；删除/隐藏不做额外 chunk 变更
+        if let Some(note) = db.get_note(note_id)? {
+            if note.is_encrypted {
+                let _ = crate::services::doc_indexer::DocIndexService::index_internal_note(
+                    db, note_id,
+                );
+            }
+        }
+        return Ok(Vec::new());
+    }
+    let mut chunks = db.list_note_chunks_for_embedding(note_id)?;
+    // 内部笔记若经直接 DB 写入（同步/导入等）可能 chunk 过期：与正文切块对比，不一致才重建，
+    // 避免每次增量索引都替换 chunk（级联删旧向量）破坏「失败保留旧向量」。
+    if db.get_document(note_id)?.is_none() {
+        let needs_rebuild = match db.get_note(note_id)? {
+            Some(note) if !note.is_encrypted => {
+                let (source_type, text) =
+                    crate::services::doc_indexer::DocIndexService::internal_note_text(db, &note)?;
+                let expected: Vec<String> =
+                    crate::services::chunker::Chunker::chunk(&source_type, &text)
+                        .into_iter()
+                        .map(|c| c.content_hash)
+                        .collect();
+                let current: Vec<String> =
+                    chunks.iter().map(|c| c.content_hash.clone()).collect();
+                expected != current
+            }
+            _ => false,
+        };
+        if needs_rebuild {
+            let _ =
+                crate::services::doc_indexer::DocIndexService::index_internal_note(db, note_id);
+            chunks = db.list_note_chunks_for_embedding(note_id)?;
+        }
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for c in &chunks {
+        match crate::services::doc_text::DocTextService::chunk_text(db, data_dir, c) {
+            Ok(text) if !text.trim().is_empty() => out.push((c.id, text)),
+            Ok(_) => {}
+            Err(e) => log::warn!("[embedding] 读取 chunk 正文失败 chunk={}: {}", c.id, e),
+        }
+    }
+    Ok(out)
+}
+
+/// 重建一篇文档所有 chunk 的向量：先全部 embed 成功，再事务替换旧向量。
+///
+/// 输入为空（已删除/隐藏/加密/无 chunk）时清理该文档旧向量。
+pub async fn index_note_chunks(
+    db: &Database,
+    data_dir: &Path,
+    cfg: &EmbeddingConfig,
+    note_id: i64,
+) -> Result<usize, AppError> {
+    let prepared = prepare_chunk_texts(db, data_dir, note_id)?;
+    if prepared.is_empty() {
+        db.delete_note_chunk_embeddings(note_id)?;
+        return Ok(0);
+    }
+    let mut rows: Vec<(i64, Vec<f32>)> = Vec::with_capacity(prepared.len());
+    for (chunk_id, text) in prepared {
+        let vec = embed(cfg, &text).await?;
+        rows.push((chunk_id, vec));
+    }
+    let n = rows.len();
+    db.replace_note_chunk_embeddings(note_id, &cfg.model_id, cfg.dim, &rows)?;
+    Ok(n)
 }
 
 /// 把长文本按字符数切成多个块（embedding API 有单次输入上限）。

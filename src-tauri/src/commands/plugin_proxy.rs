@@ -123,7 +123,7 @@ pub fn plugin_proxy_notes_search(
     limit: Option<usize>,
 ) -> Result<Vec<SearchResult>, String> {
     verify(&state, &token, Some("notes:read")).map_err(|e| e.to_string())?;
-    SearchService::search(&state.db, &keyword, limit)
+    SearchService::search_filtered_unified(&state.db, &state.data_dir, &keyword, limit, None)
         .map_err(|e| e.to_string())
 }
 

@@ -55,7 +55,24 @@ impl NoteService {
         }
         let note = db.create_note(input)?;
         crate::services::index_queue::enqueue_note(note.id);
+        Self::sync_chunks_best_effort(db, note.id);
         Ok(note)
+    }
+
+    /// 内部笔记 chunk/FTS 最佳努力同步（失败只记日志，不阻断保存）。
+    fn sync_chunks_best_effort(db: &Database, note_id: i64) {
+        if let Err(e) =
+            crate::services::doc_indexer::DocIndexService::index_internal_note(db, note_id)
+        {
+            log::warn!("[note] 内部笔记切块失败 note={}: {}", note_id, e);
+        }
+    }
+
+    /// 直接 DB 写入路径（导入 / 同步 / 白板 / 快照恢复等）后的 chunk + 向量维护。
+    /// 走统一索引内核，失败只记日志不阻断写入。
+    pub fn after_note_write(db: &Database, note_id: i64) {
+        Self::sync_chunks_best_effort(db, note_id);
+        crate::services::index_queue::enqueue_note(note_id);
     }
 
     /// 更新文档
@@ -72,6 +89,7 @@ impl NoteService {
         crate::services::snapshot::capture_auto(db, id);
         let note = db.update_note(id, input)?;
         crate::services::index_queue::enqueue_note(id);
+        Self::sync_chunks_best_effort(db, id);
         Ok(note)
     }
 
@@ -102,6 +120,7 @@ impl NoteService {
         if Self::is_encrypted_placeholder(&input.content) {
             let note = db.update_encrypted_note(id, &input.title, input.folder_id, None)?;
             crate::services::index_queue::enqueue_note(id);
+            Self::sync_chunks_best_effort(db, id);
             return Ok(note);
         }
         let blob = crate::services::vault::VaultService::encrypt_plaintext(
@@ -113,6 +132,7 @@ impl NoteService {
         })?;
         let note = db.update_encrypted_note(id, &input.title, input.folder_id, Some(&blob))?;
         crate::services::index_queue::enqueue_note(id);
+        Self::sync_chunks_best_effort(db, id);
         Ok(note)
     }
 
@@ -200,9 +220,23 @@ impl NoteService {
     ///
     /// 外部挂载文档先从磁盘刷新一次影子缓存，保证打开时看到的是最新内容。
     pub fn get(db: &Database, id: i64) -> Result<Note, AppError> {
-        crate::services::mount::MountService::refresh_if_external(db, id);
-        db.get_note(id)?
-            .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", id)))
+        let refreshed = crate::services::mount::MountService::refresh_if_external(db, id);
+        let mut note = db
+            .get_note(id)?
+            .ok_or_else(|| AppError::NotFound(format!("文档 {} 不存在", id)))?;
+        // M2：外部文档正文唯一真相在磁盘/转换产物，统一经 DocTextService 读取
+        if db.get_document(id)?.is_some() {
+            match refreshed {
+                Some(text) => note.content = text,
+                None => {
+                    match crate::services::doc_text::DocTextService::full_text_anywhere(db, id) {
+                        Ok(text) => note.content = text,
+                        Err(e) => log::warn!("[note] 读取外部文档正文失败 id={}: {}", id, e),
+                    }
+                }
+            }
+        }
+        Ok(note)
     }
 
     /// 切换文档置顶状态
@@ -619,6 +653,39 @@ mod preview_and_daily_range_tests {
         let p = &items[0].preview;
         assert!(p.starts_with("加粗"), "应剥掉 markdown 并跳过重复标题: {p}");
         assert!(p.chars().count() <= 10, "应按字符截断: {p}");
+    }
+
+    #[test]
+    fn get_external_document_reads_content_from_disk() {
+        let db = Database::init(":memory:").unwrap();
+        let base = std::env::temp_dir().join(format!(
+            "pomegranate-note-get-ext-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root = base.join("root");
+        let app_data = base.join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        let file = root.join("a.md");
+        std::fs::write(&file, "# 外部\nexternaltoken 正文\n").unwrap();
+
+        let out = crate::services::doc_indexer::DocIndexService::index_file(
+            &db,
+            &app_data,
+            None,
+            &root,
+            &file,
+            false,
+        )
+        .unwrap();
+        let note = NoteService::get(&db, out.note_id).unwrap();
+        assert!(
+            note.content.contains("externaltoken"),
+            "外部文档正文应来自磁盘: {:?}",
+            note.content
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub mod extension;
 pub mod feedback;
 pub mod folders;
 pub mod font;
+pub mod fs;
 pub mod hidden_pin;
 pub mod image;
 pub mod import;

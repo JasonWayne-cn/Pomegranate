@@ -106,6 +106,7 @@ impl DailyService {
         };
 
         db.update_note_content(note.id, &new_content)?;
+        crate::services::note::NoteService::after_note_write(db, note.id);
         Ok(note.id)
     }
 }

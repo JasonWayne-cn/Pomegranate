@@ -1,25 +1,25 @@
-use crate::database::Database;
+//! 搜索服务
+//!
+//! 统一检索路径（`search_filtered_unified`）：走 `chunk_fts`（覆盖内部笔记、白板与外部文档），
+//! 命中后按 locator 现切正文生成 `<mark>` 摘要；旧 `notes_fts` / LIKE 链路已退场。
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::database::{cjk, Database};
 use crate::error::AppError;
 use crate::models::{SearchFilters, SearchResult};
+use crate::services::chunk_search;
+use crate::services::doc_text::DocTextService;
 
 /// 搜索服务
 pub struct SearchService;
 
 impl SearchService {
-    /// 兼容旧调用：无筛选条件的搜索。
-    pub fn search(
+    /// 统一检索：走 `chunk_fts`（内外部文档 / 白板）。
+    pub fn search_filtered_unified(
         db: &Database,
-        query: &str,
-        limit: Option<usize>,
-    ) -> Result<Vec<SearchResult>, AppError> {
-        Self::search_filtered(db, query, limit, None)
-    }
-
-    /// 搜索文档（处理空查询、限制默认值、应用筛选）
-    ///
-    /// `filters = None` 与全部维度都没勾等价，走原有行为。
-    pub fn search_filtered(
-        db: &Database,
+        app_data_dir: &Path,
         query: &str,
         limit: Option<usize>,
         filters: Option<SearchFilters>,
@@ -31,8 +31,280 @@ impl SearchService {
 
         let limit = limit.unwrap_or(50).min(200);
         let filters = filters.unwrap_or_default();
+        if filters.has_empty_selection() {
+            return Ok(Vec::new());
+        }
 
-        // 传原始查询给 Database 层，由它分别处理 FTS 和 LIKE
-        db.search_notes_filtered(query, limit, &filters)
+        Self::search_chunks(db, app_data_dir, query, limit, &filters)
     }
+
+    /// 供 RAG / AI 工具使用的正文候选：统一 chunk 检索 + 按文档取全文。
+    ///
+    /// 返回 `(note_id, title, content)`；content 取不到时退回命中片段。
+    pub fn rag_search(
+        db: &Database,
+        app_data_dir: &Path,
+        query: &str,
+        limit: usize,
+        folder_ids: Option<&[i64]>,
+    ) -> Result<Vec<(i64, String, String)>, AppError> {
+        let filters = folder_ids.map(|ids| SearchFilters {
+            folder_ids: Some(ids.to_vec()),
+            ..Default::default()
+        });
+        let hits =
+            Self::search_filtered_unified(db, app_data_dir, query, Some(limit), filters)?;
+        let mut out = Vec::with_capacity(limit);
+        for h in hits.into_iter().take(limit) {
+            let content = DocTextService::full_text_anywhere(db, h.id).unwrap_or(h.snippet);
+            out.push((h.id, h.title, content));
+        }
+        Ok(out)
+    }
+
+    fn search_chunks(
+        db: &Database,
+        app_data_dir: &Path,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<Vec<SearchResult>, AppError> {
+        let Some(match_expr) = cjk::build_fts_match_query(query) else {
+            return Ok(Vec::new());
+        };
+        let groups = cjk::expand_query(query);
+        // 同一文档可能命中多个 chunk，多取一些再按文档去重/过滤
+        let fetch_limit = limit.saturating_mul(4).max(limit);
+        let rows = db.search_chunks_with_meta(&match_expr, fetch_limit, filters)?;
+        let terms = chunk_search::collect_query_terms(query);
+
+        let mut accepted_notes: HashSet<i64> = HashSet::new();
+        let mut out: Vec<SearchResult> = Vec::with_capacity(limit);
+
+        for row in rows {
+            let Some(chunk) = db.get_chunk(row.chunk_id)? else {
+                continue;
+            };
+            let text = DocTextService::chunk_text(db, app_data_dir, &chunk).unwrap_or_default();
+
+            if !groups.is_empty() {
+                let hay = format!("{} {} {}", row.title, chunk.heading, text);
+                if !chunk_search::passes_groups(&groups, &hay) {
+                    continue;
+                }
+            }
+            if !accepted_notes.insert(row.note_id) {
+                continue;
+            }
+
+            out.push(SearchResult {
+                id: row.note_id,
+                title: row.title.clone(),
+                snippet: chunk_search::make_snippet(&text, &terms, 160),
+                updated_at: row.updated_at.clone(),
+                folder_id: row.folder_id,
+                note_type: row.note_type.clone(),
+                abs_path: row.abs_path(),
+                ext_index_only: row.ext_index_only,
+                read_only: row.read_only,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::NoteInput;
+    use crate::services::doc_import::DocImportService;
+    use crate::services::note::NoteService;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "pomegranate-search-{}-{}-{}",
+            tag,
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unified_search_hits_internal_and_external_documents() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("app");
+        let inbox = temp_dir("inbox");
+
+        // 内部笔记（NoteService::create 自动建 chunk）
+        let internal = NoteService::create(
+            &db,
+            &NoteInput {
+                title: "内部笔记".into(),
+                content: "# 标题\nchunksearchtoken 本地说明\n".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+
+        // 外部文档（导入为 external 并建 chunk）
+        let src = inbox.join("资料.md");
+        std::fs::write(&src, "# 资料\nexternaltoken 部署说明\n").unwrap();
+        let imported = DocImportService::import_external(&db, &app_data, &src, None).unwrap();
+
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "chunksearchtoken",
+            Some(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, internal.id);
+        assert!(hits[0].snippet.contains("<mark>chunksearchtoken</mark>"));
+
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "externaltoken",
+            Some(10),
+            None,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, imported.note_id);
+
+        // n-gram 展开召回不连续中文
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "本地说明",
+            Some(10),
+            None,
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| h.id == internal.id));
+
+        let _ = std::fs::remove_dir_all(&app_data);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[test]
+    fn unified_search_respects_filters() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("app");
+
+        let note = NoteService::create(
+            &db,
+            &NoteInput {
+                title: "筛选测试".into(),
+                content: "filtertoken 正文".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+
+        // note_types 命中
+        let filters = SearchFilters {
+            note_types: Some(vec!["markdown".into()]),
+            ..Default::default()
+        };
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "filtertoken",
+            Some(10),
+            Some(filters),
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| h.id == note.id));
+
+        // note_types 不匹配 → 空
+        let filters = SearchFilters {
+            note_types: Some(vec!["whiteboard".into()]),
+            ..Default::default()
+        };
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "filtertoken",
+            Some(10),
+            Some(filters),
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+
+        // title_only：正文里的词不应命中
+        let filters = SearchFilters {
+            title_only: Some(true),
+            ..Default::default()
+        };
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "filtertoken",
+            Some(10),
+            Some(filters),
+        )
+        .unwrap();
+        assert!(hits.is_empty());
+
+        // 但标题词能命中
+        let hits = SearchService::search_filtered_unified(
+            &db,
+            &app_data,
+            "筛选测试",
+            Some(10),
+            Some(SearchFilters { title_only: Some(true), ..Default::default() }),
+        )
+        .unwrap();
+        assert!(hits.iter().any(|h| h.id == note.id));
+
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn chunk_index_updates_visible_in_unified_search() {
+        let db = Database::init(":memory:").unwrap();
+        let app_data = temp_dir("app");
+
+        let note = NoteService::create(
+            &db,
+            &NoteInput {
+                title: "更新".into(),
+                content: "oldtoken 内容".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+        NoteService::update(
+            &db,
+            note.id,
+            &NoteInput {
+                title: "更新".into(),
+                content: "newtoken 内容".into(),
+                folder_id: None,
+            },
+        )
+        .unwrap();
+
+        let old = SearchService::search_filtered_unified(&db, &app_data, "oldtoken", Some(10), None)
+            .unwrap();
+        assert!(old.iter().all(|h| h.id != note.id));
+        let new = SearchService::search_filtered_unified(&db, &app_data, "newtoken", Some(10), None)
+            .unwrap();
+        assert!(new.iter().any(|h| h.id == note.id));
+
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
 }

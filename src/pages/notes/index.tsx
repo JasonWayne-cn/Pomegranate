@@ -788,7 +788,9 @@ function DesktopNoteListPage({ active = true }: { active?: boolean }) {
   const loadedFolderRef = useRef<string | null | undefined>(undefined);
 
   /** 外部 PDF/Word/Excel 进 Office 工作台打开原文件；普通文档进编辑器。 */
-  async function openNoteOrOffice(note: Pick<Note, "id" | "source_file_path">) {
+  async function openNoteOrOffice(
+    note: Pick<Note, "id" | "source_file_path" | "source_file_type">,
+  ) {
     const officePath = await officePathForNote(note);
     navigate(officePath ?? `/notes/${note.id}`);
   }

@@ -16,10 +16,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::database::Database;
-use crate::models::EmbeddingConfig;
 
-/// 单块字符上限：阿里云 text-embedding 单次输入 8192 token，保守取 6000 字符留余量
-const CHUNK_CHARS: usize = 6000;
 /// 防抖窗口：编辑器高频保存合并到一次索引
 const DEBOUNCE: Duration = Duration::from_millis(800);
 
@@ -134,25 +131,16 @@ async fn process_batch(db: &Database, pending: &HashSet<i64>, all: bool) {
     log::debug!("[index-queue] 开始索引 {} 篇文档 (all={})", ids.len(), all);
     let mut ok = 0usize;
     let mut failed = 0usize;
+    let data_dir = crate::services::doc_text::DocTextService::global_data_dir()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
 
     for id in ids {
-        match db.get_note_content_for_embedding(id) {
-            Ok(Some(content)) => match index_note(db, &cfg, id, &content).await {
-                Ok(()) => ok += 1,
-                Err(e) => {
-                    failed += 1;
-                    log::warn!("[index-queue] 文档 {} 索引失败: {}", id, e);
-                }
-            },
-            Ok(None) => {
-                // 已删除 / 隐藏 / 空正文：清理旧向量
-                if let Err(e) = db.delete_note_embeddings(id) {
-                    log::warn!("[index-queue] 清理文档 {} 向量失败: {}", id, e);
-                }
-            }
+        match crate::services::embedding::index_note_chunks(db, &data_dir, &cfg, id).await {
+            Ok(_) => ok += 1,
             Err(e) => {
                 failed += 1;
-                log::warn!("[index-queue] 读取文档 {} 失败: {}", id, e);
+                log::warn!("[index-queue] 文档 {} 索引失败: {}", id, e);
             }
         }
     }
@@ -160,36 +148,4 @@ async fn process_batch(db: &Database, pending: &HashSet<i64>, all: bool) {
     if ok + failed > 0 {
         log::info!("[index-queue] 索引完成 ok={} failed={}", ok, failed);
     }
-}
-
-/// 重建单篇文档的全部 chunk。
-///
-/// 先完成所有 chunk 的 embedding，再删除旧向量并写入新向量 —— 中途失败时
-/// 旧向量仍然可用，避免文档暂时从 RAG 中消失。
-async fn index_note(
-    db: &Database,
-    cfg: &EmbeddingConfig,
-    note_id: i64,
-    content: &str,
-) -> Result<(), crate::error::AppError> {
-    let chunks = crate::services::embedding::chunk_text(content, CHUNK_CHARS);
-    let mut vectors: Vec<(i64, String, Vec<f32>)> = Vec::with_capacity(chunks.len());
-
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let vector = crate::services::embedding::embed(cfg, chunk).await?;
-        vectors.push((idx as i64, (*chunk).to_string(), vector));
-    }
-
-    db.delete_note_embeddings(note_id)?;
-    for (idx, chunk, vector) in &vectors {
-        db.upsert_note_embedding(
-            note_id,
-            *idx,
-            chunk,
-            vector,
-            &cfg.model_id,
-            cfg.dim,
-        )?;
-    }
-    Ok(())
 }

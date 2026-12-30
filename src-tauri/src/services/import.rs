@@ -538,6 +538,7 @@ impl ImportService {
                         }
                     }
 
+                    crate::services::note::NoteService::after_note_write(db, note.id);
                     if match_kind == "new" {
                         imported += 1;
                     }
@@ -639,6 +640,7 @@ impl ImportService {
                 if let Some(mt) = read_file_mtime(path) {
                     let _ = db.set_writeback_mtime(existing_id, mt);
                 }
+                crate::services::note::NoteService::after_note_write(db, existing_id);
                 log::info!(
                     "[open-md] 检测到 {} 内容变化，已同步到文档 #{}",
                     canonical,
@@ -657,6 +659,7 @@ impl ImportService {
                     let _ = db.update_note_content(existing_id, &processed);
                     let _ = db.clear_url_mappings(existing_id);
                     let _ = db.insert_url_mappings(existing_id, &mappings);
+                    crate::services::note::NoteService::after_note_write(db, existing_id);
                     log::info!(
                         "[open-md] 文档 #{} 用当前索引规则补处理了历史未解析图片引用",
                         existing_id
@@ -691,6 +694,7 @@ impl ImportService {
             }
         }
         let _ = db.insert_url_mappings(note.id, &mappings);
+        crate::services::note::NoteService::after_note_write(db, note.id);
         // 首次打开就记录 mtime；之后文档保存时的写回会比对它做冲突检测
         if let Some(mt) = read_file_mtime(path) {
             let _ = db.set_writeback_mtime(note.id, mt);

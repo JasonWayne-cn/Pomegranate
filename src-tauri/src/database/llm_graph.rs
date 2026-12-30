@@ -560,7 +560,16 @@ impl Database {
                      UNION
                      SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id
                  )
-                 SELECT LENGTH(n.content), COALESCE(n.content_hash, ''),
+                 SELECT
+                        CASE
+                          WHEN TRIM(COALESCE(n.content, '')) <> '' THEN LENGTH(n.content)
+                          WHEN EXISTS(SELECT 1 FROM note_chunks c WHERE c.note_id = n.id) THEN 1
+                          ELSE LENGTH(COALESCE(n.content, ''))
+                        END,
+                        COALESCE(
+                          (SELECT d.source_hash FROM documents d WHERE d.note_id = n.id),
+                          n.content_hash, ''
+                        ),
                         r.status, r.content_hash
                  FROM notes n
                  LEFT JOIN llm_graph_runs r ON r.note_id = n.id
@@ -580,7 +589,16 @@ impl Database {
             }
         } else {
             let mut stmt = conn.prepare(
-                "SELECT LENGTH(n.content), COALESCE(n.content_hash, ''),
+                "SELECT
+                        CASE
+                          WHEN TRIM(COALESCE(n.content, '')) <> '' THEN LENGTH(n.content)
+                          WHEN EXISTS(SELECT 1 FROM note_chunks c WHERE c.note_id = n.id) THEN 1
+                          ELSE LENGTH(COALESCE(n.content, ''))
+                        END,
+                        COALESCE(
+                          (SELECT d.source_hash FROM documents d WHERE d.note_id = n.id),
+                          n.content_hash, ''
+                        ),
                         r.status, r.content_hash
                  FROM notes n
                  LEFT JOIN llm_graph_runs r ON r.note_id = n.id

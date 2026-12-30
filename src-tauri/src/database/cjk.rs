@@ -258,6 +258,100 @@ pub fn build_match_sql(
     })
 }
 
+/// 为 contentless FTS5 准备索引文本：保留原文，并追加 CJK 连续段的 2/3-gram。
+///
+/// SQLite `unicode61` 把连续汉字当作单个 token，查询子串无法命中；
+/// 索引侧追加 n-gram 后，查询侧用 `build_fts_match_query` 就能做中文子串召回。
+/// 注意：这只影响 FTS 倒排（contentless 表不存原文），chunk 表仍只存定位。
+pub fn expand_for_fts(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len().saturating_mul(2));
+    out.push_str(text);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for token in split_tokens(text) {
+        let chars: Vec<char> = token.chars().collect();
+        if !chars.iter().any(|c| is_cjk(*c)) || chars.len() < 2 {
+            continue;
+        }
+        // 原文已有该 token，避免重复计数
+        seen.insert(token.clone());
+        let mut grams: Vec<String> = Vec::new();
+        if chars.len() >= 3 {
+            grams.extend(ngrams(&chars, 3));
+        }
+        grams.extend(ngrams(&chars, 2));
+        for g in grams {
+            if seen.insert(g.clone()) {
+                out.push(' ');
+                out.push_str(&g);
+            }
+        }
+    }
+    out
+}
+
+fn fts_quote(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', ""))
+}
+
+/// 把用户查询转为 `chunk_fts` 的 MATCH 表达式。
+///
+/// - 字母数字词元：按原 token 精确匹配
+/// - 短 CJK（≤2 字）：整词匹配（索引侧已含 2-gram 倒排）
+/// - 长 CJK：整体 + 2/3-gram 的 OR 组；组间 AND（用户空格 = 收窄意图）
+pub fn build_fts_match_query(query: &str) -> Option<String> {
+    let mut groups: Vec<String> = Vec::new();
+    for token in split_tokens(query) {
+        let chars: Vec<char> = token.chars().collect();
+        if chars.is_empty() {
+            continue;
+        }
+        let cjk = chars.iter().any(|c| is_cjk(*c));
+        if !cjk {
+            groups.push(token);
+            continue;
+        }
+        if chars.len() <= 2 {
+            groups.push(fts_quote(&token));
+            continue;
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut terms: Vec<String> = Vec::new();
+        let push = |t: String,
+                    seen: &mut std::collections::HashSet<String>,
+                    terms: &mut Vec<String>| {
+            if seen.insert(t.clone()) {
+                terms.push(fts_quote(&t));
+            }
+        };
+        push(token.clone(), &mut seen, &mut terms);
+        if chars.len() >= 3 {
+            for g in ngrams(&chars, 3) {
+                push(g, &mut seen, &mut terms);
+                if terms.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        if terms.len() < 24 {
+            for g in ngrams(&chars, 2) {
+                push(g, &mut seen, &mut terms);
+                if terms.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        groups.push(format!("({})", terms.join(" OR ")));
+    }
+    if groups.is_empty() {
+        None
+    } else {
+        Some(groups.join(" AND "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +481,42 @@ mod tests {
         assert!(expand_query("").is_empty());
         assert!(expand_query("   ").is_empty());
         assert!(expand_query("!!!").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fts_expansion_tests {
+    use super::*;
+
+    #[test]
+    fn expand_appends_cjk_ngrams() {
+        let out = expand_for_fts("本地仓库说明");
+        assert!(out.starts_with("本地仓库说明"));
+        for g in ["本地", "地仓", "仓库", "库说", "说明", "本地仓", "仓库说", "库说明"] {
+            assert!(
+                out.split_whitespace().any(|t| t == g),
+                "缺少 n-gram {}: {}",
+                g,
+                out
+            );
+        }
+        // 英文 token 原样保留，不追加 n-gram
+        let out2 = expand_for_fts("docker 部署");
+        assert!(out2.contains("docker"));
+        assert!(out2.split_whitespace().any(|t| t == "部署"));
+    }
+
+    #[test]
+    fn match_query_expands_long_cjk_and_keeps_ascii() {
+        let q = build_fts_match_query("docker 本地说明").unwrap();
+        assert!(q.contains("docker"));
+        assert!(q.contains(" AND "));
+        assert!(q.contains("\"本地说明\""));
+        assert!(q.contains("\"本地\" OR ") || q.contains(" OR \"本地\""));
+
+        let short = build_fts_match_query("仓库").unwrap();
+        assert_eq!(short, "\"仓库\"");
+
+        assert!(build_fts_match_query("  ").is_none());
     }
 }

@@ -80,9 +80,20 @@ pub fn get_source_file_absolute_path(
         .get_note(note_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("文档 {} 不存在", note_id))?;
-    let Some(rel) = note.source_file_path else {
-        return Ok(None);
-    };
-    Ok(SourceFileService::resolve_absolute(&state.data_dir, &rel)
-        .map(|p| p.to_string_lossy().into_owned()))
+
+    // 旧链路：notes.source_file_path（相对 data_dir）
+    if let Some(rel) = note.source_file_path {
+        if let Some(p) = SourceFileService::resolve_absolute(&state.data_dir, &rel) {
+            return Ok(Some(p.to_string_lossy().into_owned()));
+        }
+    }
+
+    // 新模型：documents.source_path（绝对路径）
+    if let Some(doc) = state.db.get_document(note_id).map_err(|e| e.to_string())? {
+        let p = std::path::PathBuf::from(&doc.source_path);
+        if p.is_file() {
+            return Ok(Some(p.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(None)
 }

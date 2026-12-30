@@ -203,7 +203,7 @@ fn list_backups(db_path: &Path) -> Vec<PathBuf> {
 ///
 /// ## 为什么不用 `PRAGMA quick_check`
 ///
-/// 本库带 FTS5 全文索引表（`notes_fts`）。`quick_check` / `integrity_check` 在校验 FTS5
+/// 本库带 FTS5 全文索引表（`chunk_fts`）。`quick_check` / `integrity_check` 在校验 FTS5
 /// 倒排索引时需要写临时数据，以**只读**方式打开的连接会直接报
 /// `attempt to write a readonly database` —— 把完好的库误判成损坏。
 /// 而这里又**必须**只读打开（校验备份文件时绝不能污染它、更不能给它生出 `-wal`）。

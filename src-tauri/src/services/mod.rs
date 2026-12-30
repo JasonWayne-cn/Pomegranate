@@ -12,6 +12,7 @@ pub mod archify_diagram;
 pub mod asr;
 pub mod asset_path;
 pub mod cards;
+pub mod chunker;
 pub mod claude_agent;
 pub mod attachment;
 pub mod config;
@@ -65,13 +66,18 @@ pub mod ppt_web;
 pub mod export_merge;
 // Word 导出仅桌面端：docx_rs 在 Android target 编译失败
 pub mod doc_extract;
+pub mod doc_conversion;
+pub mod doc_import;
+pub mod doc_indexer;
+pub mod doc_text;
+pub mod chunk_search;
+pub mod file_watch;
 #[cfg(desktop)]
 pub mod export_word;
 #[cfg(desktop)]
 pub mod export_word_json;
 pub mod folder;
 pub mod folder_encrypt;
-pub mod folder_watch;
 pub mod hash;
 pub mod hidden_pin;
 pub mod http_client;
