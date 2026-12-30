@@ -53,6 +53,7 @@ import {
   aiChatApi,
   imageApi,
   noteTaskApi,
+  sourceWritebackApi,
 } from "@/lib/api";
 import { useContextMenu } from "@/hooks/useContextMenu";
 import {
@@ -789,15 +790,47 @@ function DesktopHomePage() {
         }
         const now = new Date();
         const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-        const appendBlock =
-          `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
-          (await saveQuickImagesTo(note.id));
+        // 外部 .md 文档正文是 Markdown（写回磁盘），追加纯 Markdown 段落；
+        // 站内文档正文是编辑器 HTML，追加 HTML 段落。
+        const isExternalMd = note.source_file_type === "md";
+        const imagesHtml = await saveQuickImagesTo(note.id);
+        const base = note.content || "";
+        let newContent: string;
+        if (isExternalMd) {
+          const line = text
+            ? text
+                .split(/\r?\n/)
+                .map((l) => l.trimEnd())
+                .join("  \n")
+            : "";
+          const mdBlock = `**[${hhmm}]**${line ? " " + line : ""}`;
+          newContent = (base.trimEnd() ? base.trimEnd() + "\n\n" : "") + mdBlock + "\n" + imagesHtml;
+        } else {
+          const appendBlock =
+            `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
+            imagesHtml;
+          newContent = base + appendBlock;
+        }
         await noteApi.update(note.id, {
           title: note.title,
-          content: (note.content || "") + appendBlock,
+          content: newContent,
           folder_id: note.folder_id,
         });
-        message.success(`已加入文档「${note.title}」`);
+        // 外部文档正文唯一真相在磁盘：写回原 .md 文件，否则编辑器/其他软件看不到追加内容
+        if (isExternalMd) {
+          const wb = await sourceWritebackApi.writeBack(note.id, false);
+          if (wb.kind === "conflict") {
+            message.warning(
+              `已加入本地副本，但《${note.title}》对应的外部文件被其他软件修改过，未写回磁盘。`,
+            );
+          } else if (wb.kind === "missing") {
+            message.warning(`已加入本地副本，但找不到《${note.title}》对应的外部文件，未写回磁盘。`);
+          } else {
+            message.success(`已加入文档「${note.title}」`);
+          }
+        } else {
+          message.success(`已加入文档「${note.title}」`);
+        }
         setQuickNote("");
         clearQuickImages();
         loadDashboard();
