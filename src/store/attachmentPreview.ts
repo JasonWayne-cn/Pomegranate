@@ -45,10 +45,12 @@ export const useAttachmentPreviewStore = create<AttachmentPreviewStore>(
   }),
 );
 
-/** Office 文档（走 DocxPreview / XlsxPreview） */
+/** Office 文档（走 DocxPreview / XlsxPreview / PptxPreview） */
 export const OFFICE_ATTACHMENT_EXTS = [
   "docx",
   "doc",
+  "pptx",
+  "pptm",
   "xlsx",
   "xls",
   "xlsm",

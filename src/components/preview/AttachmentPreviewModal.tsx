@@ -18,6 +18,7 @@ import {
 import { isViewer3dExt } from "@/lib/viewer3d";
 import { systemApi } from "@/lib/api";
 import { DocxPreview } from "./DocxPreview";
+import { PptxPreview } from "./PptxPreview";
 import { XlsxPreview } from "./XlsxPreview";
 import { TextPreview } from "./TextPreview";
 import { Viewer3DPreview } from "./Viewer3DPreview";
@@ -97,6 +98,7 @@ export function AttachmentPreviewModal() {
   }
 
   const isOfficeWord = ext === "docx" || ext === "doc";
+  const isPptx = ext === "pptx" || ext === "pptm";
   // csv / tsv 自 P1-3a 起也走表格预览：后端能正确处理引号内逗号与 GBK 编码，
   // 比按纯文本渲染成一堆逗号有用得多（也才能识别数据集）
   const isExcel =
@@ -176,6 +178,8 @@ export function AttachmentPreviewModal() {
         <Viewer3DPreview rel={target.rel} fileName={fileName} />
       ) : isOfficeWord ? (
         <DocxPreview rel={target.rel} />
+      ) : isPptx ? (
+        <PptxPreview rel={target.rel} />
       ) : isExcel ? (
         <XlsxPreview rel={target.rel} />
       ) : isTextAttachmentExt(ext) ? (

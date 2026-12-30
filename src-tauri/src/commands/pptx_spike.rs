@@ -8,8 +8,9 @@ use base64::Engine as _;
 use tauri::ipc::{InvokeBody, Request, Response};
 
 use crate::error::AppError;
-use crate::services::office_preview;
-use crate::services::pptx_spike;
+use crate::services::{office_backup, office_preview, pptx_spike};
+use crate::state::AppState;
+use tauri::State;
 
 #[tauri::command]
 pub fn pptx_spike_read(path: String) -> Result<Response, String> {
@@ -19,7 +20,10 @@ pub fn pptx_spike_read(path: String) -> Result<Response, String> {
 }
 
 #[tauri::command]
-pub fn pptx_spike_write(request: Request<'_>) -> Result<(), String> {
+pub fn pptx_spike_write(
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> Result<(), String> {
     let InvokeBody::Raw(bytes) = request.body() else {
         return Err("pptx_spike_write 需要原始字节请求体".into());
     };
@@ -33,6 +37,8 @@ pub fn pptx_spike_write(request: Request<'_>) -> Result<(), String> {
         .map_err(|e| AppError::InvalidInput(format!("x-pptx-path 解码失败: {e}")).to_string())?;
     let path = String::from_utf8(raw)
         .map_err(|e| AppError::InvalidInput(format!("x-pptx-path 不是 UTF-8: {e}")).to_string())?;
+    office_backup::backup_before_write(std::path::Path::new(&path), &state.data_dir)
+        .map_err(|e| e.to_string())?;
     pptx_spike::write_atomic(&path, bytes).map_err(|e| e.to_string())
 }
 
@@ -168,14 +174,19 @@ pub fn office_xlsx_preview(
 pub fn office_pdf_preview(
     path: String,
     max_pages: Option<u32>,
+    password: Option<String>,
 ) -> Result<Vec<office_preview::PdfPagePreview>, String> {
-    office_preview::pdf_preview(&path, max_pages).map_err(|e| e.to_string())
+    office_preview::pdf_preview_pw(&path, max_pages, password.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// PDF 总页数（前端分批加载用）。
 #[tauri::command]
-pub fn office_pdf_page_count(path: String) -> Result<u32, String> {
-    office_preview::pdf_page_count(&path).map_err(|e| e.to_string())
+pub fn office_pdf_page_count(
+    path: String,
+    password: Option<String>,
+) -> Result<u32, String> {
+    office_preview::pdf_page_count_pw(&path, password.as_deref()).map_err(|e| e.to_string())
 }
 
 /// 按页范围渲染 PDF（`start` 从 0 开始；单次最多 24 页）。
@@ -184,17 +195,83 @@ pub fn office_pdf_render_pages(
     path: String,
     start: u32,
     count: u32,
+    password: Option<String>,
 ) -> Result<Vec<office_preview::PdfPagePreview>, String> {
-    office_preview::pdf_render_pages(&path, start, count).map_err(|e| e.to_string())
+    office_preview::pdf_render_pages_pw(&path, start, count, password.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 按范围读取 PDF 页元数据（文本层字符，不含位图）。
+#[tauri::command]
+pub fn office_pdf_pages_meta(
+    path: String,
+    start: u32,
+    count: u32,
+    password: Option<String>,
+) -> Result<Vec<office_preview::PdfPageMeta>, String> {
+    office_preview::pdf_pages_meta(&path, start, count, password.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 渲染单页 PDF 并返回原始 PNG 字节（二进制 IPC）。
+#[tauri::command]
+pub fn office_pdf_render_page(
+    path: String,
+    page: u32,
+    password: Option<String>,
+) -> Result<Response, String> {
+    office_preview::pdf_render_page_png(&path, page, password.as_deref())
+        .map(Response::new)
+        .map_err(|e| e.to_string())
+}
+
+/// PDF 全文搜索：返回每页命中数量（页码 1-based）。
+#[tauri::command]
+pub fn office_pdf_search(
+    path: String,
+    query: String,
+    limit: Option<u32>,
+    password: Option<String>,
+) -> Result<Vec<office_preview::PdfSearchPageHit>, String> {
+    office_preview::pdf_search(&path, &query, limit, password.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+/// 列出某个 Office 文件的自动备份（最新在前）。
+#[tauri::command]
+pub fn office_backup_list(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<office_backup::OfficeBackupInfo>, String> {
+    office_backup::list_backups(std::path::Path::new(&path), &state.data_dir)
+        .map_err(|e| e.to_string())
+}
+
+/// 用指定备份恢复原文件（恢复前自动留底当前版本）。
+#[tauri::command]
+pub fn office_backup_restore(
+    state: State<'_, AppState>,
+    path: String,
+    backup_path: String,
+) -> Result<(), String> {
+    office_backup::restore_backup(
+        std::path::Path::new(&path),
+        &backup_path,
+        &state.data_dir,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub fn office_xlsx_set_cell(
+    state: State<'_, AppState>,
     path: String,
     sheet: String,
     cell: String,
     value: String,
 ) -> Result<Vec<office_preview::XlsxSheetPreview>, String> {
+    office_backup::backup_before_write(std::path::Path::new(&path), &state.data_dir)
+        .map_err(|e| e.to_string())?;
     office_preview::xlsx_set_cell(&path, &sheet, &cell, &value).map_err(|e| e.to_string())?;
     office_preview::xlsx_preview(&path).map_err(|e| e.to_string())
 }

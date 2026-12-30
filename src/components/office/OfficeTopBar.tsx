@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   ExternalLink,
   GitBranch,
+  History,
   Network,
+  Pencil,
   Redo2,
   Save,
   SaveAll,
@@ -29,6 +31,12 @@ interface OfficeTopBarProps {
   onOpenMindMap: () => void;
   onOpenGraph: () => void;
   onOpenArchify: () => void;
+  /** 未进入编辑态时点击“开始编辑” */
+  onStartEdit?: () => void;
+  /** 打开备份历史 */
+  onShowBackups?: () => void;
+  /** 预览锁定态：不可编辑/保存 */
+  locked?: boolean;
 }
 
 function saveStateTag(session: OfficeSessionMeta): { text: string; color: string } {
@@ -55,6 +63,9 @@ export function OfficeTopBar({
   onOpenMindMap,
   onOpenGraph,
   onOpenArchify,
+  onStartEdit,
+  onShowBackups,
+  locked = false,
 }: OfficeTopBarProps) {
   const { token } = antdTheme.useToken();
   const state = session ? saveStateTag(session) : null;
@@ -63,6 +74,14 @@ export function OfficeTopBar({
     session.status === "ready" &&
     !session.readOnly &&
     (session.format === "pptx" || session.format === "docx");
+  const canEditFormats =
+    !!session &&
+    session.status === "ready" &&
+    !session.readOnly &&
+    (session.format === "pptx" ||
+      session.format === "docx" ||
+      session.format === "xlsx");
+  const saveDisabled = !editable || locked || session?.status !== "ready";
   const hasHistory =
     session?.format === "pptx" || session?.format === "docx" || session?.format === "xlsx";
 
@@ -87,6 +106,11 @@ export function OfficeTopBar({
           {session.readOnly && (
             <Tag className="m-0" color="default">
               只读挂载
+            </Tag>
+          )}
+          {!session.readOnly && locked && canEditFormats && (
+            <Tag className="m-0" color="default">
+              预览模式
             </Tag>
           )}
           {state && (
@@ -144,23 +168,53 @@ export function OfficeTopBar({
               </Tooltip>
             </>
           )}
-          <Tooltip title={session.readOnly ? "只读挂载，无法保存" : "保存 (Ctrl+S)"}>
+          {canEditFormats && locked && onStartEdit && (
+            <Tooltip title="进入编辑态后可修改文件">
+              <Button
+                type="primary"
+                icon={<Pencil size={16} />}
+                onClick={onStartEdit}
+              >
+                开始编辑
+              </Button>
+            </Tooltip>
+          )}
+          {hasHistory && session.status === "ready" && onShowBackups && (
+            <Tooltip title="查看备份历史 / 恢复">
+              <Button icon={<History size={16} />} onClick={onShowBackups} />
+            </Tooltip>
+          )}
+          <Tooltip
+            title={
+              session.readOnly
+                ? "只读挂载，无法保存"
+                : locked
+                  ? "预览模式，请先点击“开始编辑”"
+                  : "保存 (Ctrl+S)"
+            }
+          >
             <Button
               type="primary"
               icon={<Save size={16} />}
               loading={session.saving}
-              disabled={!editable || session.status !== "ready"}
+              disabled={saveDisabled}
               onClick={onSave}
             >
               保存
             </Button>
           </Tooltip>
           <Tooltip
-            title={session.readOnly ? "只读挂载，无法另存为" : "另存为 (Ctrl+Shift+S)"}
+            title={
+              session.readOnly
+                ? "只读挂载，无法另存为"
+                : locked
+                  ? "预览模式，请先点击“开始编辑”"
+                  : "另存为 (Ctrl+Shift+S)"
+            }
           >
             <Button
               icon={<SaveAll size={16} />}
-              disabled={!editable || session.status !== "ready"}
+              disabled={saveDisabled}
               onClick={onSaveAs}
             >
               另存为

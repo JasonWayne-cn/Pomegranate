@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Spin, Alert, theme as antdTheme } from "antd";
 import { sourceFileApi, systemApi } from "@/lib/api";
+import { assertSafeZipBytes } from "@/lib/office/zipGuard";
 
 interface Props {
   /**
@@ -64,6 +65,7 @@ export function DocxPreview({ rel }: Props) {
         }
         if (cancelled) return;
         const arrayBuffer = base64ToArrayBuffer(base64);
+        assertSafeZipBytes(new Uint8Array(arrayBuffer), "Word 文件");
         // mammoth 体积大，预览 Word 时才加载，不进主包
         const mammoth = (await import("mammoth")).default;
         if (cancelled) return;

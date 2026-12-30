@@ -7,6 +7,7 @@ interface OfficePptxCommandBarProps {
   pageCount: number;
   activeSlide: number;
   busy: boolean;
+  locked?: boolean;
   onInsert: () => void;
   onDuplicate: () => void;
   onDelete: () => void;
@@ -19,6 +20,7 @@ export function OfficePptxCommandBar({
   pageCount,
   activeSlide,
   busy,
+  locked = false,
   onInsert,
   onDuplicate,
   onDelete,
@@ -40,12 +42,12 @@ export function OfficePptxCommandBar({
     >
       <Space size={4} wrap>
         <Tooltip title="新建幻灯片 (Ctrl+M)">
-          <Button size="small" icon={<Plus size={14} />} disabled={busy} onClick={onInsert}>
+          <Button size="small" icon={<Plus size={14} />} disabled={busy || locked} onClick={onInsert}>
             新建
           </Button>
         </Tooltip>
         <Tooltip title="复制当前页 (Ctrl+Shift+D)">
-          <Button size="small" icon={<Copy size={14} />} disabled={busy} onClick={onDuplicate}>
+          <Button size="small" icon={<Copy size={14} />} disabled={busy || locked} onClick={onDuplicate}>
             复制
           </Button>
         </Tooltip>
@@ -54,7 +56,7 @@ export function OfficePptxCommandBar({
             size="small"
             danger
             icon={<Trash2 size={14} />}
-            disabled={busy || pageCount <= 1}
+            disabled={busy || locked || pageCount <= 1}
             onClick={onDelete}
           >
             删除
@@ -64,7 +66,7 @@ export function OfficePptxCommandBar({
           <Button
             size="small"
             icon={<ArrowUp size={14} />}
-            disabled={busy || prev == null}
+            disabled={busy || locked || prev == null}
             onClick={() => prev != null && onMove(prev)}
           />
         </Tooltip>
@@ -72,7 +74,7 @@ export function OfficePptxCommandBar({
           <Button
             size="small"
             icon={<ArrowDown size={14} />}
-            disabled={busy || next == null}
+            disabled={busy || locked || next == null}
             onClick={() => next != null && onMove(next)}
           />
         </Tooltip>

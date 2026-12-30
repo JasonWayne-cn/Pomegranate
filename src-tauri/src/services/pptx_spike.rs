@@ -50,7 +50,16 @@ pub fn read(path: &str) -> Result<Vec<u8>, AppError> {
             MAX_PPTX_BYTES / 1024 / 1024
         )));
     }
-    Ok(fs::read(&p)?)
+    let bytes = fs::read(&p)?;
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "pptx" | "pptm" | "docx" | "docm" | "xlsx" | "xlsm") {
+        crate::services::zip_guard::check_zip_bytes(&bytes)?;
+    }
+    Ok(bytes)
 }
 
 pub fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), AppError> {

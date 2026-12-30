@@ -19,6 +19,8 @@ export interface OfficeSessionMeta {
   pageCount?: number;
   /** 来自只读挂载：允许编辑但不能保存回原文件 */
   readOnly?: boolean;
+  /** 是否已显式进入编辑态（默认 false = 预览锁定，点“开始编辑”后开启） */
+  editEnabled?: boolean;
   /** 对应的文档库 note id（从文档库打开时携带），用于跳转思维导图/图谱/框图 */
   noteId?: number;
 }

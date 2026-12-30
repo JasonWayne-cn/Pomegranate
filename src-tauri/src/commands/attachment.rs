@@ -93,6 +93,14 @@ pub fn preview_excel_attachment(
     use crate::services::excel_parser;
 
     let abs = resolve_attachment_path(&state, &rel)?;
+    let ext = abs
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "xlsx" | "xlsm" | "ods") {
+        crate::services::zip_guard::check_zip_file(&abs).map_err(|e| e.to_string())?;
+    }
     let summary = excel_parser::read_workbook_preview(&abs.to_string_lossy()).map_err(|e| e.to_string())?;
     let sheets = summary
         .sheets

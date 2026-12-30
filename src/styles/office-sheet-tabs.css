@@ -42,3 +42,9 @@
   top: 0;
   z-index: 3;
 }
+
+/* PDF 文本层：选中文字时给出清晰的选区底色 */
+.pdf-text-layer ::selection {
+  background: rgba(59, 130, 246, 0.35);
+  color: transparent;
+}

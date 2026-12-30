@@ -22,6 +22,7 @@ import {
   Alert,
   Button,
   Input,
+  List,
   Modal,
   Segmented,
   Select,
@@ -38,10 +39,13 @@ import "@/styles/office-sheet-tabs.css";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
-  PdfPagePreview,
+  OfficeBackupInfo,
+  PdfPageData,
+  PdfSearchPageHit,
   XlsxSheetPreview,
 } from "@/lib/api/pptxSpike";
 import { pptxSpikeApi } from "@/lib/api/pptxSpike";
+import { isPdfPasswordError } from "@/lib/office/pdfPassword";
 import { mountApi } from "@/lib/api";
 import { fontMetricsApi, type FontMetrics } from "@/lib/api/fontMetrics";
 import {
@@ -78,7 +82,10 @@ import { SaveGuardDialog } from "@/components/office/SaveGuardDialog";
 import { OfficePptxCommandBar } from "@/components/office/OfficePptxCommandBar";
 import { OfficePropertyPanel } from "@/components/office/OfficePropertyPanel";
 import { DocxPageView } from "@/components/office/DocxPageView";
+import { PdfPageCard } from "@/components/office/PdfPageCard";
 import { OfficeSidePane } from "@/components/office/OfficeSidePane";
+import { officeFileBytesCache } from "@/lib/office/fileBytesCache";
+import { assertSafeZipBytes } from "@/lib/office/zipGuard";
 import {
   buildMergeLookup,
   buildSheetGrid,
@@ -134,11 +141,13 @@ interface SessionRuntime {
   xlsxBytes?: Uint8Array;
   xlsxUndo: Uint8Array[];
   xlsxRedo: Uint8Array[];
-  pdf?: PdfPagePreview[];
+  pdf?: PdfPageData[];
   /** PDF 总页数（分批加载进度） */
   pdfTotal?: number;
   /** 正在加载更多 PDF 页 */
   pdfLoadingMore?: boolean;
+  /** 加密 PDF 的会话内口令（不持久化） */
+  pdfPassword?: string;
   slide: number;
   /** 打开/最近一次保存时的文件 SHA-256，用于检测外部修改 */
   fileHash?: string;
@@ -150,6 +159,45 @@ function isEditableFormat(format: OfficeFormat): boolean {
 
 /** PDF 每批渲染页数：一次 IPC 控制在几页，避免大文件把 base64 payload 顶爆 */
 const PDF_PAGE_BATCH = 4;
+
+/** Uint8Array → 独立 ArrayBuffer（避免把共享底层 buffer 全部传给 Worker）。 */
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+}
+
+function revokePdfPages(pages?: PdfPageData[]): void {
+  for (const page of pages ?? []) {
+    if (page.png_url) URL.revokeObjectURL(page.png_url);
+  }
+}
+
+/** 会话是否处于只读/预览锁定态（不能编辑、保存）。 */
+function isLockedSession(meta: OfficeSessionMeta | null | undefined): boolean {
+  return !meta || !!meta.readOnly || !meta.editEnabled;
+}
+
+/** 拉取一批 PDF 页：先拿元数据（文本层），再按页二进制拉 PNG 并生成 Blob URL。 */
+async function fetchPdfPages(
+  path: string,
+  start: number,
+  count: number,
+  password?: string,
+): Promise<PdfPageData[]> {
+  const metas = await pptxSpikeApi.pdfPagesMeta(path, start, count, password);
+  if (metas.length === 0) return [];
+  const buffers = await Promise.all(
+    metas.map((meta) => pptxSpikeApi.pdfRenderPage(path, meta.page, password)),
+  );
+  return metas.map((meta, index) => ({
+    ...meta,
+    png_url: URL.createObjectURL(
+      new Blob([new Uint8Array(buffers[index]!)], { type: "image/png" }),
+    ),
+  }));
+}
 
 /**
  * Windows 扩展路径（`\\?\D:\...`）不接受正斜杠；挂载相对路径在 DB 里用 `/`
@@ -188,6 +236,35 @@ export default function OfficeWorkspacePage() {
   );
   /** PDF 页面在 100% 时的基准宽度（按滚动容器实测，避免百分比宽度被 flex 压缩） */
   const [pdfBaseWidth, setPdfBaseWidth] = useState(900);
+  /** PDF 页内搜索（服务端全文搜索 + 跳页高亮） */
+  const [pdfQuery, setPdfQuery] = useState("");
+  const [pdfHitIndex, setPdfHitIndex] = useState(0);
+  const [pdfSearchPages, setPdfSearchPages] = useState<PdfSearchPageHit[]>([]);
+  const [pdfSearching, setPdfSearching] = useState(false);
+  const pdfSearchSeqRef = useRef(0);
+  const jumpSeqRef = useRef(0);
+  /** 加密 PDF 口令输入弹窗 */
+  const [pdfPasswordPrompt, setPdfPasswordPrompt] = useState<{
+    message: string;
+  } | null>(null);
+  const [pdfPasswordValue, setPdfPasswordValue] = useState("");
+  const pdfPromptResolverRef = useRef<((value: string | null) => void) | null>(
+    null,
+  );
+  /** 备份历史弹窗 */
+  const [backupModal, setBackupModal] = useState<{
+    id: string;
+    path: string;
+    name: string;
+  } | null>(null);
+  const [backupList, setBackupList] = useState<OfficeBackupInfo[]>([]);
+  const [backupLoading, setBackupLoading] = useState(false);
+  /** 开始编辑选择弹窗（直接编辑原文件 / 另存副本） */
+  const [editChoice, setEditChoice] = useState<{
+    id: string;
+    name: string;
+    format: OfficeFormat;
+  } | null>(null);
   const [opening, setOpening] = useState(false);
   const [closing, setClosing] = useState<{ id: string; name: string } | null>(null);
   /**
@@ -237,6 +314,86 @@ export default function OfficeWorkspacePage() {
     [sessions, activeId],
   );
   const runtime = activeId ? runtimesRef.current.get(activeId) : undefined;
+
+  /** 后端返回的每页命中数 → 扁平化为逐条命中的 (page, ordinal) 列表 */
+  const pdfOccurrences = useMemo(() => {
+    const list: Array<{ page: number; ordinal: number }> = [];
+    for (const hit of pdfSearchPages) {
+      for (let ordinal = 0; ordinal < hit.count; ordinal += 1) {
+        list.push({ page: hit.page, ordinal });
+      }
+    }
+    return list;
+  }, [pdfSearchPages]);
+  const pdfActiveOccurrence = pdfOccurrences[pdfHitIndex] ?? null;
+
+  // 切换会话时清空页内搜索
+  useEffect(() => {
+    setPdfQuery("");
+    setPdfHitIndex(0);
+    setPdfSearchPages([]);
+  }, [activeId]);
+
+  useEffect(() => {
+    setPdfHitIndex(0);
+  }, [pdfQuery]);
+
+  // 输入防抖后调用后端全文搜索（覆盖未加载页面）
+  useEffect(() => {
+    if (!activeSession || activeSession.format !== "pdf") {
+      setPdfSearchPages([]);
+      setPdfSearching(false);
+      return;
+    }
+    const query = pdfQuery.trim();
+    const seq = ++pdfSearchSeqRef.current;
+    if (!query) {
+      setPdfSearchPages([]);
+      setPdfSearching(false);
+      return;
+    }
+    setPdfSearching(true);
+    const sessionId = activeSession.id;
+    const path = activeSession.path;
+    const timer = setTimeout(() => {
+      const rt = runtimesRef.current.get(sessionId);
+      void pptxSpikeApi
+        .pdfSearch(path, query, 500, rt?.pdfPassword)
+        .then((hits) => {
+          if (seq !== pdfSearchSeqRef.current) return;
+          setPdfSearchPages(hits);
+          setPdfSearching(false);
+        })
+        .catch((error) => {
+          if (seq !== pdfSearchSeqRef.current) return;
+          setPdfSearchPages([]);
+          setPdfSearching(false);
+          message.error(
+            `搜索 PDF 失败: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+    }, 250);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdfQuery, activeSession?.id, activeSession?.format, activeSession?.status]);
+
+  useEffect(() => {
+    if (pdfOccurrences.length === 0) {
+      if (pdfHitIndex !== 0) setPdfHitIndex(0);
+    } else if (pdfHitIndex >= pdfOccurrences.length) {
+      setPdfHitIndex(pdfOccurrences.length - 1);
+    }
+  }, [pdfOccurrences, pdfHitIndex]);
+
+  // 命中切换时：确保目标页已加载并滚动到高亮字符
+  useEffect(() => {
+    if (!activeSession || activeSession.format !== "pdf") return;
+    const occurrence = pdfOccurrences[pdfHitIndex];
+    if (!occurrence) return;
+    void jumpToPdfOccurrence(activeSession, occurrence);
+    // jumpToPdfOccurrence 每次渲染重建，只响应命中/模式变化
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pdfHitIndex, pdfOccurrences, pdfViewMode, activeSession?.id]);
 
   // 旧版 .doc：空白 Word 页 + 不支持提示（切走/卸载时收起对应通知）
   const docNoticeId = activeSession?.format === "doc" ? activeSession.id : null;
@@ -323,7 +480,10 @@ export default function OfficeWorkspacePage() {
 
   useEffect(() => {
     return () => {
-      for (const rt of runtimesRef.current.values()) rt.client.terminate();
+      for (const rt of runtimesRef.current.values()) {
+        rt.client.terminate();
+        revokePdfPages(rt.pdf);
+      }
       runtimesRef.current.clear();
     };
   }, []);
@@ -380,7 +540,53 @@ export default function OfficeWorkspacePage() {
     [bump, editor, setActive],
   );
 
-  async function openDocument(pathArg?: string, readOnly = false, noteId?: number) {
+  function askPdfPassword(messageText: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      pdfPromptResolverRef.current = resolve;
+      setPdfPasswordValue("");
+      setPdfPasswordPrompt({ message: messageText });
+    });
+  }
+
+  function closePdfPrompt(value: string | null) {
+    const resolver = pdfPromptResolverRef.current;
+    pdfPromptResolverRef.current = null;
+    setPdfPasswordPrompt(null);
+    resolver?.(value);
+  }
+
+  /** 打开 PDF 前获取页数；遇到加密 PDF 时弹窗索要口令并可重试。 */
+  async function openPdfInfo(
+    path: string,
+  ): Promise<{ total: number; password?: string }> {
+    try {
+      return { total: await pptxSpikeApi.pdfPageCount(path) };
+    } catch (err) {
+      if (!isPdfPasswordError(err)) throw err;
+      let lastError: unknown = err;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const input = await askPdfPassword(
+          attempt === 0 ? "该 PDF 已加密，请输入打开密码" : "密码错误，请重新输入",
+        );
+        if (input == null) throw lastError;
+        try {
+          const total = await pptxSpikeApi.pdfPageCount(path, input);
+          return { total, password: input };
+        } catch (nextError) {
+          if (!isPdfPasswordError(nextError)) throw nextError;
+          lastError = nextError;
+        }
+      }
+      throw lastError;
+    }
+  }
+
+  async function openDocument(
+    pathArg?: string,
+    readOnly = false,
+    noteId?: number,
+    editNow = false,
+  ) {
     let path = pathArg;
     if (!path) {
       const selected = await openDialog({ multiple: false, filters: OFFICE_OPEN_FILTERS });
@@ -416,7 +622,9 @@ export default function OfficeWorkspacePage() {
                   .getState()
                   .sessions.find((item) => item.path === path);
                 if (stale) {
-                  runtimesRef.current.get(stale.id)?.client.terminate();
+                  const staleRuntime = runtimesRef.current.get(stale.id);
+                  staleRuntime?.client.terminate();
+                  revokePdfPages(staleRuntime?.pdf);
                   runtimesRef.current.delete(stale.id);
                   removeSession(stale.id);
                 }
@@ -461,6 +669,7 @@ export default function OfficeWorkspacePage() {
       // HMR / 页面重载后 runtimesRef 会丢，而会话元数据仍在；
       // 直接激活会得到空白（PDF 表现为“无可渲染页面”）。重建会话。
       live?.client.terminate();
+      revokePdfPages(live?.pdf);
       runtimesRef.current.delete(existing.id);
       removeSession(existing.id);
     }
@@ -476,6 +685,7 @@ export default function OfficeWorkspacePage() {
       dirty: false,
       saving: false,
       readOnly,
+      editEnabled: editNow && !readOnly,
       noteId,
     });
 
@@ -517,12 +727,13 @@ export default function OfficeWorkspacePage() {
         } catch {
           /* 大小查询失败不阻断打开 */
         }
-        const bytes = await pptxSpikeApi.read(path);
-        rt.fileHash = await sha256Hex(new Uint8Array(bytes));
+        const bytes = await officeFileBytesCache.load(path);
+        assertSafeZipBytes(bytes);
+        rt.fileHash = await sha256Hex(bytes);
         const fontMetrics = format === "docx" ? await loadFontMetrics() : undefined;
         const result: OfficeOpenedData = await rt.client.open(
           format,
-          bytes,
+          toArrayBuffer(bytes),
           format === "pptx" ? 960 : 820,
           { fontMetrics },
         );
@@ -539,16 +750,23 @@ export default function OfficeWorkspacePage() {
           updateSession(id, { status: "ready", pageCount: result.info.pageCount });
         }
       } else if (format === "xlsx") {
+        const bytes = await officeFileBytesCache.load(path);
+        assertSafeZipBytes(bytes);
         const sheets = await pptxSpikeApi.xlsxPreview(path);
         rt.xlsx = sheets;
-        rt.xlsxBytes = new Uint8Array(await pptxSpikeApi.read(path));
-        rt.fileHash = await sha256Hex(rt.xlsxBytes);
+        rt.xlsxBytes = bytes;
+        rt.fileHash = await sha256Hex(bytes);
         updateSession(id, { status: "ready", pageCount: sheets.length });
       } else {
-        // 先拿总页数，再分批渲染首批；剩余页由「加载更多 / 加载全部」按需拉取。
-        const total = await pptxSpikeApi.pdfPageCount(path);
+        // 先拿总页数（加密 PDF 弹窗索要口令），再分批渲染首批；
+        // 剩余页由「加载更多 / 加载全部」按需拉取。
+        const pdfInfo = await openPdfInfo(path);
+        const total = pdfInfo.total;
         const pages =
-          total > 0 ? await pptxSpikeApi.pdfRenderPages(path, 0, PDF_PAGE_BATCH) : [];
+          total > 0
+            ? await fetchPdfPages(path, 0, PDF_PAGE_BATCH, pdfInfo.password)
+            : [];
+        rt.pdfPassword = pdfInfo.password;
         rt.pdf = pages;
         rt.pdfTotal = total;
         setActiveSlide(0);
@@ -568,6 +786,8 @@ export default function OfficeWorkspacePage() {
       console.error("[office] 打开文档失败", path, error);
       updateSession(id, { status: "error", error: text });
       rt.client.terminate();
+      revokePdfPages(rt.pdf);
+      rt.pdf = [];
       message.error(text);
     } finally {
       setOpening(false);
@@ -631,7 +851,8 @@ export default function OfficeWorkspacePage() {
   ): Promise<boolean> {
     if (!rt.fileHash) return true;
     try {
-      const current = new Uint8Array(await pptxSpikeApi.read(meta.path));
+      // 必须回源读磁盘，不能用缓存，否则无法发现外部修改
+      const current = await officeFileBytesCache.loadFresh(meta.path);
       if ((await sha256Hex(current)) === rt.fileHash) return true;
     } catch {
       return true;
@@ -654,8 +875,12 @@ export default function OfficeWorkspacePage() {
       const meta = useOfficeStore.getState().sessions.find((item) => item.id === id);
       const rt = runtimesRef.current.get(id);
       if (!meta || !rt || !isEditableFormat(meta.format)) return false;
-      if (meta.readOnly) {
-        message.warning("该文件位于只读挂载点，无法保存回原文件");
+      if (isLockedSession(meta)) {
+        message.warning(
+          meta.readOnly
+            ? "该文件位于只读挂载点，无法保存回原文件"
+            : "当前为预览模式，请先点击“开始编辑”",
+        );
         return false;
       }
 
@@ -680,6 +905,7 @@ export default function OfficeWorkspacePage() {
       try {
         const bytes = await rt.client.save();
         await pptxSpikeApi.write(target, bytes);
+        officeFileBytesCache.invalidate(target);
         // 挂载内的文件立刻重抽索引，避免搜索 / RAG 在下一轮轮询前命中旧正文。
         void mountApi.refreshPath(target).catch(() => {});
         rt.fileHash = await sha256Hex(bytes);
@@ -703,7 +929,7 @@ export default function OfficeWorkspacePage() {
       const id = activeIdRef.current;
       const meta = useOfficeStore.getState().sessions.find((item) => item.id === id);
       const rt = id ? runtimesRef.current.get(id) : null;
-      if (!id || !meta || !rt || meta.format !== "docx" || meta.readOnly) return;
+      if (!id || !meta || !rt || meta.format !== "docx" || isLockedSession(meta)) return;
       setDocxBusy(true);
       try {
         const result = await rt.client.updateDocxText(blockIndex, text);
@@ -729,7 +955,7 @@ export default function OfficeWorkspacePage() {
       const id = activeIdRef.current;
       const meta = useOfficeStore.getState().sessions.find((item) => item.id === id);
       const rt = id ? runtimesRef.current.get(id) : null;
-      if (!id || !meta || !rt || meta.format !== "docx" || meta.readOnly) return;
+      if (!id || !meta || !rt || meta.format !== "docx" || isLockedSession(meta)) return;
       setDocxBusy(true);
       try {
         const result =
@@ -756,16 +982,17 @@ export default function OfficeWorkspacePage() {
     const rt = id ? runtimesRef.current.get(id) : null;
     const cell = xlsxCell.trim();
     const sheet = rt?.xlsx?.[sheetIndex]?.name;
-    if (!id || !meta || !rt || meta.format !== "xlsx" || meta.readOnly || !cell || !sheet) {
+    if (!id || !meta || !rt || meta.format !== "xlsx" || isLockedSession(meta) || !cell || !sheet) {
       return;
     }
     if (!(await confirmOverwriteIfChanged(rt, meta))) return;
     setXlsxBusy(true);
     try {
-      const before = rt.xlsxBytes ?? new Uint8Array(await pptxSpikeApi.read(meta.path));
+      const before = rt.xlsxBytes ?? (await officeFileBytesCache.load(meta.path));
       const next = await pptxSpikeApi.xlsxSetCell(meta.path, sheet, cell, xlsxValue);
+      officeFileBytesCache.invalidate(meta.path);
       rt.xlsx = next;
-      rt.xlsxBytes = new Uint8Array(await pptxSpikeApi.read(meta.path));
+      rt.xlsxBytes = await officeFileBytesCache.loadFresh(meta.path);
       rt.fileHash = await sha256Hex(rt.xlsxBytes);
       rt.xlsxUndo = pushCapped(rt.xlsxUndo, before);
       rt.xlsxRedo = [];
@@ -787,6 +1014,14 @@ export default function OfficeWorkspacePage() {
       const meta = useOfficeStore.getState().sessions.find((item) => item.id === id);
       const rt = id ? runtimesRef.current.get(id) : null;
       if (!id || !meta || !rt || meta.format !== "xlsx") return;
+      if (isLockedSession(meta)) {
+        message.warning(
+          meta.readOnly
+            ? "该文件位于只读挂载点，无法修改"
+            : "当前为预览模式，请先点击“开始编辑”",
+        );
+        return;
+      }
       const stack = action === "undo" ? rt.xlsxUndo : rt.xlsxRedo;
       if (stack.length === 0) {
         message.info(action === "undo" ? "没有可撤销的单元格写入" : "没有可重做的写入");
@@ -796,8 +1031,9 @@ export default function OfficeWorkspacePage() {
       setXlsxBusy(true);
       try {
         const target = stack[stack.length - 1]!;
-        const current = rt.xlsxBytes ?? new Uint8Array(await pptxSpikeApi.read(meta.path));
+        const current = rt.xlsxBytes ?? (await officeFileBytesCache.load(meta.path));
         await pptxSpikeApi.write(meta.path, target);
+        officeFileBytesCache.invalidate(meta.path);
         rt.fileHash = await sha256Hex(target);
         const sheets = await pptxSpikeApi.xlsxPreview(meta.path);
         rt.xlsx = sheets;
@@ -880,6 +1116,7 @@ export default function OfficeWorkspacePage() {
 
       const rt = runtimesRef.current.get(id);
       rt?.client.terminate();
+      revokePdfPages(rt?.pdf);
       runtimesRef.current.delete(id);
 
       // 关闭当前唯一会话且要离开工作台：先立起 leaving，避免 removeSession 到
@@ -978,6 +1215,7 @@ export default function OfficeWorkspacePage() {
       const isPptx = meta.format === "pptx";
       const isDocx = meta.format === "docx";
       const isXlsx = meta.format === "xlsx";
+      const locked = isLockedSession(meta);
 
       if (mod) {
         const key = event.key.toLowerCase();
@@ -999,6 +1237,7 @@ export default function OfficeWorkspacePage() {
           return;
         }
         if (!isPptx) return;
+        if (locked) return;
         if (event.shiftKey && key === "d") {
           event.preventDefault();
           void editor.duplicateSlide();
@@ -1036,6 +1275,7 @@ export default function OfficeWorkspacePage() {
 
       // 元素微移
       if (
+        !locked &&
         selected &&
         (event.key === "ArrowUp" ||
           event.key === "ArrowDown" ||
@@ -1069,6 +1309,110 @@ export default function OfficeWorkspacePage() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [docxHistory, editor, requestClose, saveSession, xlsxHistory]);
 
+  function requestEditMode(meta: OfficeSessionMeta) {
+    if (meta.readOnly || meta.editEnabled) return;
+    if (!(meta.format === "pptx" || meta.format === "docx" || meta.format === "xlsx")) {
+      return;
+    }
+    setEditChoice({ id: meta.id, name: meta.name, format: meta.format });
+  }
+
+  function startEditDirect() {
+    const choice = editChoice;
+    if (!choice) return;
+    updateSession(choice.id, { editEnabled: true });
+    setEditChoice(null);
+    message.success("已进入编辑模式，写回前会自动备份原文件");
+  }
+
+  async function startEditAsCopy() {
+    const choice = editChoice;
+    if (!choice) return;
+    const meta = useOfficeStore.getState().sessions.find((item) => item.id === choice.id);
+    setEditChoice(null);
+    if (!meta) return;
+    try {
+      const chosen = await saveDialog({
+        title: "另存为副本",
+        defaultPath: `${stripExtension(meta.name)}-副本.${FORMAT_EXTENSION[choice.format]}`,
+        filters: [
+          {
+            name: FORMAT_LABEL[choice.format],
+            extensions: [FORMAT_EXTENSION[choice.format]],
+          },
+        ],
+      });
+      if (!chosen) return;
+      const target = normalizeFsPath(chosen);
+      const bytes = await officeFileBytesCache.load(meta.path);
+      await pptxSpikeApi.write(target, bytes);
+      officeFileBytesCache.invalidate(target);
+      message.success("已创建副本，正在打开…");
+      await openDocument(target, false, undefined, true);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function openBackupHistory(meta: OfficeSessionMeta) {
+    if (!(meta.format === "pptx" || meta.format === "docx" || meta.format === "xlsx")) {
+      return;
+    }
+    setBackupModal({ id: meta.id, path: meta.path, name: meta.name });
+    setBackupList([]);
+    setBackupLoading(true);
+    try {
+      const list = await pptxSpikeApi.backupList(meta.path);
+      setBackupList(list);
+    } catch (error) {
+      message.error(
+        `读取备份失败: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      setBackupLoading(false);
+    }
+  }
+
+  async function restoreBackupEntry(entry: OfficeBackupInfo) {
+    const modal = backupModal;
+    if (!modal) return;
+    const meta = useOfficeStore.getState().sessions.find((item) => item.id === modal.id);
+    if (!meta) {
+      message.warning("对应会话已关闭");
+      setBackupModal(null);
+      return;
+    }
+    const confirmed = await new Promise<boolean>((resolve) => {
+      Modal.confirm({
+        title: "恢复备份",
+        content: `确定用该备份替换「${meta.name}」当前内容吗？恢复前会自动备份当前版本。${
+          meta.dirty ? "当前有未保存修改，将会丢失。" : ""
+        }`,
+        okText: "恢复",
+        cancelText: "取消",
+        okButtonProps: { danger: true },
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      });
+    });
+    if (!confirmed) return;
+    try {
+      await pptxSpikeApi.backupRestore(meta.path, entry.path);
+      officeFileBytesCache.invalidate(meta.path);
+      message.success("已恢复备份，正在重新载入…");
+      setBackupModal(null);
+      const keepEdit = !!meta.editEnabled;
+      const rt = runtimesRef.current.get(meta.id);
+      rt?.client.terminate();
+      revokePdfPages(rt?.pdf);
+      runtimesRef.current.delete(meta.id);
+      removeSession(meta.id);
+      await openDocument(meta.path, !!meta.readOnly, meta.noteId, keepEdit);
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   function externalOpen(meta: OfficeSessionMeta) {
     openPath(shellOpenablePath(meta.path)).catch((error) => {
       message.error(error instanceof Error ? error.message : String(error));
@@ -1081,9 +1425,20 @@ export default function OfficeWorkspacePage() {
     rt.pdfLoadingMore = true;
     bump();
     try {
-      const total = await pptxSpikeApi.pdfPageCount(meta.path);
+      let total: number;
+      let password = rt.pdfPassword;
+      try {
+        total = await pptxSpikeApi.pdfPageCount(meta.path, password);
+      } catch (err) {
+        if (!isPdfPasswordError(err)) throw err;
+        const info = await openPdfInfo(meta.path);
+        total = info.total;
+        password = info.password;
+        rt.pdfPassword = password;
+      }
       const pages =
-        total > 0 ? await pptxSpikeApi.pdfRenderPages(meta.path, 0, PDF_PAGE_BATCH) : [];
+        total > 0 ? await fetchPdfPages(meta.path, 0, PDF_PAGE_BATCH, password) : [];
+      revokePdfPages(rt.pdf);
       rt.pdf = pages;
       rt.pdfTotal = total;
       setActiveSlide(0);
@@ -1109,7 +1464,12 @@ export default function OfficeWorkspacePage() {
       return;
     }
     removeSession(activeMeta.id);
-    void openDocument(activeMeta.path, !!activeMeta.readOnly);
+    void openDocument(
+      activeMeta.path,
+      !!activeMeta.readOnly,
+      activeMeta.noteId,
+      !!activeMeta.editEnabled,
+    );
   }
 
   /** 追加加载 PDF 页；`all=true` 时按批拉完剩余全部页。 */
@@ -1127,14 +1487,24 @@ export default function OfficeWorkspacePage() {
       if (all) {
         let next = loaded;
         while (next < total) {
-          const batch = await pptxSpikeApi.pdfRenderPages(meta.path, next, PDF_PAGE_BATCH);
+          const batch = await fetchPdfPages(
+            meta.path,
+            next,
+            PDF_PAGE_BATCH,
+            rt.pdfPassword,
+          );
           if (batch.length === 0) break;
           rt.pdf = [...(rt.pdf ?? []), ...batch];
           next = rt.pdf.length;
           bump();
         }
       } else {
-        const batch = await pptxSpikeApi.pdfRenderPages(meta.path, loaded, PDF_PAGE_BATCH);
+        const batch = await fetchPdfPages(
+          meta.path,
+          loaded,
+          PDF_PAGE_BATCH,
+          rt.pdfPassword,
+        );
         rt.pdf = [...(rt.pdf ?? []), ...batch];
       }
     } catch (error) {
@@ -1163,6 +1533,51 @@ export default function OfficeWorkspacePage() {
       if (next === loaded) break;
       loaded = next;
     }
+  }
+
+  /** 搜索命中跳转：确保目标页已加载，再滚动到当前高亮字符。 */
+  async function jumpToPdfOccurrence(
+    meta: OfficeSessionMeta,
+    occurrence: { page: number; ordinal: number },
+  ) {
+    const rt = runtimesRef.current.get(meta.id);
+    if (!rt) return;
+    const seq = ++jumpSeqRef.current;
+    if (pdfViewMode === "single") {
+      await goToPdfPage(meta, occurrence.page - 1);
+    } else {
+      const targetIndex = occurrence.page - 1;
+      let guard = 0;
+      while (
+        (rt.pdf?.length ?? 0) <= targetIndex &&
+        (rt.pdf?.length ?? 0) < (rt.pdfTotal ?? 0) &&
+        guard < 200
+      ) {
+        const before = rt.pdf?.length ?? 0;
+        await loadPdfPages(meta, false);
+        if ((rt.pdf?.length ?? 0) === before) break;
+        guard += 1;
+      }
+    }
+    if (seq !== jumpSeqRef.current) return;
+    let tries = 0;
+    const tryScroll = () => {
+      if (seq !== jumpSeqRef.current) return;
+      const hitEl = document.querySelector<HTMLElement>('[data-pdf-hit="active"]');
+      if (hitEl) {
+        hitEl.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+        return;
+      }
+      if (tries < 25) {
+        tries += 1;
+        setTimeout(tryScroll, 40);
+        return;
+      }
+      document
+        .querySelector<HTMLElement>(`[data-pdf-page="${occurrence.page}"]`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    };
+    setTimeout(tryScroll, 30);
   }
 
   /** 单页模式：滚轮到底自动翻下一页，顶部向上滚翻上一页。 */
@@ -1251,7 +1666,12 @@ export default function OfficeWorkspacePage() {
     if (runtimesRef.current.has(activeMeta.id)) return;
     if (autoReopenRef.current.has(activeMeta.path)) return;
     autoReopenRef.current.add(activeMeta.path);
-    void openDocument(activeMeta.path, !!activeMeta.readOnly);
+    void openDocument(
+      activeMeta.path,
+      !!activeMeta.readOnly,
+      activeMeta.noteId,
+      !!activeMeta.editEnabled,
+    );
     // openDocument 每次渲染重建，这里只响应活跃会话/版本变化
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMeta?.id, activeMeta?.status, activeMeta?.format, version]);
@@ -1280,7 +1700,12 @@ export default function OfficeWorkspacePage() {
                     size="small"
                     type="primary"
                     onClick={() =>
-                      void openDocument(activeMeta.path, !!activeMeta.readOnly)
+                      void openDocument(
+                        activeMeta.path,
+                        !!activeMeta.readOnly,
+                        activeMeta.noteId,
+                        !!activeMeta.editEnabled,
+                      )
                     }
                   >
                     重试
@@ -1336,15 +1761,25 @@ export default function OfficeWorkspacePage() {
             </div>
           </OfficeSidePane>
           <div className="min-h-0 flex-1 overflow-auto p-4" style={{ background: token.colorBgLayout }}>
-            <div style={{ width: `${zoom}%`, margin: "0 auto" }}>
+            <div
+              style={{
+                width: `${zoom}%`,
+                margin: "0 auto",
+                pointerEvents: isLockedSession(activeMeta) ? "none" : undefined,
+              }}
+            >
               <EditorCanvas
                 scene={editor.scene.scene}
                 svg={editor.scene.svg}
                 selectedId={editor.selectedId}
                 busy={editor.busy}
                 onSelect={editor.select}
-                onCommitTransform={(node, box) => void editor.commitTransform(node, box)}
-                onCommitText={(node, text) => void editor.commitText(node, text)}
+                onCommitTransform={(node, box) => {
+                  if (!isLockedSession(activeMeta)) void editor.commitTransform(node, box);
+                }}
+                onCommitText={(node, text) => {
+                  if (!isLockedSession(activeMeta)) void editor.commitText(node, text);
+                }}
               />
             </div>
             <div className="mt-2 text-center text-[11px]" style={{ color: token.colorTextTertiary }}>
@@ -1353,7 +1788,7 @@ export default function OfficeWorkspacePage() {
           </div>
           <OfficePropertyPanel
             node={selectedNode}
-            disabled={editor.busy || !!activeMeta.readOnly}
+            disabled={editor.busy || isLockedSession(activeMeta)}
             onChange={(edit) => void editor.commitStyle(edit)}
             onTransform={(node, box) => void editor.commitTransform(node, box)}
             onRotation={(node, rotDeg) => void editor.commitRotation(node, rotDeg)}
@@ -1449,7 +1884,7 @@ export default function OfficeWorkspacePage() {
           <DocxPageView
             html={html}
             zoom={zoom}
-            busy={docxBusy || !!activeMeta.readOnly}
+            busy={docxBusy || isLockedSession(activeMeta)}
             blocks={runtime?.docxTextBlocks}
             onCommit={(blockIndex, text) => void handleDocxCommit(blockIndex, text)}
           />
@@ -1533,7 +1968,7 @@ export default function OfficeWorkspacePage() {
               style={{ width: 110 }}
               placeholder="单元格 A1"
               value={xlsxCell}
-              disabled={!!activeMeta.readOnly}
+              disabled={isLockedSession(activeMeta)}
               onChange={(event) => setXlsxCell(event.target.value)}
             />
             <Input
@@ -1542,7 +1977,7 @@ export default function OfficeWorkspacePage() {
               style={{ width: 220 }}
               placeholder="新值"
               value={xlsxValue}
-              disabled={!!activeMeta.readOnly}
+              disabled={isLockedSession(activeMeta)}
               onChange={(event) => setXlsxValue(event.target.value)}
               onPressEnter={() => void handleXlsxCell()}
             />
@@ -1550,7 +1985,7 @@ export default function OfficeWorkspacePage() {
               type="primary"
               size="small"
               loading={xlsxBusy}
-              disabled={!!activeMeta.readOnly || !xlsxCell.trim()}
+              disabled={isLockedSession(activeMeta) || !xlsxCell.trim()}
               onClick={() => void handleXlsxCell()}
             >
               写入单元格
@@ -1833,21 +2268,19 @@ export default function OfficeWorkspacePage() {
     // 像素宽度：>100% 时整页变宽并可横向滚动；百分比宽度在 flex 容器里会被压回 100%
     const pdfPageWidth = Math.max(120, Math.round((pdfBaseWidth * zoom) / 100));
     const maxWidth = zoom > 100 ? undefined : pdfViewMode === "multi" ? 1600 : 1200;
-    const pageCard = (page: PdfPagePreview) => (
-      <div
+    const activeOccurrence = pdfActiveOccurrence;
+    const totalHits = pdfOccurrences.length;
+    const pageCard = (page: PdfPageData) => (
+      <PdfPageCard
         key={page.page}
-        data-pdf-page={page.page}
-        className="rounded bg-white p-2 shadow-sm"
-      >
-        <img
-          src={`data:image/png;base64,${page.png_base64}`}
-          alt={`第 ${page.page} 页`}
-          className="w-full rounded border"
-        />
-        <div className="pt-1 text-center text-[11px] text-gray-500">
-          第 {page.page} 页
-        </div>
-      </div>
+        page={page}
+        query={pdfQuery}
+        activeOrdinal={
+          activeOccurrence && activeOccurrence.page === page.page
+            ? activeOccurrence.ordinal
+            : null
+        }
+      />
     );
 
     return (
@@ -1887,6 +2320,51 @@ export default function OfficeWorkspacePage() {
               </Button>
             </div>
           )}
+          <div className="flex items-center gap-1">
+            <Input
+              size="small"
+              allowClear
+              placeholder="搜索 PDF 全文"
+              title="在当前 PDF 所有页面中搜索（未加载页会自动加载）"
+              value={pdfQuery}
+              onChange={(event) => setPdfQuery(event.target.value)}
+              onPressEnter={() => {
+                if (totalHits > 0) {
+                  setPdfHitIndex((index) => (index + 1) % totalHits);
+                }
+              }}
+              style={{ width: 160 }}
+            />
+            <Button
+              size="small"
+              disabled={totalHits === 0}
+              onClick={() =>
+                setPdfHitIndex((index) =>
+                  (index - 1 + totalHits) % totalHits,
+                )
+              }
+            >
+              上一个
+            </Button>
+            <span className="min-w-[52px] text-center text-xs tabular-nums">
+              {pdfQuery.trim()
+                ? pdfSearching
+                  ? "搜索中…"
+                  : totalHits > 0
+                    ? `${pdfHitIndex + 1} / ${totalHits}`
+                    : "0 命中"
+                : ""}
+            </span>
+            <Button
+              size="small"
+              disabled={totalHits === 0}
+              onClick={() =>
+                setPdfHitIndex((index) => (index + 1) % totalHits)
+              }
+            >
+              下一个
+            </Button>
+          </div>
           <div className="flex-1" />
           <span className="text-xs" style={{ color: token.colorTextTertiary }}>
             {total === 0
@@ -2020,6 +2498,9 @@ export default function OfficeWorkspacePage() {
           else void editor.redo();
         }}
         onExternal={() => activeMeta && externalOpen(activeMeta)}
+        locked={isLockedSession(activeMeta)}
+        onStartEdit={() => activeMeta && requestEditMode(activeMeta)}
+        onShowBackups={() => activeMeta && void openBackupHistory(activeMeta)}
         noteId={activeMeta?.noteId}
         onOpenMindMap={() => {
           if (activeMeta?.noteId != null) {
@@ -2043,10 +2524,19 @@ export default function OfficeWorkspacePage() {
           pageCount={activeMeta.pageCount ?? runtime?.slides.length ?? 1}
           activeSlide={activeSlide}
           busy={editor.busy}
-          onInsert={() => void editor.insertSlide()}
-          onDuplicate={() => void editor.duplicateSlide()}
-          onDelete={() => void editor.deleteSlide()}
-          onMove={(to) => void editor.moveSlide(to)}
+          locked={isLockedSession(activeMeta)}
+          onInsert={() => {
+            if (!isLockedSession(activeMeta)) void editor.insertSlide();
+          }}
+          onDuplicate={() => {
+            if (!isLockedSession(activeMeta)) void editor.duplicateSlide();
+          }}
+          onDelete={() => {
+            if (!isLockedSession(activeMeta)) void editor.deleteSlide();
+          }}
+          onMove={(to) => {
+            if (!isLockedSession(activeMeta)) void editor.moveSlide(to);
+          }}
           onExportPng={() => void exportSlide("png")}
           onExportSvg={() => void exportSlide("svg")}
         />
@@ -2091,6 +2581,105 @@ export default function OfficeWorkspacePage() {
           />
         </>
       )}
+
+      {/* 加密 PDF 口令输入 */}
+      <Modal
+        open={!!pdfPasswordPrompt}
+        title="PDF 需要密码"
+        okText="解锁"
+        cancelText="取消"
+        onOk={() => closePdfPrompt(pdfPasswordValue)}
+        onCancel={() => closePdfPrompt(null)}
+        destroyOnHidden
+      >
+        <div className="space-y-2">
+          <div className="text-xs" style={{ color: token.colorTextSecondary }}>
+            {pdfPasswordPrompt?.message}
+          </div>
+          <Input.Password
+            autoFocus
+            value={pdfPasswordValue}
+            placeholder="请输入 PDF 打开密码"
+            onChange={(event) => setPdfPasswordValue(event.target.value)}
+            onPressEnter={() => closePdfPrompt(pdfPasswordValue)}
+          />
+        </div>
+      </Modal>
+
+      {/* 备份历史 */}
+      <Modal
+        open={!!backupModal}
+        title={`备份历史${backupModal ? ` - ${backupModal.name}` : ""}`}
+        footer={null}
+        onCancel={() => setBackupModal(null)}
+        destroyOnHidden
+        width={520}
+      >
+        {backupLoading ? (
+          <div className="flex justify-center py-8">
+            <Spin tip="正在读取备份…" />
+          </div>
+        ) : backupList.length === 0 ? (
+          <Alert
+            type="info"
+            showIcon
+            message="暂无备份"
+            description="首次保存修改前会自动保留一份原文件备份。"
+          />
+        ) : (
+          <List
+            size="small"
+            dataSource={backupList}
+            renderItem={(item) => (
+              <List.Item
+                actions={[
+                  <Button
+                    key="restore"
+                    size="small"
+                    danger
+                    onClick={() => void restoreBackupEntry(item)}
+                  >
+                    恢复
+                  </Button>,
+                ]}
+              >
+                <List.Item.Meta
+                  title={new Date(item.timestampMs).toLocaleString()}
+                  description={`${(item.size / 1024).toFixed(1)} KB`}
+                />
+              </List.Item>
+            )}
+          />
+        )}
+      </Modal>
+
+      {/* 开始编辑：直接编辑原文件 / 另存副本并编辑 */}
+      <Modal
+        open={!!editChoice}
+        title="进入编辑模式"
+        onCancel={() => setEditChoice(null)}
+        destroyOnHidden
+        footer={
+          <Space>
+            <Button onClick={() => setEditChoice(null)}>取消</Button>
+            <Button onClick={() => void startEditAsCopy()}>
+              另存为副本并编辑
+            </Button>
+            <Button type="primary" onClick={startEditDirect}>
+              直接编辑原文件
+            </Button>
+          </Space>
+        }
+      >
+        <div className="space-y-2 text-sm">
+          <div>
+            「{editChoice?.name}」当前为只读预览。选择进入编辑模式的方式：
+          </div>
+          <div className="text-xs" style={{ color: token.colorTextSecondary }}>
+            直接编辑原文件会在写回前自动备份当前版本；另存为副本不会改动原文件。
+          </div>
+        </div>
+      </Modal>
 
       <SaveGuardDialog
         open={!!closing}

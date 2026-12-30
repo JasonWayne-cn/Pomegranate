@@ -91,11 +91,43 @@ export interface XlsxSheetPreview {
   style_indexes?: (number | null)[][];
 }
 
-export interface PdfPagePreview {
+export interface PdfPageChar {
+  c: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface PdfPageMeta {
   page: number;
   width: number;
   height: number;
+  /** 页面原始尺寸（PDF 点） */
+  page_width: number;
+  page_height: number;
+  /** 文本层字符外框（页面点坐标，原点左上） */
+  chars: PdfPageChar[];
+}
+
+export interface PdfPagePreview extends PdfPageMeta {
   png_base64: string;
+}
+
+/** 前端渲染用的 PDF 页：元数据 + Blob URL（二进制 PNG 传输） */
+export interface PdfPageData extends PdfPageMeta {
+  png_url: string;
+}
+
+export interface PdfSearchPageHit {
+  page: number;
+  count: number;
+}
+
+export interface OfficeBackupInfo {
+  path: string;
+  timestampMs: number;
+  size: number;
 }
 
 export const pptxSpikeApi = {
@@ -134,16 +166,74 @@ export const pptxSpikeApi = {
   xlsxPreview: (path: string): Promise<XlsxSheetPreview[]> =>
     invoke<XlsxSheetPreview[]>("office_xlsx_preview", { path }),
 
-  pdfPreview: (path: string, maxPages = 3): Promise<PdfPagePreview[]> =>
-    invoke<PdfPagePreview[]>("office_pdf_preview", { path, maxPages }),
+  pdfPreview: (path: string, maxPages = 3, password?: string): Promise<PdfPagePreview[]> =>
+    invoke<PdfPagePreview[]>("office_pdf_preview", {
+      path,
+      maxPages,
+      password: password ?? null,
+    }),
 
   /** PDF 总页数（分批加载用）。 */
-  pdfPageCount: (path: string): Promise<number> =>
-    invoke<number>("office_pdf_page_count", { path }),
+  pdfPageCount: (path: string, password?: string): Promise<number> =>
+    invoke<number>("office_pdf_page_count", { path, password: password ?? null }),
 
   /** 按页范围渲染（start 从 0 开始；后端单次最多 24 页）。 */
-  pdfRenderPages: (path: string, start: number, count: number): Promise<PdfPagePreview[]> =>
-    invoke<PdfPagePreview[]>("office_pdf_render_pages", { path, start, count }),
+  pdfRenderPages: (
+    path: string,
+    start: number,
+    count: number,
+    password?: string,
+  ): Promise<PdfPagePreview[]> =>
+    invoke<PdfPagePreview[]>("office_pdf_render_pages", {
+      path,
+      start,
+      count,
+      password: password ?? null,
+    }),
+
+  /** 按范围读取页元数据（文本层字符，不含位图）。 */
+  pdfPagesMeta: (
+    path: string,
+    start: number,
+    count: number,
+    password?: string,
+  ): Promise<PdfPageMeta[]> =>
+    invoke<PdfPageMeta[]>("office_pdf_pages_meta", {
+      path,
+      start,
+      count,
+      password: password ?? null,
+    }),
+
+  /** 渲染单页并返回原始 PNG 字节（二进制 IPC）。 */
+  pdfRenderPage: (path: string, page: number, password?: string): Promise<ArrayBuffer> =>
+    invoke<ArrayBuffer>("office_pdf_render_page", {
+      path,
+      page,
+      password: password ?? null,
+    }),
+
+  /** PDF 全文搜索：返回每页命中数量。 */
+  pdfSearch: (
+    path: string,
+    query: string,
+    limit?: number,
+    password?: string,
+  ): Promise<PdfSearchPageHit[]> =>
+    invoke<PdfSearchPageHit[]>("office_pdf_search", {
+      path,
+      query,
+      limit: limit ?? null,
+      password: password ?? null,
+    }),
+
+  /** 列出某个 Office 文件的自动备份（最新在前）。 */
+  backupList: (path: string): Promise<OfficeBackupInfo[]> =>
+    invoke<OfficeBackupInfo[]>("office_backup_list", { path }),
+
+  /** 用指定备份恢复原文件（恢复前自动留底当前版本）。 */
+  backupRestore: (path: string, backupPath: string): Promise<void> =>
+    invoke<void>("office_backup_restore", { path, backupPath }),
 
   xlsxSetCell: (path: string, sheet: string, cell: string, value: string) =>
     invoke<XlsxSheetPreview[]>("office_xlsx_set_cell", { path, sheet, cell, value }),

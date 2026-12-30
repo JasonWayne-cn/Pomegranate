@@ -20,6 +20,9 @@ use crate::services::pdf::with_pdfium;
 
 const MAX_XLSX_SHEETS: usize = 12;
 const MAX_PDF_PAGES: u32 = 5;
+const MAX_PDF_BYTES: u64 = 512 * 1024 * 1024;
+/// 单页文本层字符数上限，避免极端页面把 IPC 载荷与 DOM 节点数撑爆。
+const MAX_PDF_TEXT_CHARS: usize = 8000;
 const PDF_RENDER_WIDTH: i32 = 1200;
 
 fn is_false(b: &bool) -> bool {
@@ -146,6 +149,7 @@ pub struct XlsxSheetPreview {
 }
 
 pub fn xlsx_preview(path: &str) -> Result<Vec<XlsxSheetPreview>, AppError> {
+    crate::services::zip_guard::check_zip_file(std::path::Path::new(path))?;
     // 优先用 umya-spreadsheet 读取：它能拿到单元格的「数字格式」（百分比 / 小数位 / 千分位 / 日期），
     // 预览才能像 Excel 一样显示 2.59% 而不是 0.0258872867534754。
     // xls / ods 等 umya 不支持的格式，回落到 calamine（无格式，但值正确）。
@@ -1123,6 +1127,7 @@ fn valid_cell_ref(cell: &str) -> bool {
 
 /// 修改一个单元格并原子写回 xlsx；返回更新后的预览由命令层调用 `xlsx_preview`。
 pub fn xlsx_set_cell(path: &str, sheet: &str, cell: &str, value: &str) -> Result<(), AppError> {
+    crate::services::zip_guard::check_zip_file(std::path::Path::new(path))?;
     if !valid_cell_ref(cell) {
         return Err(AppError::InvalidInput(format!("无效的单元格地址: {cell}")));
     }
@@ -1150,11 +1155,102 @@ pub fn xlsx_set_cell(path: &str, sheet: &str, cell: &str, value: &str) -> Result
 }
 
 #[derive(Debug, Serialize)]
+pub struct PdfPageChar {
+    /// 单个字符（多字节字符以字符串传递）
+    pub c: String,
+    /// 页面坐标系（点，原点在页面左上角）下的字符外框
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct PdfPagePreview {
     pub page: u32,
     pub width: u32,
     pub height: u32,
     pub png_base64: String,
+    /// 页面原始尺寸（PDF 点），前端按容器宽度计算文本层缩放比例
+    pub page_width: f32,
+    pub page_height: f32,
+    /// 文本层字符外框（按页面点坐标）；旧前端可忽略
+    pub chars: Vec<PdfPageChar>,
+}
+
+/// 不含位图的页元数据（二进制页图传输链路使用）。
+#[derive(Debug, Serialize)]
+pub struct PdfPageMeta {
+    pub page: u32,
+    pub width: u32,
+    pub height: u32,
+    pub page_width: f32,
+    pub page_height: f32,
+    pub chars: Vec<PdfPageChar>,
+}
+
+/// 单页搜索命中统计（页码 1-based）。
+#[derive(Debug, Serialize)]
+pub struct PdfSearchPageHit {
+    pub page: u32,
+    pub count: u32,
+}
+
+fn check_pdf_size(path: &str) -> Result<(), AppError> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_PDF_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "PDF 文件过大（{} MB），上限 {} MB",
+            meta.len() / 1024 / 1024,
+            MAX_PDF_BYTES / 1024 / 1024
+        )));
+    }
+    Ok(())
+}
+
+fn collect_pdf_text_chars(
+    page: &pdfium_render::prelude::PdfPage<'_>,
+    page_width: f32,
+    page_height: f32,
+) -> Vec<PdfPageChar> {
+    if page_width <= 0.0 || page_height <= 0.0 {
+        return Vec::new();
+    }
+    let Ok(text) = page.text() else {
+        return Vec::new();
+    };
+    let mut chars = Vec::new();
+    for ch in text.chars().iter() {
+        let Some(c) = char::from_u32(ch.unicode_value()) else {
+            continue;
+        };
+        if c.is_control() {
+            continue;
+        }
+        let Ok(rect) = ch.loose_bounds() else {
+            continue;
+        };
+        let left = rect.left().value;
+        let right = rect.right().value;
+        let top = rect.top().value;
+        let bottom = rect.bottom().value;
+        let w = right - left;
+        let h = top - bottom;
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        chars.push(PdfPageChar {
+            c: c.to_string(),
+            x: left,
+            y: page_height - top,
+            w,
+            h,
+        });
+        if chars.len() >= MAX_PDF_TEXT_CHARS {
+            break;
+        }
+    }
+    chars
 }
 
 /// 单页 PNG 渲染（页码从 0 开始）。
@@ -1166,6 +1262,8 @@ fn render_pdf_page(
         .pages()
         .get(index as u16)
         .map_err(|e| format!("读取第 {} 页失败: {e}", index + 1))?;
+    let page_width = page.width().value;
+    let page_height = page.height().value;
     let config = pdfium_render::prelude::PdfRenderConfig::new()
         .set_target_width(PDF_RENDER_WIDTH);
     let image = page
@@ -1177,19 +1275,28 @@ fn render_pdf_page(
     image
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("编码第 {} 页失败: {e}", index + 1))?;
+    let chars = collect_pdf_text_chars(&page, page_width, page_height);
     Ok(PdfPagePreview {
         page: index + 1,
         width,
         height,
         png_base64: STANDARD.encode(png),
+        page_width,
+        page_height,
+        chars,
     })
 }
 
 /// PDF 总页数（前端据此决定加载多少批）。
 pub fn pdf_page_count(path: &str) -> Result<u32, AppError> {
+    pdf_page_count_pw(path, None)
+}
+
+pub fn pdf_page_count_pw(path: &str, password: Option<&str>) -> Result<u32, AppError> {
+    check_pdf_size(path)?;
     with_pdfium(|pdfium| {
         let document = pdfium
-            .load_pdf_from_file(path, None)
+            .load_pdf_from_file(path, password)
             .map_err(|e| format!("打开 PDF 失败: {e}"))?;
         Ok(document.pages().len() as u32)
     })
@@ -1202,10 +1309,20 @@ pub fn pdf_render_pages(
     start: u32,
     count: u32,
 ) -> Result<Vec<PdfPagePreview>, AppError> {
+    pdf_render_pages_pw(path, start, count, None)
+}
+
+pub fn pdf_render_pages_pw(
+    path: &str,
+    start: u32,
+    count: u32,
+    password: Option<&str>,
+) -> Result<Vec<PdfPagePreview>, AppError> {
+    check_pdf_size(path)?;
     let count = count.clamp(1, 24);
     with_pdfium(|pdfium| {
         let document = pdfium
-            .load_pdf_from_file(path, None)
+            .load_pdf_from_file(path, password)
             .map_err(|e| format!("打开 PDF 失败: {e}"))?;
         let total = document.pages().len() as u32;
         if total == 0 || start >= total {
@@ -1220,15 +1337,164 @@ pub fn pdf_render_pages(
 }
 
 pub fn pdf_preview(path: &str, max_pages: Option<u32>) -> Result<Vec<PdfPagePreview>, AppError> {
+    pdf_preview_pw(path, max_pages, None)
+}
+
+pub fn pdf_preview_pw(
+    path: &str,
+    max_pages: Option<u32>,
+    password: Option<&str>,
+) -> Result<Vec<PdfPagePreview>, AppError> {
+    check_pdf_size(path)?;
     let limit = max_pages.unwrap_or(MAX_PDF_PAGES).clamp(1, MAX_PDF_PAGES);
     with_pdfium(|pdfium| {
         let document = pdfium
-            .load_pdf_from_file(path, None)
+            .load_pdf_from_file(path, password)
             .map_err(|e| format!("打开 PDF 失败: {e}"))?;
         let total = document.pages().len() as u32;
         (0..total.min(limit))
             .map(|index| render_pdf_page(&document, index))
             .collect()
+    })
+    .map_err(AppError::Custom)
+}
+
+fn pdf_page_meta(
+    page: &pdfium_render::prelude::PdfPage<'_>,
+    index: u32,
+) -> Result<PdfPageMeta, String> {
+    let page_width = page.width().value;
+    let page_height = page.height().value;
+    let height = if page_width > 0.0 && page_height > 0.0 {
+        (PDF_RENDER_WIDTH as f32 * page_height / page_width).round() as u32
+    } else {
+        PDF_RENDER_WIDTH as u32
+    };
+    let chars = collect_pdf_text_chars(page, page_width, page_height);
+    Ok(PdfPageMeta {
+        page: index + 1,
+        width: PDF_RENDER_WIDTH as u32,
+        height: height.max(1),
+        page_width,
+        page_height,
+        chars,
+    })
+}
+
+/// 按范围读取页元数据（文本层字符），不渲染位图。
+pub fn pdf_pages_meta(
+    path: &str,
+    start: u32,
+    count: u32,
+    password: Option<&str>,
+) -> Result<Vec<PdfPageMeta>, AppError> {
+    check_pdf_size(path)?;
+    let count = count.clamp(1, 24);
+    with_pdfium(|pdfium| {
+        let document = pdfium
+            .load_pdf_from_file(path, password)
+            .map_err(|e| format!("打开 PDF 失败: {e}"))?;
+        let total = document.pages().len() as u32;
+        if total == 0 || start >= total {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(count).min(total);
+        (start..end)
+            .map(|index| {
+                let page = document
+                    .pages()
+                    .get(index as u16)
+                    .map_err(|e| format!("读取第 {} 页失败: {e}", index + 1))?;
+                pdf_page_meta(&page, index)
+            })
+            .collect()
+    })
+    .map_err(AppError::Custom)
+}
+
+/// 渲染单页并返回原始 PNG 字节（二进制 IPC，避免 base64 膨胀）。
+pub fn pdf_render_page_png(
+    path: &str,
+    page_index: u32,
+    password: Option<&str>,
+) -> Result<Vec<u8>, AppError> {
+    check_pdf_size(path)?;
+    with_pdfium(|pdfium| {
+        let document = pdfium
+            .load_pdf_from_file(path, password)
+            .map_err(|e| format!("打开 PDF 失败: {e}"))?;
+        let page = document
+            .pages()
+            .get(page_index as u16)
+            .map_err(|e| format!("读取第 {} 页失败: {e}", page_index + 1))?;
+        let config = pdfium_render::prelude::PdfRenderConfig::new()
+            .set_target_width(PDF_RENDER_WIDTH);
+        let image = page
+            .render_with_config(&config)
+            .map_err(|e| format!("渲染第 {} 页失败: {e}", page_index + 1))?
+            .as_image();
+        let mut png = Vec::new();
+        image
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("编码第 {} 页失败: {e}", page_index + 1))?;
+        Ok(png)
+    })
+    .map_err(AppError::Custom)
+}
+
+/// 全文搜索：返回有命中的页及每页命中数（页码 1-based）。
+pub fn pdf_search(
+    path: &str,
+    query: &str,
+    limit: Option<u32>,
+    password: Option<&str>,
+) -> Result<Vec<PdfSearchPageHit>, AppError> {
+    check_pdf_size(path)?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let limit = limit.unwrap_or(500).clamp(1, 2000) as usize;
+    with_pdfium(|pdfium| {
+        let document = pdfium
+            .load_pdf_from_file(path, password)
+            .map_err(|e| format!("打开 PDF 失败: {e}"))?;
+        let total = document.pages().len() as u32;
+        let mut hits = Vec::new();
+        let mut found = 0usize;
+        for index in 0..total {
+            let page = document
+                .pages()
+                .get(index as u16)
+                .map_err(|e| format!("读取第 {} 页失败: {e}", index + 1))?;
+            let Ok(text) = page.text() else {
+                continue;
+            };
+            let Ok(search) = text.search(
+                query,
+                &pdfium_render::prelude::PdfSearchOptions::new(),
+            ) else {
+                continue;
+            };
+            let mut count = 0u32;
+            for _ in search.iter(pdfium_render::prelude::PdfSearchDirection::SearchForward) {
+                count = count.saturating_add(1);
+                found += 1;
+                if found >= limit {
+                    break;
+                }
+            }
+            if count > 0 {
+                hits.push(PdfSearchPageHit {
+                    page: index + 1,
+                    count,
+                });
+            }
+            if found >= limit {
+                break;
+            }
+        }
+        Ok(hits)
     })
     .map_err(AppError::Custom)
 }
