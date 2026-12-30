@@ -840,10 +840,7 @@ function DesktopHomePage() {
 
   /** 随笔「加入文档」：有选中文档则确认追加，否则确认新建文档 */
   const handleQuickAddToDoc = useCallback(() => {
-    if (!quickNote.trim() && quickImages.length === 0) {
-      message.warning("请先输入随笔内容");
-      return;
-    }
+    if (!quickNote.trim() && quickImages.length === 0) return;
     const target = selectedDoc;
     Modal.confirm({
       title: target ? `是否将随笔加入《${target.title}》？` : "是否创建新文档？",
@@ -1294,6 +1291,7 @@ function DesktopHomePage() {
           type={dailyEnabled ? "default" : "primary"}
           icon={<FilePenLine size={14} />}
           loading={quickNoteSaving}
+          disabled={!quickHasContent}
           onClick={handleQuickAddToDoc}
           title={
             selectedDoc
@@ -1535,7 +1533,6 @@ function DesktopHomePage() {
                   <Radio
                     className="kb-hm-note-radio"
                     checked={isSelected}
-                    onClick={(e) => e.stopPropagation()}
                     onChange={() => {}}
                   />
                 </span>
