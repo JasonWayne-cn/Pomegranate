@@ -103,7 +103,6 @@ const ROUTE_TO_VIEW: Array<[string, ActiveView]> = [
   ["/daily", "daily"],
   ["/tags", "tags"],
   ["/tasks", "tasks"],
-  ["/cards", "cards"],
   ["/ai", "ai"],
   ["/research", "research"],
   ["/prompts", "prompts"],

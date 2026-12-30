@@ -52,8 +52,8 @@ describe("useHomeAiPromptsStore", () => {
     const m = await freshModule();
     expect(m.useHomeAiPromptsStore.getState().suggestions.map((s) => s.label)).toEqual([
       "总结我这周写的内容",
-      "最近有哪些没写完的笔记",
-      "找出没有链接的孤立笔记",
+      "最近有哪些没写完的文档",
+      "找出没有链接的孤立文档",
     ]);
   });
 

@@ -6,6 +6,7 @@ import {
   Button,
   Modal,
   Popover,
+  Radio,
   Segmented,
   App as AntdApp,
   theme as antdTheme,
@@ -32,7 +33,7 @@ import {
   PenTool,
   Eye,
   EyeOff,
-  FilePlus2,
+  FilePenLine,
   Plus,
   X,
   RotateCcw,
@@ -309,6 +310,8 @@ function DesktopHomePage() {
   const [quickTodoSaving, setQuickTodoSaving] = useState(false);
   /** 笔记卡当前看哪个标签 */
   const [noteTab, setNoteTab] = useState<"recent" | "pinned">("recent");
+  /** 文档卡单选中的文档：随笔「加入文档」时若有选中则追加到该文档 */
+  const [selectedDoc, setSelectedDoc] = useState<{ id: number; title: string } | null>(null);
   /** 待办卡当前看哪个分组；null = 还没手动选过 */
   const [todoTab, setTodoTab] = useState<TodoTab | null>(null);
   /** 热力图点开的那天 */
@@ -772,6 +775,42 @@ function DesktopHomePage() {
     }
   }, [quickNote, quickImages.length, quickMode, message, loadDashboard, saveQuickImagesTo, clearQuickImages]);
 
+  // ─── 随手记：追加到选中文档末尾（带时间戳） ────────────
+  const handleQuickAppendToDoc = useCallback(
+    async (doc: { id: number; title: string }) => {
+      const text = quickNote.trim();
+      if (!text && quickImages.length === 0) return;
+      setQuickNoteSaving(true);
+      try {
+        const note = await noteApi.get(doc.id);
+        if (note.is_encrypted) {
+          message.error("该文档已加密，暂不支持追加");
+          return;
+        }
+        const now = new Date();
+        const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+        const appendBlock =
+          `<p><strong>[${hhmm}]</strong>${text ? " " + escapeHtml(text).replace(/\n/g, "<br>") : ""}</p>` +
+          (await saveQuickImagesTo(note.id));
+        await noteApi.update(note.id, {
+          title: note.title,
+          content: (note.content || "") + appendBlock,
+          folder_id: note.folder_id,
+        });
+        message.success(`已加入文档「${note.title}」`);
+        setQuickNote("");
+        clearQuickImages();
+        loadDashboard();
+        useAppStore.getState().bumpNotesRefresh();
+      } catch (e) {
+        message.error(`保存失败: ${e}`);
+      } finally {
+        setQuickNoteSaving(false);
+      }
+    },
+    [quickNote, quickImages.length, message, loadDashboard, saveQuickImagesTo, clearQuickImages],
+  );
+
   // ─── 随手记：存为新笔记（第一行当标题） ─────────────
   const handleQuickSaveAsNote = useCallback(async () => {
     const text = quickNote.trim();
@@ -787,7 +826,7 @@ function DesktopHomePage() {
         const imagesHtml = await saveQuickImagesTo(note.id);
         await noteApi.update(note.id, { title, content: content + imagesHtml, folder_id: null });
       }
-      message.success(`已存为新笔记「${title}」`);
+      message.success(`已加入文档「${title}」`);
       setQuickNote("");
       clearQuickImages();
       loadDashboard();
@@ -798,6 +837,21 @@ function DesktopHomePage() {
       setQuickNoteSaving(false);
     }
   }, [quickNote, quickImages.length, message, loadDashboard, saveQuickImagesTo, clearQuickImages]);
+
+  /** 随笔「加入文档」：有选中文档则确认追加，否则确认新建文档 */
+  const handleQuickAddToDoc = useCallback(() => {
+    if (!quickNote.trim() && quickImages.length === 0) return;
+    const target = selectedDoc;
+    Modal.confirm({
+      title: target ? `是否将随笔加入《${target.title}》？` : "是否创建新文档？",
+      okText: target ? "加入" : "创建",
+      cancelText: "取消",
+      onOk: async () => {
+        if (target) await handleQuickAppendToDoc(target);
+        else await handleQuickSaveAsNote();
+      },
+    });
+  }, [quickNote, quickImages.length, selectedDoc, handleQuickAppendToDoc, handleQuickSaveAsNote]);
 
   // ─── 待办卡顶部快速添加：默认今天到期 ───────────────
   const handleQuickAddTodo = useCallback(async () => {
@@ -1168,7 +1222,7 @@ function DesktopHomePage() {
         rows={2}
         placeholder={
           dailyEnabled
-            ? "事情可先记为今日任务，冒出来的想法先记到日记……"
+            ? "事情可先记录为今日任务，冒出来的想法随时记录到日记或文件……"
             : "想到什么先记下来…"
         }
         value={quickNote}
@@ -1222,7 +1276,7 @@ function DesktopHomePage() {
             setQuickNote((prev) => (prev ? `${prev}\n${text}` : text))
           }
         />
-        {dailyEnabled ? (
+        {dailyEnabled && (
           <Segmented
             size="small"
             value={quickMode}
@@ -1232,18 +1286,21 @@ function DesktopHomePage() {
               { label: "随笔", value: "note" },
             ]}
           />
-        ) : (
-          <Button
-            type="primary"
-            icon={<FilePlus2 size={14} />}
-            loading={quickNoteSaving}
-            disabled={!quickHasContent}
-            onClick={handleQuickSaveAsNote}
-            title="单独建一篇笔记，第一行作标题"
-          >
-            存为新笔记
-          </Button>
         )}
+        <Button
+          type={dailyEnabled ? "default" : "primary"}
+          icon={<FilePenLine size={14} />}
+          loading={quickNoteSaving}
+          disabled={!quickHasContent}
+          onClick={handleQuickAddToDoc}
+          title={
+            selectedDoc
+              ? `追加到选中文档《${selectedDoc.title}》`
+              : "单独建一篇文档，第一行作标题"
+          }
+        >
+          选择&amp;加入文档
+        </Button>
         {dailyEnabled && (
           <Button
             type="primary"
@@ -1460,6 +1517,17 @@ function DesktopHomePage() {
               }}
             >
               <div className="kb-nr">
+                <Radio
+                  className="kb-hm-note-radio"
+                  checked={selectedDoc?.id === note.id}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSelectedDoc((prev) =>
+                      prev?.id === note.id ? null : { id: note.id, title: note.title },
+                    );
+                  }}
+                  onChange={() => {}}
+                />
                 {noteTab === "pinned" ? (
                   <Pin size={14} style={{ color: token.colorPrimary, flexShrink: 0 }} />
                 ) : (
@@ -1848,7 +1916,7 @@ function DesktopHomePage() {
               <span className="kb-cico sm" style={{ color: token.colorPrimary }}>
                 <PencilLine size={14} />
               </span>
-              <b style={{ fontSize: 14 }}>日记</b>
+              <b style={{ fontSize: 14 }}>随笔</b>
               {dailyEnabled ? (
                 <Popover
                   open={diaryPopOpen}
@@ -1946,7 +2014,7 @@ function DesktopHomePage() {
           ),
           extra: (
             <button type="button" className="kb-lnk" onClick={() => navigate("/notes")}>
-              全部笔记
+              全部文档
               <ChevronRight size={12} />
             </button>
           ),

@@ -183,7 +183,7 @@ export function MobileHome() {
 
   const statCells = [
     show("today_words") && { key: "w", value: loaded ? todayWords : "—", label: "今日字数", to: "/daily" },
-    show("due_cards") && { key: "c", value: loaded ? data.dueCards : "—", label: "待复习", to: "/cards" },
+    show("due_cards") && { key: "c", value: loaded ? data.dueCards : "—", label: "待复习", to: "/plugin-view/cards-view" },
     show("today_tasks_card") && { key: "t", value: loaded ? todayTasks.length : "—", label: "今日待办", to: "/tasks" },
     show("total_notes") && {
       key: "n",

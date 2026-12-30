@@ -104,14 +104,6 @@ const OPTIONS: OptionMeta[] = [
     iconBg: "bg-[var(--m-tint-primary)]",
   },
   {
-    view: "cards",
-    label: "闪卡复习",
-    desc: "FSRS 间隔重复 · 从批注一键转卡",
-    icon: <Layers size={16} className="text-[var(--m-accent)]" />,
-    iconBg: "bg-[var(--m-tint-accent)]",
-    defaultOff: true,
-  },
-  {
     view: "ai",
     label: "AI 助手",
     desc: "和 AI 对话，让它读你的文档",

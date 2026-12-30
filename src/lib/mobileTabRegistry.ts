@@ -81,8 +81,8 @@ export const MOBILE_TAB_REGISTRY: Record<MobileTabKey, MobileTabMeta> = {
     key: "cards",
     icon: "cards",
     label: "闪卡",
-    path: "/cards",
-    matchPrefixes: ["/cards"],
+    path: "/plugin-view/cards-view",
+    matchPrefixes: ["/plugin-view/cards-view"],
   },
   prompts: {
     key: "prompts",

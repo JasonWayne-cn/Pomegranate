@@ -42,7 +42,9 @@ const MAX_PLUGIN_ZIP_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 随安装包分发的内置插件 ID（资源目录：`resources/plugins/<id>`）。
 /// 与 `scripts/sync-bundled-plugins.mjs` 中的 BUNDLED_PLUGINS 保持一致。
-pub const BUNDLED_PLUGINS: &[&str] = &["research-assistant"];
+pub const BUNDLED_PLUGINS: &[&str] = &["research-assistant", "cards-review"];
+/// 内置但默认不启用的可选插件（首次安装后状态为禁用，用户在插件管理里手动启用）。
+const BUNDLED_DEFAULT_DISABLED: &[&str] = &["cards-review"];
 /// 用户主动卸载内置插件后写入，避免下次启动又被装回。
 const BUNDLED_DISMISSED_KEY_PREFIX: &str = "plugin_bundled_dismissed:";
 
@@ -375,8 +377,9 @@ impl PluginService {
             &package_hash,
         )?;
         if existing.is_none() {
-            // 首次内置安装默认启用；升级时保留用户原有开关状态。
-            db.set_plugin_enabled(plugin_id, true)?;
+            // 首次内置安装：可选插件默认禁用，其余默认启用；升级时保留用户原有开关状态。
+            let default_enabled = !BUNDLED_DEFAULT_DISABLED.contains(&plugin_id);
+            db.set_plugin_enabled(plugin_id, default_enabled)?;
             return Ok(Some(db.get_plugin(plugin_id)?));
         }
         Ok(Some(info))

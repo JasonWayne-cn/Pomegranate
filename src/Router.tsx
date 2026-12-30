@@ -29,7 +29,6 @@ const MobileTaskDetail = lazy(() => import("@/pages/tasks/MobileTaskDetail").the
 const MobileSync = lazy(() => import("@/pages/sync/MobileSync").then(m => ({ default: m.MobileSync })));
 const TasksPage = lazy(() => import("@/pages/tasks"));
 const MountsPage = lazy(() => import("@/pages/mounts"));
-const CardsPage = lazy(() => import("@/pages/cards"));
 const PromptsPage = lazy(() => import("@/pages/prompts"));
 const PluginPanelViewPage = lazy(() => import("@/pages/plugins/PluginPanelViewPage"));
 const PptPage = lazy(() => import("@/pages/ppt"));
@@ -208,7 +207,6 @@ const router = createHashRouter([
       { path: "research", element: <LazyPage><ResearchPage /></LazyPage> },
       { path: "tasks", element: <LazyPage><TasksPage /></LazyPage> },
       { path: "task-session", element: <LazyPage><TaskSessionPage /></LazyPage> },
-      { path: "cards", element: <LazyPage><CardsPage /></LazyPage> },
       // 设置内容已并入「关于」页：桌面端两个入口共用同一套 Tab 页面
       // （/settings 保留给移动端「我的」与旧深链，/about 为桌面关于入口的规范地址）
       { path: "settings", element: <SettingsPage /> },

@@ -1,0 +1,21 @@
+{
+  "id": "cards-review",
+  "name": "卡片复习",
+  "version": "1.0.0",
+  "description": "基于 FSRS 间隔重复的闪卡复习：今日待复习、快速新建、卡片管理，数据保存在主程序本地库中",
+  "author": "Pomegranate",
+  "main": "main.js",
+  "styles": "styles.css",
+  "minAppVersion": "2.4.7",
+  "permissions": [
+    "notes:read"
+  ],
+  "contributes": {
+    "commands": [
+      { "id": "cards.open", "title": "打开卡片复习" }
+    ],
+    "sidebarViews": [
+      { "id": "cards-view", "title": "卡片复习" }
+    ]
+  }
+}

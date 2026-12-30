@@ -20,9 +20,15 @@ export interface HomeAiSuggestion {
 
 export const DEFAULT_HOME_AI_SUGGESTIONS: HomeAiSuggestion[] = [
   { id: "week-summary", label: "总结我这周写的内容", prompt: "", enabled: true },
-  { id: "unfinished-notes", label: "最近有哪些没写完的笔记", prompt: "", enabled: true },
-  { id: "orphan-notes", label: "找出没有链接的孤立笔记", prompt: "", enabled: true },
+  { id: "unfinished-notes", label: "最近有哪些没写完的文档", prompt: "", enabled: true },
+  { id: "orphan-notes", label: "找出没有链接的孤立文档", prompt: "", enabled: true },
 ];
+
+/** 旧默认文案 → 新默认文案（带旧文案的存档读回时同步更新，保留用户自定义项） */
+const LEGACY_LABELS: Record<string, string> = {
+  "最近有哪些没写完的笔记": "最近有哪些没写完的文档",
+  "找出没有链接的孤立笔记": "找出没有链接的孤立文档",
+};
 
 /** 与 `@/store/index.ts` 的 STORE_FILE 同口径（dev / prod 数据隔离） */
 const STORE_FILE = import.meta.env.DEV ? "dev-settings.json" : "settings.json";
@@ -97,7 +103,10 @@ export const useHomeAiPromptsStore = create<HomeAiPromptsState>((set) => ({
       const normalized = normalizeHomeAiSuggestions(saved);
       // 数组（包括用户主动清空的 []）都接受；非数组 / 损坏回退默认
       if (normalized !== null) {
-        set({ suggestions: normalized });
+        const migrated = normalized.map((s) =>
+          LEGACY_LABELS[s.label] ? { ...s, label: LEGACY_LABELS[s.label] } : s,
+        );
+        set({ suggestions: migrated });
       }
     } catch {
       // 读不到就用默认提示

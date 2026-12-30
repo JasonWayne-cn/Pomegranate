@@ -226,7 +226,7 @@ export function QuickCreatePanel({ defaultFolderId = null, onDone, replaceOnNavi
     { key: "web", icon: <Globe size={18} />, label: "剪藏网页", onClick: openClip },
     { key: "import", icon: <FileInput size={18} />, label: "导入文件", extra: "md / txt", onClick: () => fileInputRef.current?.click() },
     { key: "capture", icon: <Zap size={18} />, label: "闪念捕获", onClick: () => go("/quick-capture") },
-    ...(cardsEnabled ? [{ key: "card", icon: <Layers size={18} />, label: "新闪卡", onClick: () => go("/cards") }] : []),
+    ...(cardsEnabled ? [{ key: "card", icon: <Layers size={18} />, label: "新闪卡", onClick: () => go("/plugin-view/cards-view") }] : []),
   ];
 
   return (

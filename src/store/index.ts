@@ -937,19 +937,15 @@ interface AppStore {
 export const OPTIONAL_VIEWS: readonly ActiveView[] = [
   "daily",
   "tasks",
-  "cards",
   "ai",
   "push",
   "hidden",
 ] as const;
 
 /**
- * 默认启用的可选视图集合：
- * 除 cards（卡片复习，新加功能，默认关闭让老用户不被打扰）外全部启用。
+ * 默认启用的可选视图集合（卡片复习已改为可选插件 cards-review，不再走功能模块开关）。
  */
-const DEFAULT_ENABLED_VIEWS: Set<ActiveView> = new Set(
-  OPTIONAL_VIEWS.filter((v) => v !== "cards"),
-);
+const DEFAULT_ENABLED_VIEWS: Set<ActiveView> = new Set(OPTIONAL_VIEWS);
 
 /**
  * 本次版本「新增」且需要对老用户自动补开的默认开启可选视图。

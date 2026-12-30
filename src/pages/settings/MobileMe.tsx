@@ -89,7 +89,6 @@ const NAV_GROUPS: NavItem[][] = [
     { view: "notes", route: "/notes", label: "笔记", icon: <FileTextIcon size={22} />, core: true },
     { view: "daily", route: "/daily", label: "日记", icon: <CalendarDays size={22} /> },
     { view: "tasks", route: "/tasks", label: "待办", icon: <CheckSquare size={22} /> },
-    { view: "cards", route: "/cards", label: "卡片复习", short: "复习", icon: <BookOpenText size={22} /> },
   ],
   [
     { view: "search", route: "/search", label: "搜索", icon: <SearchIcon size={22} />, core: true },
@@ -346,7 +345,6 @@ export function MobileMe() {
   );
 
   const badgeOf = (view: string): number => {
-    if (view === "cards") return counts.dueCards;
     if (view === "tasks") return urgentTodoCount;
     return 0;
   };

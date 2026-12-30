@@ -38,18 +38,8 @@ export const MODULE_REGISTRY: Record<ActiveView, ModuleMeta> = {
     icon: Home,
     description: "仪表盘、最近文档与今日概览",
     helpFile: "home.md",
-    // 首页不再提供独立配置页签；抽屉里只有使用说明与下列功能页签
+    // 首页不再提供独立配置页签；抽屉里只有使用说明
     panels: [],
-    // 卡片复习不再占侧边栏，收进首页设置抽屉的页签里
-    // （定时推送归到「AI 助手」设置抽屉，见下方 ai.featureTabs）
-    featureTabs: [
-      {
-        key: "cards",
-        label: "卡片复习",
-        icon: Layers,
-        load: () => import("@/pages/cards"),
-      },
-    ],
   },
 
   notes: {

@@ -17,7 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, "..");
 
 // 需要随安装包内置的插件 ID（与 Rust 端 BUNDLED_PLUGINS 保持一致）
-const BUNDLED_PLUGINS = ["research-assistant"];
+const BUNDLED_PLUGINS = ["research-assistant", "cards-review"];
 
 // 不同步的开发产物
 const SKIP_NAMES = new Set(["test", "node_modules", ".git", ".DS_Store"]);
