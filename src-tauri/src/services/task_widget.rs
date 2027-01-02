@@ -398,7 +398,29 @@ fn load_unlocked(data_dir: &Path) -> Vec<TaskWidget> {
         Err(_) => return Vec::new(),
     };
     match serde_json::from_str::<StoreFile>(&text) {
-        Ok(f) => f.widgets,
+        Ok(f) => {
+            let mut widgets = f.widgets;
+            // 旧默认迁移：整页桌面日历早期创建为 layer=bottom（固定桌面），
+            // 导致默认的靠右贴边自动隐藏不生效。未手动摆过位置（x/y 为空）的
+            // 旧默认整页窗统一改为 top 层级以启用靠右自动贴边。
+            let mut changed = false;
+            for w in &mut widgets {
+                if w.view == "page"
+                    && w.layer == "bottom"
+                    && w.edge_hide
+                    && w.edge_side.as_deref() == Some("right")
+                    && w.x.is_none()
+                    && w.y.is_none()
+                {
+                    w.layer = "top".into();
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = save_unlocked(data_dir, &widgets);
+            }
+            widgets
+        }
         Err(e) => {
             // 文件坏了不阻塞启动：当作没有便签，下次保存会覆盖
             log::warn!(
@@ -663,7 +685,9 @@ pub fn create(
             view: view.to_string(),
             category_id,
             color: color.clone().unwrap_or_else(|| "yellow".into()),
-            layer: "bottom".into(),
+            // 整页待办窗默认层级用 top（配合贴边自动隐藏；底层 bottom 会让贴边失效）；
+            // 轻量便签默认贴桌面
+            layer: if is_page { "top".into() } else { "bottom".into() },
             x: None,
             y: None,
             width,

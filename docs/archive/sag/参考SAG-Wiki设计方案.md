@@ -1,4 +1,4 @@
-# 参考 SAG-Wiki 的类 Obsidian 文档同步与管理设计方案
+# 参考SAG-Wiki设计方案
 
 > 状态：设计参考方案（独立于本项目现有实现，作为技术蓝本）
 > 参照：SAG-Wiki（Rust + Tauri + SQLite 本地知识库，`D:\AI\ALL-Agent_Skills\SAG-Wiki`）
@@ -309,3 +309,5 @@ hash 变了                        → 重读正文、重抽块、重建 FTS/向
 | P2 | 双链/标签解析 + 引用锚点 relocate | 类 Obsidian 链接与反向链接 |
 | P3 | 二进制转换产物落盘 + conversions 表 | PDF/Office 可检索 |
 | P4 | chunk_embeddings + 混合检索（可选） | 语义检索 |
+
+**[09:57]** 分析SAG的优势，总结技术框架
